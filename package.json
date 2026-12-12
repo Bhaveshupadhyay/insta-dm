@@ -1,0 +1,23 @@
+{
+  "name": "insta-dm",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Instagram comment-to-DM automation on Cloudflare Workers",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply insta-dm --local",
+    "db:migrate:remote": "wrangler d1 migrations apply insta-dm --remote",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.11.3",
+    "@cloudflare/workers-types": "^5.20261210.1",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.12",
+    "wrangler": "^4.173.1"
+  }
+}

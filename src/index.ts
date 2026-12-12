@@ -1,0 +1,27 @@
+import { handleComments } from "./consumer";
+import { log } from "./log";
+import type { CommentMessage, Env } from "./types";
+import { handleEvent, handleVerify } from "./webhook";
+
+export default {
+  async fetch(request, env, _ctx): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname === "/webhook") {
+      if (request.method === "GET") return handleVerify(url, env);
+      if (request.method === "POST") return handleEvent(request, env);
+      return new Response("method not allowed", { status: 405, headers: { allow: "GET, POST" } });
+    }
+    if (url.pathname === "/health") return new Response("ok");
+    return new Response("not found", { status: 404 });
+  },
+
+  async queue(batch, env, _ctx): Promise<void> {
+    switch (batch.queue) {
+      case "comments-in":
+        return handleComments(batch as MessageBatch<CommentMessage>, env);
+      default:
+        log("error", "queue.unknown", { queue: batch.queue });
+        batch.retryAll();
+    }
+  },
+} satisfies ExportedHandler<Env, CommentMessage>;

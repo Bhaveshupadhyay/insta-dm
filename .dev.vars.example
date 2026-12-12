@@ -1,0 +1,4 @@
+# Copy to .dev.vars for `wrangler dev`. Never commit real values.
+IG_APP_SECRET=replace-me
+WEBHOOK_VERIFY_TOKEN=replace-me
+IG_USER_ID=replace-me

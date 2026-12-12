@@ -1,0 +1,36 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "insta-dm",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "observability": { "enabled": true },
+
+  // Phase 1 (skeleton): webhook -> comments-in queue -> D1 claim.
+  // The public-replies queue, KV token store and cron triggers are added in
+  // later phases, together with the handlers that use them.
+  // database_id is left out on purpose: `wrangler deploy` provisions the
+  // database and writes the id back here on first deploy.
+  "d1_databases": [
+    { "binding": "DB", "database_name": "insta-dm", "migrations_dir": "migrations" }
+  ],
+  "queues": {
+    "producers": [{ "binding": "COMMENTS_Q", "queue": "comments-in" }],
+    "consumers": [
+      {
+        "queue": "comments-in",
+        "max_batch_size": 10,
+        "max_batch_timeout": 5,
+        "max_concurrency": 1,
+        "max_retries": 5,
+        "dead_letter_queue": "comments-dlq"
+      }
+    ]
+  },
+  "vars": {
+    "DRY_RUN": "true",
+    "DM_PER_HOUR": "600"
+  }
+  // Secrets (wrangler secret put <NAME>):
+  //   IG_APP_SECRET, WEBHOOK_VERIFY_TOKEN, IG_USER_ID
+  //   (GEMINI_API_KEY and ADMIN_TOKEN arrive in later phases)
+}
