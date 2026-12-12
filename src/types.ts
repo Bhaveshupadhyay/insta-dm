@@ -1,6 +1,7 @@
 export interface Env {
   DB: D1Database;
   COMMENTS_Q: Queue<CommentMessage>;
+  REPLIES_Q: Queue<ReplyMessage>;
   /** Access token (key "ig_token"), pause flag ("paused"), usage flag. */
   TOKENS: KVNamespace;
 
@@ -8,6 +9,8 @@ export interface Env {
   DRY_RUN: string;
   DM_PER_HOUR: string;
   IG_API_VERSION: string;
+  /** gemma-4-26b-a4b-it or gemma-4-31b-it */
+  GEMMA_MODEL: string;
 
   // secrets
   IG_APP_SECRET: string;
@@ -27,6 +30,13 @@ export interface CommentMessage {
   /** When the comment was made, ms since epoch. */
   ts: number;
 }
+
+/** What the comments consumer puts on the public-replies queue. */
+export interface ReplyMessage {
+  comment_id: string;
+}
+
+export type ReplyStatus = "pending" | "queued" | "sent" | "skipped" | "failed" | "dry_run";
 
 export type DmStatus =
   | "pending"

@@ -1,0 +1,160 @@
+import { lowerReplyRate, recentReplies, setReplyStatus } from "./db";
+import { generateReply, validateReply, type ReplyKind } from "./generate";
+import { getAccessToken, PAUSED_KEY, postCommentReply } from "./instagram";
+import { log } from "./log";
+import { backoffDelay, noteUsage } from "./ratelimit";
+import { isDryRun, type Env, type ReplyMessage } from "./types";
+
+const SLOW_DOWN_DELAY_S = 600;
+const PAUSED_RETRY_DELAY_S = 900;
+
+interface ReplyRow {
+  comment_id: string;
+  media_id: string;
+  text: string | null;
+  label: string | null;
+  dm_status: string;
+  reply_status: string;
+  title: string | null;
+  faq: string | null;
+}
+
+/** Which kind of reply a comment gets; null = none. */
+export function replyKind(dmStatus: string, label: string | null): ReplyKind | null {
+  if (dmStatus === "sent" || dmStatus === "dry_run") return "dm_sent";
+  if (dmStatus !== "skipped") return null; // review, duplicate_user, failed, expired, pending…
+  if (label === "question") return "question";
+  if (label === "other") return "other";
+  return null; // spam, reel disabled
+}
+
+/** Random delay so replies don't go out as a burst (plan §5.3 step 8). */
+export function replyDelaySeconds(rand: () => number = Math.random): number {
+  return 15 + Math.floor(rand() * 76); // 15–90 s
+}
+
+/**
+ * Called by the comments consumer once a comment's DM decision is final.
+ * Queues a delayed public reply with probability public_reply_rate.
+ * Never throws: a reply must never hold up or undo a DM.
+ */
+export async function maybeQueueReply(
+  env: Env,
+  commentId: string,
+  kind: ReplyKind | null,
+  publicReplyRate: number,
+  now: number,
+): Promise<void> {
+  try {
+    if (!kind || Math.random() >= publicReplyRate) {
+      await setReplyStatus(env.DB, commentId, "skipped", now);
+      return;
+    }
+    await env.REPLIES_Q.send({ comment_id: commentId }, { delaySeconds: replyDelaySeconds(), contentType: "json" });
+    await setReplyStatus(env.DB, commentId, "queued", now);
+  } catch (err) {
+    log("error", "replies.queue_failed", { comment_id: commentId, error: String(err) });
+  }
+}
+
+/** public-replies consumer (batch size 1, concurrency 1). */
+export async function handleReplies(batch: MessageBatch<ReplyMessage>, env: Env) {
+  for (const msg of batch.messages) {
+    try {
+      await processReply(msg, env);
+    } catch (err) {
+      log("error", "replies.process_failed", { comment_id: msg.body.comment_id, error: String(err) });
+      msg.retry({ delaySeconds: backoffDelay(msg.attempts) });
+    }
+  }
+}
+
+async function processReply(msg: Message<ReplyMessage>, env: Env) {
+  const { comment_id } = msg.body;
+  const now = Date.now();
+
+  // 1. Re-read the row; only `queued` replies go out.
+  const row = await env.DB.prepare(
+    `SELECT c.comment_id, c.media_id, c.text, c.label, c.dm_status, c.reply_status, r.title, r.faq
+     FROM comments c JOIN reels r ON r.media_id = c.media_id
+     WHERE c.comment_id = ?`,
+  )
+    .bind(comment_id)
+    .first<ReplyRow>();
+  if (!row || row.reply_status !== "queued") {
+    log("info", "replies.not_queued", { comment_id, reply_status: row?.reply_status ?? null });
+    return msg.ack();
+  }
+  const kind = replyKind(row.dm_status, row.label);
+  if (!kind) {
+    await setReplyStatus(env.DB, comment_id, "skipped", now);
+    return msg.ack();
+  }
+
+  if (await env.TOKENS.get(PAUSED_KEY)) {
+    log("warn", "replies.paused", { comment_id });
+    return msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
+  }
+
+  // 2. Write it: Gemma → validator → fallback template
+  const recent = await recentReplies(env.DB, 20);
+  const reply = await generateReply(
+    env.GEMINI_API_KEY,
+    env.GEMMA_MODEL,
+    { kind, comment: row.text ?? "", reelTitle: row.title, faq: row.faq },
+    recent,
+  );
+  log("info", "replies.generated", { comment_id, kind, source: reply.source, reason: reply.reason, text: reply.text });
+
+  // Last guard: never post text that fails the validator (e.g. every
+  // template for this kind was used in the last 20 replies).
+  const check = validateReply(reply.text, recent);
+  if (!check.ok) {
+    await setReplyStatus(env.DB, comment_id, "skipped", now);
+    log("warn", "replies.skipped_invalid", { comment_id, reason: check.reason });
+    return msg.ack();
+  }
+
+  if (isDryRun(env)) {
+    await setReplyStatus(env.DB, comment_id, "dry_run", now, reply.text);
+    return msg.ack();
+  }
+
+  // 3. Post it
+  const token = await getAccessToken(env);
+  if (!token) {
+    log("error", "replies.no_access_token", { comment_id, alert: true });
+    return msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
+  }
+  const res = await postCommentReply(env, token, comment_id, reply.text);
+  await noteUsage(env, res.usagePct);
+  const fields = { comment_id, outcome: res.outcome, status: res.status, code: res.code, body: res.body };
+
+  switch (res.outcome) {
+    case "ok":
+    case "already_sent":
+      await setReplyStatus(env.DB, comment_id, "sent", now, reply.text);
+      log("info", "replies.sent", { comment_id });
+      return msg.ack();
+    case "spam_blocked": {
+      const rate = await lowerReplyRate(env.DB, row.media_id);
+      log("error", "replies.spam_blocked", { ...fields, new_public_reply_rate: rate, alert: true });
+      return msg.retry({ delaySeconds: SLOW_DOWN_DELAY_S });
+    }
+    case "rate_limited":
+      log("warn", "replies.rate_limited", fields);
+      return msg.retry({ delaySeconds: SLOW_DOWN_DELAY_S });
+    case "transient":
+      log("warn", "replies.transient", { ...fields, message: res.message });
+      return msg.retry({ delaySeconds: backoffDelay(msg.attempts) });
+    case "auth":
+    case "permission":
+      await env.TOKENS.put(PAUSED_KEY, JSON.stringify({ reason: `replies:${res.outcome}:${res.code}`, at: now }));
+      log("error", "replies.setup_error", { ...fields, alert: true });
+      return msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
+    case "permanent":
+      await setReplyStatus(env.DB, comment_id, "failed", now);
+      log("warn", "replies.failed", fields);
+      return msg.ack();
+  }
+}

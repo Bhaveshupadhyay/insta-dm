@@ -1,6 +1,7 @@
 import { handleComments } from "./consumer";
 import { log } from "./log";
-import type { CommentMessage, Env } from "./types";
+import { handleReplies } from "./replies";
+import type { CommentMessage, Env, ReplyMessage } from "./types";
 import { handleEvent, handleVerify } from "./webhook";
 
 export default {
@@ -19,9 +20,11 @@ export default {
     switch (batch.queue) {
       case "comments-in":
         return handleComments(batch as MessageBatch<CommentMessage>, env);
+      case "public-replies":
+        return handleReplies(batch as MessageBatch<ReplyMessage>, env);
       default:
         log("error", "queue.unknown", { queue: batch.queue });
         batch.retryAll();
     }
   },
-} satisfies ExportedHandler<Env, CommentMessage>;
+} satisfies ExportedHandler<Env, CommentMessage | ReplyMessage>;

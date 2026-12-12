@@ -11,6 +11,7 @@ import {
 import { decide } from "./decisions";
 import { getAccessToken, PAUSED_KEY, sendPrivateReply, type IgResult } from "./instagram";
 import { log } from "./log";
+import { maybeQueueReply, replyKind } from "./replies";
 import { backoffDelay, budgetRetryDelay, dmBudgetLeft, noteUsage, rateLimitDelay } from "./ratelimit";
 import { isDryRun, type CommentMessage, type Env, type ReelRow } from "./types";
 
@@ -35,8 +36,8 @@ interface Prepared {
  *   1. per message: claim → Reel enabled? → not expired? → keyword rules
  *   2. unclear comments → Decisions API (grouped per Reel)
  *   3. per message: label → (wants_link) not paused? → one DM per user per
- *      Reel → hourly budget → private reply (or dry run)
- * Public replies arrive in Phase 4.
+ *      Reel → hourly budget → private reply (or dry run) → queue a delayed
+ *      public reply once the DM outcome is final
  */
 export async function handleComments(batch: MessageBatch<CommentMessage>, env: Env) {
   const ready: Prepared[] = [];
@@ -153,6 +154,7 @@ async function finish(p: Prepared, env: Env) {
     if (cls.label !== "wants_link") {
       await setDmStatus(env.DB, c.comment_id, "skipped", now, `label:${cls.label}`);
       log("info", "consumer.skipped", { comment_id: c.comment_id, reason: cls.label, source: cls.source });
+      await maybeQueueReply(env, c.comment_id, replyKind("skipped", cls.label), reel.public_reply_rate, now);
       return msg.ack();
     }
 
@@ -168,6 +170,7 @@ async function finish(p: Prepared, env: Env) {
     if (!(await addRecipient(env.DB, c.media_id, c.user_id, c.comment_id, now))) {
       await setDmStatus(env.DB, c.comment_id, "duplicate_user", now);
       log("info", "consumer.duplicate_user", { comment_id: c.comment_id, user_id: c.user_id });
+      await maybeQueueReply(env, c.comment_id, null, 0, now); // one reply per person is enough
       return msg.ack();
     }
     reserved = true;
@@ -186,6 +189,7 @@ async function finish(p: Prepared, env: Env) {
     if (isDryRun(env)) {
       await markSent(env.DB, c.comment_id, "dry_run", now);
       log("info", "consumer.dry_run_dm", { comment_id: c.comment_id, text: reel.dm_template });
+      await maybeQueueReply(env, c.comment_id, "dm_sent", reel.public_reply_rate, now);
       return msg.ack();
     }
 
@@ -221,13 +225,18 @@ async function finish(p: Prepared, env: Env) {
       case "ok":
         await markSent(env.DB, c.comment_id, "sent", now);
         log("info", "consumer.dm_sent", { comment_id: c.comment_id });
+        await maybeQueueReply(env, c.comment_id, "dm_sent", reel.public_reply_rate, now);
         return msg.ack();
       case "already_sent":
+        // An earlier attempt got through but crashed before queueing the reply.
+        // If one is queued already, the replies consumer posts it only once.
         await markSent(env.DB, c.comment_id, "sent", now, "already_replied");
         log("warn", "consumer.dm_already_sent", fields);
+        await maybeQueueReply(env, c.comment_id, "dm_sent", reel.public_reply_rate, now);
         return msg.ack();
-      case "rate_limited": {
-        await release(`rate_limited:${res.code ?? res.status}`);
+      case "rate_limited":
+      case "spam_blocked": {
+        await release(`${res.outcome}:${res.code ?? res.status}`);
         const delay = rateLimitDelay();
         log("warn", "consumer.ig_rate_limited", { ...fields, retry_in_s: delay });
         return msg.retry({ delaySeconds: delay });

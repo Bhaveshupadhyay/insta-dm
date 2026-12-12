@@ -14,12 +14,14 @@ const IG_TIMEOUT_MS = 10_000;
  * - transient:     5xx / timeout / network → back to pending, exponential backoff
  * - auth:          token invalid/expired (190) → pause everything
  * - permission:    10 / 200-series → pause everything (setup problem)
+ * - spam_blocked:  Meta flagged the action as spam / temporarily blocked → slow down
  * - permanent:     comment deleted, user unavailable, bad recipient → failed
  */
 export type IgOutcome =
   | "ok"
   | "already_sent"
   | "rate_limited"
+  | "spam_blocked"
   | "transient"
   | "auth"
   | "permission"
@@ -49,6 +51,8 @@ export function classifyIgError(
 ): IgOutcome {
   // Wording to confirm once we see Meta's real response (plan section 15, item 7).
   if (/already/i.test(message) && /(repl|respond|sent)/i.test(message)) return "already_sent";
+  // Codes to confirm against real responses (plan §9 and §15).
+  if (code === 20 || code === 368 || /\bspam\b|temporarily blocked/i.test(message)) return "spam_blocked";
   if (code === 4 || code === 17 || code === 32 || code === 613) return "rate_limited";
   if (code === 190) return "auth";
   if (code === 10 || (code !== undefined && code >= 200 && code <= 299)) return "permission";
@@ -96,19 +100,26 @@ export async function getAccessToken(env: Env): Promise<string | null> {
  * Send a Private Reply: a DM to the person who wrote the comment.
  * POST /{IG_USER_ID}/messages { recipient: { comment_id }, message: { text } }
  */
-export async function sendPrivateReply(
-  env: Env,
-  token: string,
-  commentId: string,
-  text: string,
-): Promise<IgResult> {
-  const url = `https://graph.instagram.com/${env.IG_API_VERSION}/${env.IG_USER_ID}/messages`;
+export function sendPrivateReply(env: Env, token: string, commentId: string, text: string): Promise<IgResult> {
+  return igPost(env, token, `${env.IG_USER_ID}/messages`, {
+    recipient: { comment_id: commentId },
+    message: { text },
+  });
+}
+
+/** Public reply under a comment: POST /{comment_id}/replies { message } */
+export function postCommentReply(env: Env, token: string, commentId: string, message: string): Promise<IgResult> {
+  return igPost(env, token, `${encodeURIComponent(commentId)}/replies`, { message });
+}
+
+async function igPost(env: Env, token: string, path: string, payload: unknown): Promise<IgResult> {
+  const url = `https://graph.instagram.com/${env.IG_API_VERSION}/${path}`;
   let res: Response;
   try {
     res = await fetch(url, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify({ recipient: { comment_id: commentId }, message: { text } }),
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(IG_TIMEOUT_MS),
     });
   } catch (err) {

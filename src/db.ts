@@ -1,5 +1,5 @@
 import type { Classification } from "./classify";
-import type { CommentMessage, DmStatus, ReelRow } from "./types";
+import type { CommentMessage, DmStatus, ReelRow, ReplyStatus } from "./types";
 
 /** IDs of Reels with automation turned on. */
 export async function enabledReelIds(db: D1Database): Promise<string[]> {
@@ -117,4 +117,43 @@ export async function removeRecipient(db: D1Database, mediaId: string, userId: s
     .prepare("DELETE FROM dm_recipients WHERE media_id = ? AND user_id = ? AND comment_id = ?")
     .bind(mediaId, userId, commentId)
     .run();
+}
+
+export async function setReplyStatus(
+  db: D1Database,
+  commentId: string,
+  status: ReplyStatus,
+  now: number,
+  replyText: string | null = null,
+) {
+  await db
+    .prepare(
+      "UPDATE comments SET reply_status = ?, reply_text = COALESCE(?, reply_text), updated_at = ? WHERE comment_id = ?",
+    )
+    .bind(status, replyText, now, commentId)
+    .run();
+}
+
+/** The last `n` public replies posted (or dry-run posted), newest first. */
+export async function recentReplies(db: D1Database, n = 20): Promise<string[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT reply_text FROM comments
+       WHERE reply_status IN ('sent', 'dry_run') AND reply_text IS NOT NULL
+       ORDER BY updated_at DESC LIMIT ?`,
+    )
+    .bind(n)
+    .all<{ reply_text: string }>();
+  return results.map((r) => r.reply_text);
+}
+
+/** Halve a Reel's public reply rate (not below `floor`) after a spam block. Returns the new rate. */
+export async function lowerReplyRate(db: D1Database, mediaId: string, floor = 0.1): Promise<number | null> {
+  const row = await db
+    .prepare(
+      "UPDATE reels SET public_reply_rate = MAX(?, public_reply_rate * 0.5) WHERE media_id = ? RETURNING public_reply_rate",
+    )
+    .bind(floor, mediaId)
+    .first<{ public_reply_rate: number }>();
+  return row?.public_reply_rate ?? null;
 }

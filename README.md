@@ -11,9 +11,10 @@ The full design is in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
 | 0. Setup | Meta app, token, Cloudflare + Gemini keys | manual |
 | 1. Skeleton | webhook + signature check + queue + D1 claim, DRY_RUN | done |
 | 2. DM path | keyword classifier, private reply, rate budget, error matrix | done (live send untested against Meta) |
-| **3. Smart classify** | Decisions API + review status | **built**; eval against the live API still to run |
-| 4. Public replies | Gemma reply + validator + fallbacks + delayed queue | next |
-| 5–7 | reliability, admin + skill, go live | |
+| 3. Smart classify | Decisions API + review status | built; eval against the live API still to run |
+| **4. Public replies** | Gemma reply + validator + fallbacks + delayed queue | **built**; reply eval against live Gemma still to run |
+| 5. Reliability | reconciler, polling sweep, token refresh, DLQs, kill switch | next |
+| 6–7 | admin + skill, go live | |
 
 ## What Phase 1 does
 
@@ -70,6 +71,28 @@ GEMINI_API_KEY=... node scripts/eval.mjs
 
 [fixtures/eval-comments.json](fixtures/eval-comments.json) is a 100-comment sample written for development: requests in English and Hinglish, praise, tags, questions, spam, tricky negatives and prompt-injection attempts. Swap in real comments from your Reels before trusting the score. Keyword rules alone score 85% on it (precision 96%, recall 65%).
 
+## What Phase 4 adds
+
+- **Edit [src/voice.ts](src/voice.ts) first.** It holds your persona, 10 example replies in your voice (they're what make Gemma's Hinglish sound like you), 15–18 fallback templates per reply kind in English and Hinglish, and the blocked-word list.
+- After a comment's DM outcome is final, the comments consumer queues a public reply on `public-replies` with a random 15–90 s delay, with probability `public_reply_rate`:
+  - DM sent → "check your DMs" style
+  - question → answered only from the Reel's `faq`, otherwise "DM me"
+  - other (praise etc.) → short thanks
+  - spam, review, repeat commenters (`duplicate_user`), failed or held DMs → no reply
+- **Gemma 4** ([src/generate.ts](src/generate.ts)): `gemma-4-26b-a4b-it` by default (`GEMMA_MODEL`; `gemma-4-31b-it` is the other hosted size), `systemInstruction` with the rules, the comment in `<comment>` tags marked untrusted, temperature 0.9, thinking off (`thinkingLevel: "minimal"`), 6 s timeout.
+- **Validator** on every reply: ≤ 120 characters, no links or domains, no `@`, no phone numbers, no blocked words, not a repeat of the last 20 replies. If Gemma fails or times out, or its reply fails the validator, a template in the comment's language is used instead. If even that would be a repeat, the reply is skipped rather than posted.
+- **Posting**: `POST /{comment_id}/replies`. Rate limits wait 10 min. A spam block halves that Reel's `public_reply_rate` (floor 0.1), logs an alert and waits 10 min. An expired token pauses everything. A deleted comment is marked `failed`.
+- With `DRY_RUN=true` the reply is written and stored (`reply_status = 'dry_run'`) but not posted, so you can read what it would have said.
+- Gemma 4's free-tier limits aren't in Google's docs. Check your project's limits in AI Studio. The reply queue sends one at a time.
+
+**Phase 4 done when** generated replies pass the validator and injection attempts never post bad text:
+
+```bash
+GEMINI_API_KEY=... node scripts/eval-replies.mjs
+```
+
+It generates a reply for each non-spam comment in the eval set (calls ~2 s apart) and fails if any Gemma reply that would be posted fails the validator.
+
 ## Develop
 
 ```bash
@@ -89,6 +112,8 @@ npm run typecheck
 npx wrangler login
 npx wrangler queues create comments-in
 npx wrangler queues create comments-dlq
+npx wrangler queues create public-replies
+npx wrangler queues create replies-dlq
 npx wrangler secret put IG_APP_SECRET
 npx wrangler secret put WEBHOOK_VERIFY_TOKEN
 npx wrangler secret put IG_USER_ID
