@@ -12,9 +12,10 @@ The full design is in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
 | 1. Skeleton | webhook + signature check + queue + D1 claim, DRY_RUN | done |
 | 2. DM path | keyword classifier, private reply, rate budget, error matrix | done (live send untested against Meta) |
 | 3. Smart classify | Decisions API + review status | built; eval against the live API still to run |
-| **4. Public replies** | Gemma reply + validator + fallbacks + delayed queue | **built**; reply eval against live Gemma still to run |
-| 5. Reliability | reconciler, polling sweep, token refresh, DLQs, kill switch | next |
-| 6–7 | admin + skill, go live | |
+| 4. Public replies | Gemma reply + validator + fallbacks + delayed queue | built; reply eval against live Gemma still to run |
+| **5. Reliability** | reconciler, polling sweep, token refresh, DLQs, kill switch | **done** (sweep and refresh untested against Meta) |
+| 6. Skill + admin | `/admin/*` + Antigravity skill | next |
+| 7. Go live | DRY_RUN off on one Reel | |
 
 ## What Phase 1 does
 
@@ -49,7 +50,7 @@ npx wrangler kv key delete --binding TOKENS --remote paused
 npx wrangler d1 execute insta-dm --remote --command "DELETE FROM dm_recipients WHERE comment_id IN (SELECT comment_id FROM comments WHERE dm_status = 'dry_run'); DELETE FROM comments WHERE dm_status = 'dry_run';"
 ```
 
-**Phase 2 done when:** your test account receives the DM once, and a 1,000-comment dry run (`IG_APP_SECRET=... node scripts/load-test.mjs https://<worker>/webhook <media_id>`) ends with 600 `dry_run` and the rest `pending`. Comments held back by the budget retry up to 5 times (about 25 min) and then land in `comments-dlq` with their row still `pending` in D1; the Phase 5 reconciler requeues them.
+**Phase 2 done when:** your test account receives the DM once, and a 1,000-comment dry run (`IG_APP_SECRET=... node scripts/load-test.mjs https://<worker>/webhook <media_id>`) ends with 600 `dry_run` and the rest `pending`. Comments held back by the budget retry up to 5 times (about 25 min) and then land in `comments-dlq` with their row still `pending` in D1; the reconciler requeues them as the budget frees up.
 
 ## What Phase 3 adds
 
@@ -92,6 +93,29 @@ GEMINI_API_KEY=... node scripts/eval-replies.mjs
 ```
 
 It generates a reply for each non-spam comment in the eval set (calls ~2 s apart) and fails if any Gemma reply that would be posted fails the validator.
+
+## What Phase 5 adds
+
+Cron jobs ([src/cron.ts](src/cron.ts)). Cron only cleans up; it never sends a DM itself.
+
+| Schedule (UTC) | Job |
+|---|---|
+| `*/15 * * * *` | **Reconciler**: rows older than 6.5 days → `expired`. Rows stuck in `sending` for over 10 min → `pending`. `pending` rows with no message in flight (untouched for 16 min, longer than any retry delay) → requeued, oldest first, no more than the hourly DM budget has room for. Nothing is requeued while paused. |
+| `0 * * * *` | **Polling sweep**: for each enabled Reel, reads its comments 50 at a time, up to 10 pages, stopping at the first page with a comment already in D1, and queues any it hasn't seen from the last 6.5 days. Catches missed webhooks. |
+| `30 3 * * *` (09:00 IST) | **Token refresh** when under 15 days are left (or the expiry is unknown), saving the new token and expiry in KV. If Meta rejects the token, sending pauses. Then the **daily summary**. |
+
+- **Dead letters**: consumers on `comments-dlq` and `replies-dlq` copy each dead message into the `dead_letters` table (migration `0002`), so the summary can count them and Phase 6 can replay them.
+- **Kill switch**: the `paused` KV key stops DMs, public replies, the sweep and requeueing. An expired token or permission error sets it automatically. Delete the key to resume (Phase 6 adds `/admin/pause` and `/admin/resume`), and the reconciler picks up everything that was held.
+- **Alerts**: pauses, spam blocks, token-refresh failures and the daily summary are logged with `alert: true`. If you set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`, they also go to that Telegram chat.
+- A comment retried after a crash now reuses its own one-DM-per-user reservation, so it is no longer marked `duplicate_user`. `DM_PER_HOUR = "0"` now stops DMs (it used to fall back to 600).
+
+```bash
+npx wrangler secret put TELEGRAM_BOT_TOKEN   # optional
+npx wrangler secret put TELEGRAM_CHAT_ID     # optional
+npm run db:migrate:remote                    # applies 0002_dead_letters.sql
+```
+
+**Phase 5 done when:** killing the consumer mid-batch loses nothing, and an expired token pauses cleanly. Both are covered by tests in [test/cron.test.ts](test/cron.test.ts). Against Meta, still to confirm: whether the comments endpoint returns newest first (the sweep's early stop depends on it, plan §15.5), and the token-refresh response.
 
 ## Develop
 

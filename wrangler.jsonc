@@ -7,7 +7,7 @@
 
   // Phases 1–4: webhook -> comments-in queue -> claim -> classify (keywords, then
   // Decisions API) -> private reply -> public-replies queue (delayed) -> Gemma reply.
-  // Cron triggers are added in Phase 5 with their handler.
+  // Phase 5: cron reconciler, polling sweep, token refresh + daily summary, DLQs.
   // Resource ids are left out on purpose: `wrangler deploy` provisions the
   // D1 database and KV namespace and writes the ids back here on first deploy.
   "d1_databases": [
@@ -35,8 +35,15 @@
         "max_concurrency": 1,
         "max_retries": 3,
         "dead_letter_queue": "replies-dlq"
-      }
+      },
+      // Dead letters are copied into D1 (dead_letters) so they can be counted and replayed.
+      { "queue": "comments-dlq", "max_batch_size": 10, "max_batch_timeout": 30, "max_retries": 10 },
+      { "queue": "replies-dlq", "max_batch_size": 10, "max_batch_timeout": 30, "max_retries": 10 }
     ]
+  },
+  "triggers": {
+    // reconciler | polling sweep | token refresh + daily summary (UTC; 03:30 UTC = 09:00 IST)
+    "crons": ["*/15 * * * *", "0 * * * *", "30 3 * * *"]
   },
   "vars": {
     "DRY_RUN": "true",
@@ -49,5 +56,6 @@
   //   IG_APP_SECRET, WEBHOOK_VERIFY_TOKEN, IG_USER_ID
   //   GEMINI_API_KEY (optional: without it unclear comments keep their keyword label
   //   and public replies use the fallback templates)
+  //   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (optional: alerts + daily summary)
   //   (ADMIN_TOKEN arrives in Phase 6)
 }

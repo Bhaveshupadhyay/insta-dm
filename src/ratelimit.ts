@@ -11,7 +11,8 @@ const USAGE_HIGH_TTL_S = 15 * 60;
  * so a dry run exercises the same cap.
  */
 export async function dmBudgetLeft(env: Env, now: number): Promise<number> {
-  const limit = Number(env.DM_PER_HOUR) || 600;
+  const parsed = Number.parseInt(env.DM_PER_HOUR, 10);
+  const limit = Number.isNaN(parsed) ? 600 : Math.max(0, parsed); // "0" stops all DMs
   const row = await env.DB.prepare("SELECT COUNT(*) AS n FROM comments WHERE dm_sent_at > ?")
     .bind(now - HOUR_MS)
     .first<{ n: number }>();

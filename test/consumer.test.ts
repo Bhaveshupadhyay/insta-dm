@@ -345,3 +345,16 @@ describe("Decisions API for unclear comments (Gemini mocked)", () => {
     expect(await commentRow("c-1")).toMatchObject({ label: "other", label_source: "keyword", dm_status: "skipped" });
   });
 });
+
+describe("retry after a crash", () => {
+  it("lets a comment reuse its own DM reservation instead of calling itself a duplicate", async () => {
+    // Simulate a crash after the reservation: row back to pending, reservation left behind.
+    await env.DB.prepare(
+      `INSERT INTO comments (comment_id, media_id, user_id, text, commented_at, dm_status, updated_at)
+       VALUES ('c-1', 'reel-1', '1111', 'link plz', ?, 'pending', ?)`,
+    ).bind(Date.now(), Date.now()).run();
+    await env.DB.prepare("INSERT INTO dm_recipients VALUES ('reel-1', '1111', 'c-1', ?)").bind(Date.now()).run();
+    await run([msg()]);
+    expect((await commentRow("c-1"))!.dm_status).toBe("dry_run");
+  });
+});

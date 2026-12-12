@@ -1,4 +1,6 @@
 import { handleComments } from "./consumer";
+import { runCron } from "./cron";
+import { handleDeadLetters } from "./dlq";
 import { log } from "./log";
 import { handleReplies } from "./replies";
 import type { CommentMessage, Env, ReplyMessage } from "./types";
@@ -22,9 +24,16 @@ export default {
         return handleComments(batch as MessageBatch<CommentMessage>, env);
       case "public-replies":
         return handleReplies(batch as MessageBatch<ReplyMessage>, env);
+      case "comments-dlq":
+      case "replies-dlq":
+        return handleDeadLetters(batch, env);
       default:
         log("error", "queue.unknown", { queue: batch.queue });
         batch.retryAll();
     }
+  },
+
+  async scheduled(controller, env, _ctx): Promise<void> {
+    await runCron(controller.cron, env, controller.scheduledTime);
   },
 } satisfies ExportedHandler<Env, CommentMessage | ReplyMessage>;

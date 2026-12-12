@@ -18,6 +18,9 @@ export interface Env {
   IG_USER_ID: string;
   /** Optional: without it, unclear comments keep their keyword label. */
   GEMINI_API_KEY?: string;
+  /** Optional: alerts and the daily summary go to this Telegram chat. */
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_CHAT_ID?: string;
 }
 
 /** What the webhook puts on the comments-in queue. */

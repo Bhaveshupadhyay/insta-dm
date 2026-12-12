@@ -1,3 +1,4 @@
+import { notify } from "./alerts";
 import { classifyByKeywords, parseKeywords, type Classification } from "./classify";
 import {
   addRecipient,
@@ -269,7 +270,7 @@ async function finish(p: Prepared, env: Env) {
   async function pauseAndRetry(reason: string) {
     await env.TOKENS.put(PAUSED_KEY, JSON.stringify({ reason, at: now }));
     await release(`paused:${reason}`);
-    log("error", "consumer.paused_sending", { reason, alert: true });
+    await notify(env, "consumer.paused_sending", `Paused all sending: ${reason}. Store a valid token, then delete the "paused" KV key.`, { reason });
     msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
   }
 }

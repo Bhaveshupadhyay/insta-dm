@@ -91,8 +91,9 @@ export async function markSent(
 }
 
 /**
- * Reserve the one DM this user gets for this Reel. Returns false when they
- * already have one (a person commenting "link" 3 times gets 1 DM).
+ * Reserve the one DM this user gets for this Reel. Returns false when another
+ * comment already holds it (a person commenting "link" 3 times gets 1 DM).
+ * Returns true when this same comment holds it, e.g. a retry after a crash.
  */
 export async function addRecipient(
   db: D1Database,
@@ -104,7 +105,9 @@ export async function addRecipient(
   const res = await db
     .prepare(
       `INSERT INTO dm_recipients (media_id, user_id, comment_id, sent_at)
-       VALUES (?, ?, ?, ?) ON CONFLICT(media_id, user_id) DO NOTHING`,
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(media_id, user_id) DO UPDATE SET sent_at = excluded.sent_at
+       WHERE dm_recipients.comment_id = excluded.comment_id`,
     )
     .bind(mediaId, userId, commentId, now)
     .run();
@@ -156,4 +159,14 @@ export async function lowerReplyRate(db: D1Database, mediaId: string, floor = 0.
     .bind(floor, mediaId)
     .first<{ public_reply_rate: number }>();
   return row?.public_reply_rate ?? null;
+}
+
+/** Which of these comment IDs are already in D1. */
+export async function knownCommentIds(db: D1Database, ids: string[]): Promise<Set<string>> {
+  if (ids.length === 0) return new Set();
+  const { results } = await db
+    .prepare(`SELECT comment_id FROM comments WHERE comment_id IN (${ids.map(() => "?").join(",")})`)
+    .bind(...ids)
+    .all<{ comment_id: string }>();
+  return new Set(results.map((r) => r.comment_id));
 }

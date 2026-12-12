@@ -1,3 +1,4 @@
+import { notify } from "./alerts";
 import { lowerReplyRate, recentReplies, setReplyStatus } from "./db";
 import { generateReply, validateReply, type ReplyKind } from "./generate";
 import { getAccessToken, PAUSED_KEY, postCommentReply } from "./instagram";
@@ -138,7 +139,7 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
       return msg.ack();
     case "spam_blocked": {
       const rate = await lowerReplyRate(env.DB, row.media_id);
-      log("error", "replies.spam_blocked", { ...fields, new_public_reply_rate: rate, alert: true });
+      await notify(env, "replies.spam_blocked", `Instagram flagged a public reply as spam. Reply rate for Reel ${row.media_id} lowered to ${rate}.`, { ...fields, new_public_reply_rate: rate });
       return msg.retry({ delaySeconds: SLOW_DOWN_DELAY_S });
     }
     case "rate_limited":
@@ -150,7 +151,7 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
     case "auth":
     case "permission":
       await env.TOKENS.put(PAUSED_KEY, JSON.stringify({ reason: `replies:${res.outcome}:${res.code}`, at: now }));
-      log("error", "replies.setup_error", { ...fields, alert: true });
+      await notify(env, "replies.setup_error", `Paused all sending: public reply got ${res.outcome} (${res.code}).`, fields);
       return msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
     case "permanent":
       await setReplyStatus(env.DB, comment_id, "failed", now);

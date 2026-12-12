@@ -84,16 +84,116 @@ export function parseUsagePct(headers: Headers): number | undefined {
   return max;
 }
 
-/** The access token lives in KV (the Worker refreshes it itself in Phase 5). */
-export async function getAccessToken(env: Env): Promise<string | null> {
+export interface TokenRecord {
+  access_token: string;
+  /** ms since epoch; unknown for a token pasted in by hand */
+  expires_at?: number;
+  refreshed_at?: number;
+}
+
+/** The access token lives in KV, so the Worker can refresh it itself. */
+export async function getTokenRecord(env: Env): Promise<TokenRecord | null> {
   const raw = await env.TOKENS.get(TOKEN_KEY);
   if (!raw) return null;
   try {
-    const v = JSON.parse(raw) as { access_token?: string };
-    return v.access_token ?? null;
+    const v = JSON.parse(raw) as Partial<TokenRecord>;
+    return v.access_token ? (v as TokenRecord) : null;
   } catch {
-    return raw; // allow a bare token string
+    return { access_token: raw }; // allow a bare token string
   }
+}
+
+export async function getAccessToken(env: Env): Promise<string | null> {
+  return (await getTokenRecord(env))?.access_token ?? null;
+}
+
+export async function saveTokenRecord(env: Env, rec: TokenRecord): Promise<void> {
+  await env.TOKENS.put(TOKEN_KEY, JSON.stringify(rec));
+}
+
+/**
+ * Refresh a long-lived token (valid 60 days; must be at least 24 h old).
+ * GET https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token&access_token=…
+ */
+export async function refreshAccessToken(
+  token: string,
+): Promise<{ ok: true; access_token: string; expires_in: number } | { ok: false; result: IgResult }> {
+  const url = `https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token&access_token=${encodeURIComponent(token)}`;
+  const res = await igGet(url, null);
+  if (res.result.outcome !== "ok") return { ok: false, result: res.result };
+  const data = res.data as { access_token?: string; expires_in?: number };
+  if (!data.access_token || !data.expires_in) {
+    return { ok: false, result: { ...res.result, outcome: "transient", message: "refresh response missing fields" } };
+  }
+  return { ok: true, access_token: data.access_token, expires_in: data.expires_in };
+}
+
+export interface IgComment {
+  id: string;
+  text?: string;
+  username?: string;
+  from?: { id?: string; username?: string };
+  timestamp?: string;
+}
+
+/**
+ * One page of a media object's comments.
+ * GET /{media_id}/comments?fields=id,text,username,from,timestamp&limit=50
+ * Pass the previous page's `next` URL to continue.
+ */
+export async function listComments(
+  env: Env,
+  token: string,
+  mediaIdOrNextUrl: string,
+): Promise<{ result: IgResult; comments: IgComment[]; next: string | null }> {
+  const url = mediaIdOrNextUrl.startsWith("https://")
+    ? mediaIdOrNextUrl
+    : `https://graph.instagram.com/${env.IG_API_VERSION}/${encodeURIComponent(mediaIdOrNextUrl)}/comments?fields=id,text,username,from,timestamp&limit=50`;
+  const res = await igGet(url, token);
+  const data = (res.data ?? {}) as { data?: IgComment[]; paging?: { next?: string } };
+  return { result: res.result, comments: data.data ?? [], next: data.paging?.next ?? null };
+}
+
+/** Parse Meta's "2026-12-12T10:00:00+0000" timestamps. */
+export function parseIgTime(ts: string | undefined): number | null {
+  if (!ts) return null;
+  const t = Date.parse(ts.replace(/([+-]\d{2})(\d{2})$/, "$1:$2"));
+  return Number.isNaN(t) ? null : t;
+}
+
+async function igGet(url: string, token: string | null): Promise<{ result: IgResult; data: unknown }> {
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      headers: token ? { authorization: `Bearer ${token}` } : {},
+      signal: AbortSignal.timeout(IG_TIMEOUT_MS),
+    });
+  } catch (err) {
+    return { result: { outcome: "transient", status: 0, message: String(err) }, data: null };
+  }
+  const usagePct = parseUsagePct(res.headers);
+  const body = await res.text();
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    // non-JSON body
+  }
+  if (res.ok) return { result: { outcome: "ok", status: res.status, usagePct }, data: parsed };
+  const err = (parsed as IgErrorBody | null)?.error;
+  const message = err?.message ?? body.slice(0, 300);
+  return {
+    result: {
+      outcome: classifyIgError(res.status, err?.code, err?.error_subcode, message),
+      status: res.status,
+      code: err?.code,
+      subcode: err?.error_subcode,
+      message,
+      usagePct,
+      body: body.slice(0, 2000),
+    },
+    data: parsed,
+  };
 }
 
 /**
