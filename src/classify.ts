@@ -8,7 +8,7 @@ export type Label = "wants_link" | "question" | "spam" | "other" | "review";
 export interface Classification {
   label: Label;
   confidence: number | null;
-  source: "keyword" | "decisions" | "fallback";
+  source: "keyword" | "decisions" | "fallback" | "manual";
   /** True when the rules couldn't decide; Phase 3 asks the Decisions API about these. */
   unclear: boolean;
 }

@@ -13,9 +13,9 @@ The full design is in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
 | 2. DM path | keyword classifier, private reply, rate budget, error matrix | done (live send untested against Meta) |
 | 3. Smart classify | Decisions API + review status | built; eval against the live API still to run |
 | 4. Public replies | Gemma reply + validator + fallbacks + delayed queue | built; reply eval against live Gemma still to run |
-| **5. Reliability** | reconciler, polling sweep, token refresh, DLQs, kill switch | **done** (sweep and refresh untested against Meta) |
-| 6. Skill + admin | `/admin/*` + Antigravity skill | next |
-| 7. Go live | DRY_RUN off on one Reel | |
+| 5. Reliability | reconciler, polling sweep, token refresh, DLQs, kill switch | done (sweep and refresh untested against Meta) |
+| **6. Admin** | `/admin/*` API | **done**; the Antigravity skill is left out for now |
+| 7. Go live | DRY_RUN off on one Reel | next |
 
 ## What Phase 1 does
 
@@ -38,11 +38,7 @@ The access token lives in KV under `ig_token`:
 npx wrangler kv key put --binding TOKENS --remote ig_token '{"access_token":"<long-lived token>"}'
 ```
 
-To resume after a pause (until `/admin/resume` exists in Phase 6):
-
-```bash
-npx wrangler kv key delete --binding TOKENS --remote paused
-```
+To resume after a pause, call `POST /admin/resume` (see the admin API below).
 
 **Before turning `DRY_RUN` off**, clear dry-run rows, or the people in them will count as already DM'd:
 
@@ -104,8 +100,8 @@ Cron jobs ([src/cron.ts](src/cron.ts)). Cron only cleans up; it never sends a DM
 | `0 * * * *` | **Polling sweep**: for each enabled Reel, reads its comments 50 at a time, up to 10 pages, stopping at the first page with a comment already in D1, and queues any it hasn't seen from the last 6.5 days. Catches missed webhooks. |
 | `30 3 * * *` (09:00 IST) | **Token refresh** when under 15 days are left (or the expiry is unknown), saving the new token and expiry in KV. If Meta rejects the token, sending pauses. Then the **daily summary**. |
 
-- **Dead letters**: consumers on `comments-dlq` and `replies-dlq` copy each dead message into the `dead_letters` table (migration `0002`), so the summary can count them and Phase 6 can replay them.
-- **Kill switch**: the `paused` KV key stops DMs, public replies, the sweep and requeueing. An expired token or permission error sets it automatically. Delete the key to resume (Phase 6 adds `/admin/pause` and `/admin/resume`), and the reconciler picks up everything that was held.
+- **Dead letters**: consumers on `comments-dlq` and `replies-dlq` copy each dead message into the `dead_letters` table (migration `0002`), so the summary can count them and `/admin/replay-dlq` can replay them.
+- **Kill switch**: the `paused` KV key stops DMs, public replies, the sweep and requeueing. An expired token or permission error sets it automatically. `POST /admin/resume` clears it, and the reconciler picks up everything that was held.
 - **Alerts**: pauses, spam blocks, token-refresh failures and the daily summary are logged with `alert: true`. If you set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`, they also go to that Telegram chat.
 - A comment retried after a crash now reuses its own one-DM-per-user reservation, so it is no longer marked `duplicate_user`. `DM_PER_HOUR = "0"` now stops DMs (it used to fall back to 600).
 
@@ -116,6 +112,38 @@ npm run db:migrate:remote                    # applies 0002_dead_letters.sql
 ```
 
 **Phase 5 done when:** killing the consumer mid-batch loses nothing, and an expired token pauses cleanly. Both are covered by tests in [test/cron.test.ts](test/cron.test.ts). Against Meta, still to confirm: whether the comments endpoint returns newest first (the sweep's early stop depends on it, plan §15.5), and the token-refresh response.
+
+## Admin API (Phase 6)
+
+Every request needs `Authorization: Bearer $ADMIN_TOKEN`. Without the secret set, `/admin/*` answers 503.
+
+| Endpoint | What it does |
+|---|---|
+| `GET /admin/stats?hours=24` | Counts by DM and reply status in the window, DMs in the last hour, budget left, dead letters per queue, dry-run flag, and the 24 h summary (token days left, paused, oldest pending). |
+| `GET /admin/reels` | All Reels with parsed keywords and FAQ. |
+| `POST /admin/reels` | Add a Reel (`media_id`, `keywords`, `dm_template` required; `title`, `faq`, `public_reply_rate`, `enabled` optional) or update one (send only what changes). `dm_template` is at most 1,000 characters. |
+| `POST /admin/reels/:media_id/disable` · `/enable` | Turn one Reel off or on. |
+| `GET /admin/review` | Comments waiting for your decision, oldest first, with hours left before the 6.5-day DM window closes. |
+| `POST /admin/review/:comment_id` | `{"action": "dm"}` queues the DM, which still respects the budget, one DM per person, pause and dry run, without being classified again. `{"action": "skip"}` drops it. |
+| `POST /admin/pause` · `/resume` | Kill switch. `{"reason": "..."}` is optional. |
+| `POST /admin/replay-dlq` · `/discard-dlq` | Requeue or delete up to `limit` (default and max 100) dead letters. Replaying is safe to repeat. |
+
+```bash
+npx wrangler secret put ADMIN_TOKEN   # e.g. the output of: openssl rand -hex 32
+export WORKER=https://insta-dm.<you>.workers.dev
+export ADMIN_TOKEN=...
+
+curl -s -X POST "$WORKER/admin/reels" -H "Authorization: Bearer $ADMIN_TOKEN" -H "content-type: application/json" \
+  -d '{"media_id":"<media id>","title":"Goa stays","keywords":["link","list"],"dm_template":"Here you go: https://...","faq":{"best_month":"October to March"},"public_reply_rate":0.7}'
+
+curl -s "$WORKER/admin/stats" -H "Authorization: Bearer $ADMIN_TOKEN"
+curl -s "$WORKER/admin/review" -H "Authorization: Bearer $ADMIN_TOKEN"
+curl -s -X POST "$WORKER/admin/review/<comment id>" -H "Authorization: Bearer $ADMIN_TOKEN" -d '{"action":"dm"}'
+curl -s -X POST "$WORKER/admin/pause" -H "Authorization: Bearer $ADMIN_TOKEN" -d '{"reason":"checking something"}'
+curl -s -X POST "$WORKER/admin/resume" -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+A Reel change reaches the webhook's Reel cache within 60 seconds.
 
 ## Develop
 
@@ -145,6 +173,6 @@ npm run deploy                # provisions the D1 database on first deploy
 npm run db:migrate:remote
 ```
 
-Then edit `scripts/seed-reel.sql` with your Reel's media ID and run it with `wrangler d1 execute insta-dm --remote --file scripts/seed-reel.sql`. Paste `https://<worker>/webhook` into the Meta app's webhook settings and subscribe to the `comments` field.
+Then add your Reel with `POST /admin/reels` (below). Paste `https://<worker>/webhook` into the Meta app's webhook settings and subscribe to the `comments` field.
 
 **Phase 1 done when:** a test comment shows up in D1 (`npx wrangler d1 execute insta-dm --remote --command "SELECT * FROM comments"`), and a repeated delivery doesn't add a second row.

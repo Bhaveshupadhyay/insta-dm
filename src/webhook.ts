@@ -127,7 +127,7 @@ export async function verifySignature(
 }
 
 /** Constant-time string compare (length leak only). */
-function safeEqual(a: string, b: string): boolean {
+export function safeEqual(a: string, b: string): boolean {
   const ab = encoder.encode(a);
   const bb = encoder.encode(b);
   if (ab.byteLength !== bb.byteLength) return false;

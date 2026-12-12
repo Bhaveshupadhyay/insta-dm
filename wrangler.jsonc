@@ -57,5 +57,5 @@
   //   GEMINI_API_KEY (optional: without it unclear comments keep their keyword label
   //   and public replies use the fallback templates)
   //   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (optional: alerts + daily summary)
-  //   (ADMIN_TOKEN arrives in Phase 6)
+  //   ADMIN_TOKEN (bearer token for /admin/*; long and random)
 }

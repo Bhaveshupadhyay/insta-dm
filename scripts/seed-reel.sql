@@ -1,7 +1,7 @@
 -- Add a Reel to track (replace the values), then:
 --   npx wrangler d1 execute insta-dm --local  --file scripts/seed-reel.sql
 --   npx wrangler d1 execute insta-dm --remote --file scripts/seed-reel.sql
--- Phase 6 replaces this with POST /admin/reels.
+-- Prefer POST /admin/reels (see README); this is for local development.
 INSERT INTO reels (media_id, title, keywords, dm_template, enabled, created_at)
 VALUES (
   'REPLACE_WITH_MEDIA_ID',

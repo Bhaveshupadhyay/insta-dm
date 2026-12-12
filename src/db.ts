@@ -13,6 +13,12 @@ export async function getReel(db: D1Database, mediaId: string): Promise<ReelRow 
   return db.prepare("SELECT * FROM reels WHERE media_id = ?").bind(mediaId).first<ReelRow>();
 }
 
+export interface Claim {
+  attempts: number;
+  /** You approved this comment from review: send the DM without classifying. */
+  approved: boolean;
+}
+
 /**
  * Claim a comment by moving it to `sending`. Returns the attempt number, or
  * null when someone else has it or it is already finished.
@@ -26,7 +32,7 @@ export async function claimComment(
   db: D1Database,
   msg: CommentMessage,
   now: number,
-): Promise<number | null> {
+): Promise<Claim | null> {
   const inserted = await db
     .prepare(
       `INSERT INTO comments
@@ -37,17 +43,18 @@ export async function claimComment(
     )
     .bind(msg.comment_id, msg.media_id, msg.user_id, msg.username, msg.text, msg.ts, now)
     .run();
-  if (inserted.meta.changes === 1) return 1;
+  if (inserted.meta.changes === 1) return { attempts: 1, approved: false };
 
   const retaken = await db
     .prepare(
       `UPDATE comments SET dm_status = 'sending', attempts = attempts + 1, updated_at = ?
        WHERE comment_id = ? AND dm_status = 'pending'
-       RETURNING attempts`,
+       RETURNING attempts, label, label_source`,
     )
     .bind(now, msg.comment_id)
-    .first<{ attempts: number }>();
-  return retaken?.attempts ?? null;
+    .first<{ attempts: number; label: string | null; label_source: string | null }>();
+  if (!retaken) return null;
+  return { attempts: retaken.attempts, approved: retaken.label_source === "manual" && retaken.label === "wants_link" };
 }
 
 export async function setDmStatus(

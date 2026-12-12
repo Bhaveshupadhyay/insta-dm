@@ -58,15 +58,15 @@ async function prepare(msg: Message<CommentMessage>, env: Env): Promise<Prepared
   const now = Date.now();
 
   // Claim. If the claim itself fails, nothing is recorded yet: retry.
-  let attempts: number | null;
+  let claim: Awaited<ReturnType<typeof claimComment>>;
   try {
-    attempts = await claimComment(env.DB, c, now);
+    claim = await claimComment(env.DB, c, now);
   } catch (err) {
     log("error", "consumer.claim_failed", { comment_id: c.comment_id, error: String(err) });
     msg.retry({ delaySeconds: CLAIM_RETRY_DELAY_S });
     return null;
   }
-  if (attempts === null) {
+  if (claim === null) {
     log("info", "consumer.duplicate_dropped", { comment_id: c.comment_id });
     msg.ack();
     return null;
@@ -86,10 +86,12 @@ async function prepare(msg: Message<CommentMessage>, env: Env): Promise<Prepared
       msg.ack();
       return null;
     }
-    const cls = classifyByKeywords(c.text, parseKeywords(reel.keywords));
-    return { msg, reel, attempts, cls, now };
+    const cls: Classification = claim.approved
+      ? { label: "wants_link", confidence: 1, source: "manual", unclear: false }
+      : classifyByKeywords(c.text, parseKeywords(reel.keywords));
+    return { msg, reel, attempts: claim.attempts, cls, now };
   } catch (err) {
-    await releaseAfterError(env, msg, attempts, err, false);
+    await releaseAfterError(env, msg, claim.attempts, err, false);
     return null;
   }
 }
@@ -266,7 +268,7 @@ async function finish(p: Prepared, env: Env) {
     await setDmStatus(env.DB, c.comment_id, "pending", now, reason);
   }
 
-  /** Stop all sending until someone resumes (Phase 6 adds /admin/resume). */
+  /** Stop all sending until someone calls POST /admin/resume. */
   async function pauseAndRetry(reason: string) {
     await env.TOKENS.put(PAUSED_KEY, JSON.stringify({ reason, at: now }));
     await release(`paused:${reason}`);

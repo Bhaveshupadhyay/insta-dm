@@ -1,0 +1,366 @@
+/**
+ * /admin/* endpoints (plan §10). Every request needs
+ * `Authorization: Bearer <ADMIN_TOKEN>`.
+ *
+ *   GET  /admin/stats?hours=24
+ *   GET  /admin/reels                    POST /admin/reels
+ *   POST /admin/reels/:media_id/disable  POST /admin/reels/:media_id/enable
+ *   GET  /admin/review                   POST /admin/review/:comment_id  {action: "dm" | "skip"}
+ *   POST /admin/pause {reason?}          POST /admin/resume
+ *   POST /admin/replay-dlq {limit?}      POST /admin/discard-dlq {limit?}
+ */
+import { EXPIRE_AFTER_MS } from "./consumer";
+import { buildSummary } from "./cron";
+import { PAUSED_KEY } from "./instagram";
+import { log } from "./log";
+import { dmBudgetLeft, HOUR_MS } from "./ratelimit";
+import type { CommentMessage, Env, ReelRow, ReplyMessage } from "./types";
+import { safeEqual, resetReelCache } from "./webhook";
+
+const MAX_DM_CHARS = 1000; // Instagram's message text limit
+const DLQ_BATCH_MAX = 100;
+
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+const json = (data: unknown, status = 200) =>
+  new Response(JSON.stringify(data, null, 2), { status, headers: { "content-type": "application/json" } });
+
+export async function handleAdmin(request: Request, env: Env): Promise<Response> {
+  if (!env.ADMIN_TOKEN) return json({ error: "ADMIN_TOKEN is not set" }, 503);
+  const auth = request.headers.get("authorization") ?? "";
+  const token = auth.startsWith("Bearer ") ? auth.slice("Bearer ".length) : "";
+  if (!token || !safeEqual(token, env.ADMIN_TOKEN)) return json({ error: "unauthorized" }, 401);
+
+  const url = new URL(request.url);
+  // "/admin/reels/123/disable" → parts ["reels", "123", "disable"], route "POST /reels/:id/disable"
+  const parts = url.pathname.replace(/\/+$/, "").split("/").slice(2).map(decodeURIComponent);
+  const id = parts[1];
+  const shape = (parts[0] === "reels" || parts[0] === "review") && parts.length > 1 ? [parts[0], ":id", ...parts.slice(2)] : parts;
+  const route = `${request.method} /${shape.join("/")}`;
+
+  try {
+    switch (route) {
+      case "GET /stats":
+        return json(await stats(env, url));
+      case "GET /reels":
+        return json(await listReels(env));
+      case "POST /reels":
+        return json(await upsertReel(env, await body(request)));
+      case "POST /reels/:id/disable":
+        return json(await setReelEnabled(env, id, false));
+      case "POST /reels/:id/enable":
+        return json(await setReelEnabled(env, id, true));
+      case "GET /review":
+        return json(await listReview(env));
+      case "POST /review/:id":
+        return json(await decideReview(env, id, await body(request)));
+      case "POST /pause":
+        return json(await pause(env, await body(request)));
+      case "POST /resume":
+        return json(await resume(env));
+      case "POST /replay-dlq":
+        return json(await replayDlq(env, await body(request)));
+      case "POST /discard-dlq":
+        return json(await discardDlq(env, await body(request)));
+      default:
+        return json({ error: "not found" }, 404);
+    }
+  } catch (err) {
+    if (err instanceof HttpError) return json({ error: err.message }, err.status);
+    log("error", "admin.error", { route, error: String(err) });
+    return json({ error: "internal error" }, 500);
+  }
+}
+
+async function body(request: Request): Promise<Record<string, unknown>> {
+  const text = await request.text();
+  if (!text.trim()) return {};
+  try {
+    const v = JSON.parse(text);
+    if (v && typeof v === "object" && !Array.isArray(v)) return v as Record<string, unknown>;
+  } catch {
+    // fall through
+  }
+  throw new HttpError(400, "body must be a JSON object");
+}
+
+// ---------- stats ----------
+
+async function stats(env: Env, url: URL) {
+  const hours = Math.min(24 * 30, Math.max(1, Number(url.searchParams.get("hours")) || 24));
+  const now = Date.now();
+  const since = now - hours * HOUR_MS;
+  const counts = async (col: "dm_status" | "reply_status") => {
+    const { results } = await env.DB.prepare(
+      `SELECT ${col} AS k, COUNT(*) AS n FROM comments WHERE updated_at > ? GROUP BY ${col} ORDER BY ${col}`,
+    )
+      .bind(since)
+      .all<{ k: string; n: number }>();
+    return Object.fromEntries(results.map((r) => [r.k, r.n]));
+  };
+  const dmsLastHour = await env.DB.prepare("SELECT COUNT(*) AS n FROM comments WHERE dm_sent_at > ?")
+    .bind(now - HOUR_MS)
+    .first<{ n: number }>();
+  const deadByQueue = await env.DB.prepare(
+    "SELECT queue, COUNT(*) AS n FROM dead_letters WHERE replayed_at IS NULL GROUP BY queue",
+  ).all<{ queue: string; n: number }>();
+
+  return {
+    window_hours: hours,
+    dm_status: await counts("dm_status"),
+    reply_status: await counts("reply_status"),
+    dms_last_hour: dmsLastHour?.n ?? 0,
+    dm_budget_left: Math.max(0, await dmBudgetLeft(env, now)),
+    dead_letters: Object.fromEntries(deadByQueue.results.map((r) => [r.queue, r.n])),
+    dry_run: env.DRY_RUN !== "false",
+    summary_24h: await buildSummary(env, now),
+  };
+}
+
+// ---------- reels ----------
+
+function reelOut(r: ReelRow) {
+  return {
+    media_id: r.media_id,
+    title: r.title,
+    keywords: safeParse(r.keywords, []),
+    dm_template: r.dm_template,
+    faq: r.faq ? safeParse(r.faq, r.faq) : null,
+    public_reply_rate: r.public_reply_rate,
+    enabled: Boolean(r.enabled),
+    created_at: r.created_at,
+  };
+}
+
+function safeParse<T>(s: string, fallback: T): unknown {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return fallback;
+  }
+}
+
+async function listReels(env: Env) {
+  const { results } = await env.DB.prepare("SELECT * FROM reels ORDER BY created_at DESC").all<ReelRow>();
+  return { reels: results.map(reelOut) };
+}
+
+/**
+ * Add a Reel or update one. Required for a new Reel: media_id, keywords,
+ * dm_template. On update, fields left out keep their current values.
+ */
+async function upsertReel(env: Env, b: Record<string, unknown>) {
+  const mediaId = b.media_id;
+  if (typeof mediaId !== "string" || !/^[\w-]{1,64}$/.test(mediaId)) {
+    throw new HttpError(400, "media_id is required (the Reel's Instagram media ID)");
+  }
+  const existing = await env.DB.prepare("SELECT * FROM reels WHERE media_id = ?").bind(mediaId).first<ReelRow>();
+
+  let keywords: string | undefined;
+  if (b.keywords !== undefined) {
+    if (!Array.isArray(b.keywords) || !b.keywords.every((k) => typeof k === "string" && k.trim())) {
+      throw new HttpError(400, "keywords must be an array of non-empty strings");
+    }
+    keywords = JSON.stringify(b.keywords.map((k: string) => k.trim()));
+  }
+  let dmTemplate: string | undefined;
+  if (b.dm_template !== undefined) {
+    if (typeof b.dm_template !== "string" || !b.dm_template.trim()) throw new HttpError(400, "dm_template must be a non-empty string");
+    if (b.dm_template.length > MAX_DM_CHARS) throw new HttpError(400, `dm_template must be at most ${MAX_DM_CHARS} characters`);
+    dmTemplate = b.dm_template;
+  }
+  let faq: string | null | undefined;
+  if (b.faq !== undefined) {
+    faq = b.faq === null ? null : typeof b.faq === "string" ? b.faq : JSON.stringify(b.faq);
+  }
+  let rate: number | undefined;
+  if (b.public_reply_rate !== undefined) {
+    if (typeof b.public_reply_rate !== "number" || b.public_reply_rate < 0 || b.public_reply_rate > 1) {
+      throw new HttpError(400, "public_reply_rate must be a number from 0 to 1");
+    }
+    rate = b.public_reply_rate;
+  }
+  if (b.title !== undefined && b.title !== null && typeof b.title !== "string") throw new HttpError(400, "title must be a string");
+  if (b.enabled !== undefined && typeof b.enabled !== "boolean") throw new HttpError(400, "enabled must be true or false");
+
+  if (!existing && (keywords === undefined || dmTemplate === undefined)) {
+    throw new HttpError(400, "a new Reel needs keywords and dm_template");
+  }
+
+  const row = {
+    title: b.title !== undefined ? (b.title as string | null) : (existing?.title ?? null),
+    keywords: keywords ?? existing!.keywords,
+    dm_template: dmTemplate ?? existing!.dm_template,
+    faq: faq !== undefined ? faq : (existing?.faq ?? null),
+    public_reply_rate: rate ?? existing?.public_reply_rate ?? 1,
+    enabled: b.enabled !== undefined ? (b.enabled ? 1 : 0) : (existing?.enabled ?? 1),
+  };
+  const saved = await env.DB.prepare(
+    `INSERT INTO reels (media_id, title, keywords, dm_template, faq, public_reply_rate, enabled, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(media_id) DO UPDATE SET
+       title = excluded.title, keywords = excluded.keywords, dm_template = excluded.dm_template,
+       faq = excluded.faq, public_reply_rate = excluded.public_reply_rate, enabled = excluded.enabled
+     RETURNING *`,
+  )
+    .bind(mediaId, row.title, row.keywords, row.dm_template, row.faq, row.public_reply_rate, row.enabled, Date.now())
+    .first<ReelRow>();
+  resetReelCache();
+  log("info", "admin.reel_saved", { media_id: mediaId, created: !existing });
+  return { created: !existing, reel: reelOut(saved!) };
+}
+
+async function setReelEnabled(env: Env, mediaId: string, enabled: boolean) {
+  const saved = await env.DB.prepare("UPDATE reels SET enabled = ? WHERE media_id = ? RETURNING *")
+    .bind(enabled ? 1 : 0, mediaId)
+    .first<ReelRow>();
+  if (!saved) throw new HttpError(404, "no such Reel");
+  resetReelCache();
+  log("info", enabled ? "admin.reel_enabled" : "admin.reel_disabled", { media_id: mediaId });
+  return { reel: reelOut(saved) };
+}
+
+// ---------- review ----------
+
+async function listReview(env: Env) {
+  const now = Date.now();
+  const { results } = await env.DB.prepare(
+    `SELECT c.comment_id, c.media_id, r.title AS reel_title, c.username, c.text, c.label_source, c.confidence, c.commented_at
+     FROM comments c LEFT JOIN reels r ON r.media_id = c.media_id
+     WHERE c.dm_status = 'review' AND c.commented_at > ?
+     ORDER BY c.commented_at ASC LIMIT 100`,
+  )
+    .bind(now - EXPIRE_AFTER_MS)
+    .all<Record<string, unknown> & { commented_at: number }>();
+  return {
+    review: results.map((r) => ({
+      ...r,
+      hours_left_to_dm: Math.max(0, Math.floor((r.commented_at + EXPIRE_AFTER_MS - now) / HOUR_MS)),
+    })),
+  };
+}
+
+/**
+ * Approve ("dm") or reject ("skip") a comment waiting in review. An approved
+ * comment goes back on the queue and through the normal DM path (budget,
+ * one DM per user, pause, dry run), skipping classification.
+ */
+async function decideReview(env: Env, commentId: string, b: Record<string, unknown>) {
+  const action = b.action;
+  if (action !== "dm" && action !== "skip") throw new HttpError(400, 'action must be "dm" or "skip"');
+  const now = Date.now();
+
+  if (action === "skip") {
+    const row = await env.DB.prepare(
+      `UPDATE comments SET dm_status = 'skipped', reply_status = 'skipped', last_error = 'review:skip', updated_at = ?
+       WHERE comment_id = ? AND dm_status = 'review' RETURNING comment_id`,
+    )
+      .bind(now, commentId)
+      .first();
+    if (!row) throw new HttpError(409, "comment is not waiting for review");
+    log("info", "admin.review_skip", { comment_id: commentId });
+    return { comment_id: commentId, dm_status: "skipped" };
+  }
+
+  const row = await env.DB.prepare(
+    `UPDATE comments SET dm_status = 'pending', label = 'wants_link', label_source = 'manual', confidence = 1,
+       last_error = 'review:approved', updated_at = ?
+     WHERE comment_id = ? AND dm_status = 'review' AND commented_at > ?
+     RETURNING comment_id, media_id, user_id, username, text, commented_at`,
+  )
+    .bind(now, commentId, now - EXPIRE_AFTER_MS)
+    .first<{ comment_id: string; media_id: string; user_id: string; username: string | null; text: string | null; commented_at: number }>();
+  if (!row) throw new HttpError(409, "comment is not waiting for review, or is too old to DM");
+  const msg: CommentMessage = {
+    comment_id: row.comment_id,
+    media_id: row.media_id,
+    user_id: row.user_id,
+    username: row.username,
+    text: row.text,
+    ts: row.commented_at,
+  };
+  await env.COMMENTS_Q.send(msg, { contentType: "json" });
+  log("info", "admin.review_dm", { comment_id: commentId });
+  return { comment_id: commentId, dm_status: "pending", queued: true };
+}
+
+// ---------- kill switch ----------
+
+async function pause(env: Env, b: Record<string, unknown>) {
+  const reason = typeof b.reason === "string" && b.reason.trim() ? b.reason.trim().slice(0, 200) : "manual";
+  const value = { reason: `admin:${reason}`, at: Date.now() };
+  await env.TOKENS.put(PAUSED_KEY, JSON.stringify(value));
+  log("warn", "admin.paused", value);
+  return { paused: value };
+}
+
+async function resume(env: Env) {
+  const was = await env.TOKENS.get(PAUSED_KEY);
+  await env.TOKENS.delete(PAUSED_KEY);
+  log("warn", "admin.resumed", { was });
+  return { resumed: true, was: was ? safeParse(was, was) : null };
+}
+
+// ---------- dead letters ----------
+
+function dlqLimit(b: Record<string, unknown>) {
+  const n = b.limit === undefined ? DLQ_BATCH_MAX : Number(b.limit);
+  if (!Number.isInteger(n) || n < 1 || n > DLQ_BATCH_MAX) throw new HttpError(400, `limit must be 1–${DLQ_BATCH_MAX}`);
+  return n;
+}
+
+async function openDeadLetters(env: Env, limit: number) {
+  const { results } = await env.DB.prepare(
+    "SELECT id, queue, body FROM dead_letters WHERE replayed_at IS NULL ORDER BY received_at ASC LIMIT ?",
+  )
+    .bind(limit)
+    .all<{ id: number; queue: string; body: string }>();
+  return results;
+}
+
+/**
+ * Put dead messages back on their original queue. Safe to repeat: the
+ * consumers drop comments that are already finished and replies that aren't
+ * `queued` any more.
+ */
+async function replayDlq(env: Env, b: Record<string, unknown>) {
+  const rows = await openDeadLetters(env, dlqLimit(b));
+  const comments: CommentMessage[] = [];
+  const replies: ReplyMessage[] = [];
+  const unknown: number[] = [];
+  for (const r of rows) {
+    const msg = safeParse(r.body, null);
+    if (r.queue === "comments-dlq" && msg) comments.push(msg as CommentMessage);
+    else if (r.queue === "replies-dlq" && msg) replies.push(msg as ReplyMessage);
+    else unknown.push(r.id);
+  }
+  if (comments.length) await env.COMMENTS_Q.sendBatch(comments.map((body) => ({ body, contentType: "json" })));
+  if (replies.length) await env.REPLIES_Q.sendBatch(replies.map((body) => ({ body, contentType: "json" })));
+
+  const done = rows.filter((r) => !unknown.includes(r.id));
+  if (done.length) {
+    const now = Date.now();
+    await env.DB.batch(done.map((r) => env.DB.prepare("UPDATE dead_letters SET replayed_at = ? WHERE id = ?").bind(now, r.id)));
+  }
+  const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM dead_letters WHERE replayed_at IS NULL").first<{ n: number }>();
+  log("info", "admin.replay_dlq", { comments: comments.length, replies: replies.length, unreadable: unknown.length });
+  return { replayed: { comments: comments.length, replies: replies.length }, unreadable: unknown, remaining: left?.n ?? 0 };
+}
+
+/** Drop dead messages without replaying them (their D1 rows are untouched). */
+async function discardDlq(env: Env, b: Record<string, unknown>) {
+  const rows = await openDeadLetters(env, dlqLimit(b));
+  if (rows.length) {
+    await env.DB.batch(rows.map((r) => env.DB.prepare("DELETE FROM dead_letters WHERE id = ?").bind(r.id)));
+  }
+  const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM dead_letters WHERE replayed_at IS NULL").first<{ n: number }>();
+  log("info", "admin.discard_dlq", { discarded: rows.length });
+  return { discarded: rows.length, remaining: left?.n ?? 0 };
+}

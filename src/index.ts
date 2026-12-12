@@ -1,3 +1,4 @@
+import { handleAdmin } from "./admin";
 import { handleComments } from "./consumer";
 import { runCron } from "./cron";
 import { handleDeadLetters } from "./dlq";
@@ -14,6 +15,7 @@ export default {
       if (request.method === "POST") return handleEvent(request, env);
       return new Response("method not allowed", { status: 405, headers: { allow: "GET, POST" } });
     }
+    if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) return handleAdmin(request, env);
     if (url.pathname === "/health") return new Response("ok");
     return new Response("not found", { status: 404 });
   },

@@ -21,6 +21,8 @@ export interface Env {
   /** Optional: alerts and the daily summary go to this Telegram chat. */
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_CHAT_ID?: string;
+  /** Bearer token for /admin/*. Without it the admin API answers 503. */
+  ADMIN_TOKEN?: string;
 }
 
 /** What the webhook puts on the comments-in queue. */
