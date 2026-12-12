@@ -16,7 +16,7 @@ export interface Env {
   IG_APP_SECRET: string;
   WEBHOOK_VERIFY_TOKEN: string;
   IG_USER_ID: string;
-  /** Optional: without it, unclear comments keep their keyword label. */
+  /** Decides every DM. Without it, comments go to `review` and nobody is DM'd. */
   GEMINI_API_KEY?: string;
   /** Optional: alerts and the daily summary go to this Telegram chat. */
   TELEGRAM_BOT_TOKEN?: string;

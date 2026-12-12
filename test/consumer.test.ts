@@ -1,5 +1,6 @@
 import { createExecutionContext, createMessageBatch, env, getQueueResult } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DECISIONS_MAX_ATTEMPTS, decisionsRetryDelay, isTransientDecisionsError } from "../src/consumer";
 import worker from "../src/index";
 import type { CommentMessage, Env } from "../src/types";
 import { addReel, commentRow, resetDb } from "./helpers";
@@ -22,7 +23,26 @@ function msg(body: Partial<CommentMessage> = {}, id = `m${++seq}`) {
   };
 }
 
-async function run(messages: ReturnType<typeof msg>[], e: Env = env) {
+// Every DM is decided by the Decisions API, so the tests run with a key and a
+// fetch stub that answers Decisions calls with `verdict(text)` and Instagram
+// calls with `ig(url, init)`.
+const gem = { ...env, GEMINI_API_KEY: "gem-key" } as Env;
+const ASKS = new Set(["link plz", "link?", "bhejo"]);
+type Verdict = { choice: string; wants_link: number };
+const defaultVerdict = (text: string): Verdict =>
+  ASKS.has(text) ? { choice: "wants_link", wants_link: 0.95 } : { choice: "other", wants_link: 0.05 };
+let verdict: (text: string) => Verdict;
+let decisionsDown: Response | "network" | null;
+let ig: (url: string, init?: RequestInit) => Promise<Response>;
+let fetchSpy: ReturnType<typeof vi.spyOn>;
+
+const urlOf = (input: unknown) => String(input instanceof Request ? input.url : input);
+const callsTo = (part: string) => fetchSpy.mock.calls.filter((c: unknown[]) => urlOf(c[0]).includes(part));
+const igCalls = () => callsTo("graph.instagram.com");
+const decisionCalls = () => callsTo("/v1beta/decisions");
+const sentComments = (call: unknown[]) => JSON.parse(JSON.parse((call[1] as RequestInit).body as string).input).comments;
+
+async function run(messages: ReturnType<typeof msg>[], e: Env = gem) {
   const batch = createMessageBatch<CommentMessage>("comments-in", messages);
   // getQueueResult() doesn't record retry delays, so capture them here.
   const delays = new Map<string, number | undefined>();
@@ -42,7 +62,7 @@ async function run(messages: ReturnType<typeof msg>[], e: Env = env) {
   };
 }
 
-const live = { ...env, DRY_RUN: "false" } as Env;
+const live = { ...gem, DRY_RUN: "false" } as Env;
 
 async function recipients() {
   return (await env.DB.prepare("SELECT * FROM dm_recipients").all()).results;
@@ -66,6 +86,24 @@ function igResponse(status: number, body: unknown = { recipient_id: "1", message
 beforeEach(async () => {
   await resetDb();
   await addReel("reel-1");
+  verdict = defaultVerdict;
+  decisionsDown = null;
+  ig = async () => igResponse(200);
+  fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = urlOf(input);
+    if (!url.includes("/v1beta/decisions")) return ig(url, init);
+    if (decisionsDown === "network") throw new TypeError("fetch failed");
+    if (decisionsDown) return decisionsDown.clone();
+    const comments: Record<string, string> = JSON.parse(JSON.parse(init!.body as string).input).comments;
+    const answers = Object.fromEntries(
+      Object.entries(comments).map(([k, text]) => {
+        const v = verdict(text);
+        const rest = (1 - v.wants_link) / 3;
+        return [k, { type: "choice", choice: v.choice, probabilities: { wants_link: v.wants_link, other: rest, question: rest, spam: rest }, confidence: 0.9 }];
+      }),
+    );
+    return Response.json({ answers });
+  });
 });
 afterEach(() => vi.restoreAllMocks());
 
@@ -104,22 +142,25 @@ describe("claim and checks", () => {
 });
 
 describe("classification", () => {
-  it("records a dry-run DM for a link request", async () => {
+  it("records a dry-run DM for a link request the Decisions API approves", async () => {
     await run([msg()]);
     const row = await commentRow("c-1");
-    expect(row).toMatchObject({ label: "wants_link", confidence: 1, label_source: "keyword", dm_status: "dry_run" });
+    expect(row).toMatchObject({ label: "wants_link", confidence: 0.95, label_source: "decisions", dm_status: "dry_run" });
     expect(row!.dm_sent_at).toBeTypeOf("number");
     expect(await recipients()).toHaveLength(1);
   });
 
   it.each([
-    ["amazing video bhai", "skipped", "other"],
-    ["check my profile 🔥", "skipped", "spam"],
-    ["which camera do you use?", "skipped", "question"],
-    ["I watched this three times, can you please share the link with me", "review", "review"],
-  ])("%j → %s (%s)", async (text, status, label) => {
+    ["I don't need the link", { choice: "other", wants_link: 0.04 }, "skipped", "other"],
+    ["amazing video bhai", { choice: "other", wants_link: 0.02 }, "skipped", "other"],
+    ["check my profile 🔥", { choice: "spam", wants_link: 0.01 }, "skipped", "spam"],
+    ["which camera do you use?", { choice: "question", wants_link: 0.1 }, "skipped", "question"],
+    ["I watched this three times, can you please share the link with me", { choice: "wants_link", wants_link: 0.65 }, "review", "review"],
+  ])("%j → %s (%s), never decided by keywords", async (text, v, status, label) => {
+    verdict = () => v;
     await run([msg({ text })]);
-    expect(await commentRow("c-1")).toMatchObject({ dm_status: status, label, dm_sent_at: null });
+    expect(decisionCalls()).toHaveLength(1);
+    expect(await commentRow("c-1")).toMatchObject({ dm_status: status, label, label_source: "decisions", dm_sent_at: null });
     expect(await recipients()).toHaveLength(0);
   });
 
@@ -189,11 +230,10 @@ describe("live sending (DRY_RUN=false, Instagram mocked)", () => {
   });
 
   it("sends the Reel's DM template as a private reply", async () => {
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(igResponse(200));
     const result = await run([msg({}, "m")], live);
     expect(result.explicitAcks).toEqual(["m"]);
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    expect(igCalls()).toHaveLength(1);
+    const [url, init] = igCalls()[0] as [string, RequestInit];
     expect(url).toBe(`https://graph.instagram.com/${env.IG_API_VERSION}/${env.IG_USER_ID}/messages`);
     expect(new Headers(init.headers).get("authorization")).toBe("Bearer tok-123");
     expect(JSON.parse(init.body as string)).toEqual({
@@ -204,13 +244,13 @@ describe("live sending (DRY_RUN=false, Instagram mocked)", () => {
   });
 
   it("treats 'already replied' as sent", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(igResponse(400, { error: { code: 10900, message: "Activity already replied to" } }));
+    ig = async () => igResponse(400, { error: { code: 10900, message: "Activity already replied to" } });
     await run([msg()], live);
     expect(await commentRow("c-1")).toMatchObject({ dm_status: "sent", last_error: "already_replied" });
   });
 
   it("retries in 5–15 min on a Meta rate limit and frees the reservation", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(igResponse(400, { error: { code: 613, message: "Calls within one hour exceeded" } }));
+    ig = async () => igResponse(400, { error: { code: 613, message: "Calls within one hour exceeded" } });
     const result = await run([msg({}, "m")], live);
     const delay = result.retryMessages[0].delaySeconds!;
     expect(delay).toBeGreaterThanOrEqual(300);
@@ -220,38 +260,36 @@ describe("live sending (DRY_RUN=false, Instagram mocked)", () => {
   });
 
   it("backs off on a 5xx or network error", async () => {
-    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("connection reset"));
+    ig = async () => {
+      throw new Error("connection reset");
+    };
     const result = await run([msg({}, "m")], live);
     expect(result.retryMessages[0].delaySeconds).toBeGreaterThanOrEqual(30);
     expect((await commentRow("c-1"))!.dm_status).toBe("pending");
   });
 
   it("pauses all sending on an expired token, then holds later DMs without calling Instagram", async () => {
-    const fetchSpy = vi
-      .spyOn(globalThis, "fetch")
-      .mockResolvedValue(igResponse(401, { error: { code: 190, error_subcode: 463, message: "Session has expired" } }));
+    ig = async () => igResponse(401, { error: { code: 190, error_subcode: 463, message: "Session has expired" } });
     const first = await run([msg({}, "a")], live);
     expect(first.retryMessages).toEqual([{ msgId: "a", delaySeconds: 900 }]);
     expect(JSON.parse((await env.TOKENS.get("paused"))!)).toMatchObject({ reason: "auth:190" });
 
     const second = await run([msg({ comment_id: "c-2", user_id: "2222" }, "b")], live);
     expect(second.retryMessages).toEqual([{ msgId: "b", delaySeconds: 900 }]);
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(igCalls()).toHaveLength(1);
     expect(await commentRow("c-2")).toMatchObject({ dm_status: "pending", last_error: "paused" });
   });
 
   it("pauses when there is no access token in KV", async () => {
     await env.TOKENS.delete("ig_token");
-    const fetchSpy = vi.spyOn(globalThis, "fetch");
     await run([msg()], live);
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(igCalls()).toHaveLength(0);
     expect(JSON.parse((await env.TOKENS.get("paused"))!)).toMatchObject({ reason: "no_access_token" });
   });
 
   it("marks a deleted comment failed and lets the user's next comment get the DM", async () => {
-    vi.spyOn(globalThis, "fetch")
-      .mockResolvedValueOnce(igResponse(400, { error: { code: 100, error_subcode: 33, message: "Object does not exist" } }))
-      .mockResolvedValueOnce(igResponse(200));
+    const replies = [igResponse(400, { error: { code: 100, error_subcode: 33, message: "Object does not exist" } }), igResponse(200)];
+    ig = async () => replies.shift()!;
     const result = await run([msg({}, "m"), msg({ comment_id: "c-2" }, "n")], live);
     expect(result.explicitAcks).toEqual(["m", "n"]);
     expect((await commentRow("c-1"))!.dm_status).toBe("failed");
@@ -259,90 +297,142 @@ describe("live sending (DRY_RUN=false, Instagram mocked)", () => {
   });
 
   it("records Meta's usage header so budget retries slow down", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      igResponse(200, {}, { "x-app-usage": JSON.stringify({ call_count: 91, total_time: 3, total_cputime: 2 }) }),
-    );
+    ig = async () => igResponse(200, {}, { "x-app-usage": JSON.stringify({ call_count: 91, total_time: 3, total_cputime: 2 }) });
     await run([msg()], live);
     expect(await env.TOKENS.get("ig_usage_high")).toBe("91");
   });
 });
 
-describe("Decisions API for unclear comments (Gemini mocked)", () => {
-  const withKey = { ...env, GEMINI_API_KEY: "gem-key" } as Env;
-
-  function decisionsReturning(answers: Record<string, { choice: string; wants_link: number }>) {
-    return vi.spyOn(globalThis, "fetch").mockImplementation(async (input: RequestInfo | URL) => {
-      expect(String(input)).toContain("/v1beta/decisions");
-      const out = Object.fromEntries(
-        Object.entries(answers).map(([k, a]) => [
-          k,
-          { type: "choice", choice: a.choice, probabilities: { wants_link: a.wants_link, other: 1 - a.wants_link, question: 0, spam: 0 }, confidence: 0.9 },
-        ]),
-      );
-      return Response.json({ answers: out });
-    });
-  }
-
-  it("sends only unclear comments, in one call per Reel, and applies the thresholds", async () => {
-    const spy = decisionsReturning({
-      q0: { choice: "wants_link", wants_link: 0.93 },
-      q1: { choice: "wants_link", wants_link: 0.65 },
-      q2: { choice: "other", wants_link: 0.02 },
-    });
-    await run(
-      [
-        msg({ comment_id: "kw", user_id: "u0", text: "link" }), // keyword rule, no API call
-        msg({ comment_id: "c-1", user_id: "u1", text: "where can I get the full itinerary you followed in this video" }),
-        msg({ comment_id: "c-2", user_id: "u2", text: "wow can you also share this with my sister she would love it" }),
-        msg({ comment_id: "c-3", user_id: "u3", text: "this is so beautiful" }),
-      ],
-      withKey,
-    );
-    expect(spy).toHaveBeenCalledTimes(1);
-    const body = JSON.parse((spy.mock.calls[0][1] as RequestInit).body as string);
-    expect(Object.values(JSON.parse(body.input).comments)).toHaveLength(3);
-
-    expect(await commentRow("kw")).toMatchObject({ label: "wants_link", label_source: "keyword", dm_status: "dry_run" });
+describe("Decisions API decides every DM (Gemini mocked)", () => {
+  it("sends every comment with text, in one call per Reel, and applies the thresholds", async () => {
+    const v: Record<string, Verdict> = {
+      link: { choice: "wants_link", wants_link: 0.93 },
+      "wow can you also share this with my sister she would love it": { choice: "wants_link", wants_link: 0.65 },
+      "this is so beautiful": { choice: "other", wants_link: 0.02 },
+    };
+    verdict = (t) => v[t];
+    await run([
+      msg({ comment_id: "c-1", user_id: "u1", text: "link" }),
+      msg({ comment_id: "c-2", user_id: "u2", text: "wow can you also share this with my sister she would love it" }),
+      msg({ comment_id: "c-3", user_id: "u3", text: "this is so beautiful" }),
+    ]);
+    expect(decisionCalls()).toHaveLength(1);
+    expect(Object.values(sentComments(decisionCalls()[0]))).toHaveLength(3);
     expect(await commentRow("c-1")).toMatchObject({ label: "wants_link", label_source: "decisions", confidence: 0.93, dm_status: "dry_run" });
     expect(await commentRow("c-2")).toMatchObject({ label: "review", label_source: "decisions", confidence: 0.65, dm_status: "review" });
     expect(await commentRow("c-3")).toMatchObject({ label: "other", label_source: "decisions", dm_status: "skipped" });
   });
 
+  it("passes the Reel's keywords as request phrases, not as a match", async () => {
+    await run([msg()]);
+    const body = JSON.parse((decisionCalls()[0][1] as RequestInit).body as string);
+    expect(JSON.parse(body.input)).toMatchObject({ reel_title: "Test reel", request_phrases: ["link"] });
+  });
+
   it("makes one call per Reel when a batch spans Reels", async () => {
     await addReel("reel-2");
-    const spy = decisionsReturning({ q0: { choice: "other", wants_link: 0.1 } });
-    await run(
-      [
-        msg({ comment_id: "c-1", text: "nice shot" }),
-        msg({ comment_id: "c-2", media_id: "reel-2", text: "nice edit" }),
-      ],
-      withKey,
-    );
-    expect(spy).toHaveBeenCalledTimes(2);
+    await run([msg({ comment_id: "c-1", text: "nice shot" }), msg({ comment_id: "c-2", media_id: "reel-2", text: "nice edit" })]);
+    expect(decisionCalls()).toHaveLength(2);
   });
 
-  it("makes no call when every comment is decided by keywords", async () => {
-    const spy = vi.spyOn(globalThis, "fetch");
-    await run([msg({ text: "link" }), msg({ comment_id: "c-2", user_id: "u2", text: "check my profile" })], withKey);
-    expect(spy).not.toHaveBeenCalled();
+  it("makes no call for a comment with no text", async () => {
+    await run([msg({ text: "  " })]);
+    expect(decisionCalls()).toHaveLength(0);
+    expect(await commentRow("c-1")).toMatchObject({ label: "other", label_source: "empty", dm_status: "skipped" });
   });
 
-  it("sends unclear comments to review when the API fails, without holding up keyword DMs", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ error: { code: 429, message: "RESOURCE_EXHAUSTED" } }, { status: 429 }));
-    const result = await run(
-      [msg({ comment_id: "kw", text: "link" }, "a"), msg({ comment_id: "c-1", user_id: "u1", text: "so good" }, "b")],
-      withKey,
+  const rateLimited = () =>
+    Response.json(
+      { error: { code: "too_many_requests", message: "Rate limit exceeded for model gemini-decision-1. Please retry in 34s." } },
+      { status: 429 },
     );
+
+  it("retries the whole batch later, with no DM and no review, when Gemini rate-limits", async () => {
+    decisionsDown = rateLimited();
+    const result = await run([msg({ comment_id: "c-1", text: "link plz" }, "a"), msg({ comment_id: "c-2", user_id: "u2", text: "so good" }, "b")]);
+    expect(result.explicitAcks).toEqual([]);
+    expect(result.retryMessages.map((r) => r.msgId)).toEqual(["a", "b"]);
+    for (const r of result.retryMessages) {
+      expect(r.delaySeconds).toBeGreaterThanOrEqual(34);
+      expect(r.delaySeconds).toBeLessThanOrEqual(64);
+    }
+    for (const id of ["c-1", "c-2"]) {
+      expect(await commentRow(id)).toMatchObject({ dm_status: "pending", last_error: "decisions_retry:429", label: null, dm_sent_at: null });
+    }
+    expect(await recipients()).toHaveLength(0);
+  });
+
+  it("DMs the request once Gemini has room again", async () => {
+    decisionsDown = rateLimited();
+    await run([msg({}, "first")]);
+    decisionsDown = null;
+    const result = await run([msg({}, "retry")]);
+    expect(result.explicitAcks).toEqual(["retry"]);
+    expect(await commentRow("c-1")).toMatchObject({ dm_status: "dry_run", label: "wants_link", label_source: "decisions", attempts: 2 });
+  });
+
+  it("retries on a 5xx or a network error too", async () => {
+    decisionsDown = Response.json({ error: { message: "unavailable" } }, { status: 503 });
+    expect((await run([msg({}, "a")])).retryMessages.map((r) => r.msgId)).toEqual(["a"]);
+    expect((await commentRow("c-1"))!.last_error).toBe("decisions_retry:503");
+
+    decisionsDown = "network";
+    const r = await run([msg({ comment_id: "c-2", user_id: "u2" }, "b")]);
+    expect(r.retryMessages).toEqual([{ msgId: "b", delaySeconds: expect.any(Number) }]);
+    expect((await commentRow("c-2"))!.last_error).toBe("decisions_retry:network");
+  });
+
+  it(`gives up after ${DECISIONS_MAX_ATTEMPTS} attempts and sends the comment to review, with no DM`, async () => {
+    // Earlier attempts already failed; this delivery is attempt DECISIONS_MAX_ATTEMPTS.
+    await env.DB.prepare(
+      `INSERT INTO comments (comment_id, media_id, user_id, text, commented_at, dm_status, attempts, last_error, updated_at)
+       VALUES ('c-1', 'reel-1', '1111', 'link plz', ?, 'pending', ?, 'decisions_retry:429', ?)`,
+    )
+      .bind(Date.now(), DECISIONS_MAX_ATTEMPTS - 1, Date.now())
+      .run();
+    decisionsDown = rateLimited();
+    const result = await run([msg({}, "last")]);
+    expect(result.explicitAcks).toEqual(["last"]);
+    expect(await commentRow("c-1")).toMatchObject({ label: "review", label_source: "fallback", dm_status: "review", attempts: DECISIONS_MAX_ATTEMPTS });
+    expect(await recipients()).toHaveLength(0);
+  });
+
+  it("sends the comments to review at once, with no DM, on a non-temporary error", async () => {
+    decisionsDown = Response.json({ error: { code: "safety", message: "Request blocked due to safety violations" } }, { status: 400 });
+    const result = await run([msg({ comment_id: "c-1", text: "link plz" }, "a"), msg({ comment_id: "c-2", user_id: "u2", text: "so good" }, "b")]);
     expect(result.explicitAcks).toEqual(["a", "b"]);
-    expect((await commentRow("kw"))!.dm_status).toBe("dry_run");
-    expect(await commentRow("c-1")).toMatchObject({ label: "review", label_source: "fallback", dm_status: "review" });
+    for (const id of ["c-1", "c-2"]) {
+      expect(await commentRow(id)).toMatchObject({ label: "review", label_source: "fallback", dm_status: "review", dm_sent_at: null });
+    }
+    expect(await recipients()).toHaveLength(0);
   });
 
-  it("keeps keyword labels when no GEMINI_API_KEY is set", async () => {
-    const spy = vi.spyOn(globalThis, "fetch");
-    await run([msg({ text: "so good" })]);
-    expect(spy).not.toHaveBeenCalled();
-    expect(await commentRow("c-1")).toMatchObject({ label: "other", label_source: "keyword", dm_status: "skipped" });
+  it("DMs nobody and sends every comment to review when no GEMINI_API_KEY is set", async () => {
+    await run([msg({ text: "link plz" })], env);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(await commentRow("c-1")).toMatchObject({ label: "review", label_source: "fallback", dm_status: "review" });
+    expect(await recipients()).toHaveLength(0);
+  });
+});
+
+describe("Decisions retry helpers", () => {
+  it.each([
+    [429, true],
+    [500, true],
+    [503, true],
+    [undefined, true],
+    [400, false],
+    [403, false],
+  ])("status %s is temporary: %s", (status, expected) => {
+    expect(isTransientDecisionsError(status)).toBe(expected);
+  });
+
+  it("waits what a 429 asks for plus 0–30 s of jitter, a minute by default, at most 5 min", () => {
+    expect(decisionsRetryDelay("429 too_many_requests ... Please retry in 34s or upgrade", () => 0)).toBe(34);
+    expect(decisionsRetryDelay("Please retry in 33.4s", () => 0.9999)).toBe(64);
+    expect(decisionsRetryDelay("503 unavailable", () => 0)).toBe(60);
+    expect(decisionsRetryDelay("network: TypeError", () => 0.5)).toBe(75);
+    expect(decisionsRetryDelay("Please retry in 900s", () => 0)).toBe(300);
   });
 });
 

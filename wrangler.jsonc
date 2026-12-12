@@ -5,8 +5,8 @@
   "compatibility_date": "2026-12-01",
   "observability": { "enabled": true },
 
-  // Phases 1–4: webhook -> comments-in queue -> claim -> classify (keywords, then
-  // Decisions API) -> private reply -> public-replies queue (delayed) -> Gemma reply.
+  // Phases 1–4: webhook -> comments-in queue -> claim -> classify (Decisions API,
+  // every comment) -> private reply -> public-replies queue (delayed) -> Gemma reply.
   // Phase 5: cron reconciler, polling sweep, token refresh + daily summary, DLQs.
   // Resource ids are left out on purpose: `wrangler deploy` provisions the
   // D1 database and KV namespace and writes the ids back here on first deploy.
@@ -54,8 +54,8 @@
   }
   // Secrets (wrangler secret put <NAME>):
   //   IG_APP_SECRET, WEBHOOK_VERIFY_TOKEN, IG_USER_ID
-  //   GEMINI_API_KEY (optional: without it unclear comments keep their keyword label
-  //   and public replies use the fallback templates)
+  //   GEMINI_API_KEY (required to DM: without it every comment goes to review,
+  //   nobody is DM'd, and public replies use the fallback templates)
   //   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (optional: alerts + daily summary)
   //   ADMIN_TOKEN (bearer token for /admin/*; long and random)
 }

@@ -1,5 +1,5 @@
 import { notify } from "./alerts";
-import { classifyByKeywords, parseKeywords, type Classification } from "./classify";
+import { initialClassification, parseKeywords, type Classification } from "./classify";
 import {
   addRecipient,
   claimComment,
@@ -22,20 +22,50 @@ export const EXPIRE_AFTER_MS = 6.5 * 24 * 60 * 60 * 1000;
 const CLAIM_RETRY_DELAY_S = 30;
 const PAUSED_RETRY_DELAY_S = 900;
 
-/** A claimed comment that passed the checks and has a keyword classification. */
+/**
+ * A comment whose Decisions call failed for a temporary reason (429, 5xx,
+ * timeout) is retried up to this many attempts, then goes to `review`.
+ * Stays under the queue's 6 deliveries (max_retries 5), so it never reaches
+ * the DLQ for this reason.
+ */
+export const DECISIONS_MAX_ATTEMPTS = 4;
+const DECISIONS_RETRY_DEFAULT_S = 60;
+const DECISIONS_RETRY_MAX_S = 300;
+const DECISIONS_RETRY_JITTER_S = 30;
+
+/** True for failures worth retrying: rate limits, server errors, timeouts and network errors. */
+export function isTransientDecisionsError(status: number | undefined): boolean {
+  return status === undefined || status === 429 || status >= 500;
+}
+
+/**
+ * How long to wait before asking again: what a 429 asks for ("retry in 34s"),
+ * else a minute, plus 0–30 s of jitter so a burst doesn't come back at once.
+ */
+export function decisionsRetryDelay(error: string, random: () => number = Math.random): number {
+  const asked = Number(error.match(/retry in (\d+(?:\.\d+)?)\s*s/i)?.[1]);
+  const base = Number.isFinite(asked) && asked > 0 ? Math.ceil(asked) : DECISIONS_RETRY_DEFAULT_S;
+  return Math.min(DECISIONS_RETRY_MAX_S, base + Math.floor(random() * (DECISIONS_RETRY_JITTER_S + 1)));
+}
+
+/** A claimed comment that passed the checks, waiting for (or holding) its label. */
 interface Prepared {
   msg: Message<CommentMessage>;
   reel: ReelRow;
   attempts: number;
   cls: Classification;
   now: number;
+  /** Set when the Decisions call failed for a temporary reason: retry the message after this many seconds. */
+  retryIn?: number;
+  retryReason?: string;
 }
 
 /**
  * comments-in consumer, in three passes so a batch costs at most one
  * Decisions API call per Reel:
- *   1. per message: claim → Reel enabled? → not expired? → keyword rules
- *   2. unclear comments → Decisions API (grouped per Reel)
+ *   1. per message: claim → Reel enabled? → not expired?
+ *   2. every comment with text → Decisions API (grouped per Reel); no
+ *      keyword match ever decides a DM
  *   3. per message: label → (wants_link) not paused? → one DM per user per
  *      Reel → hourly budget → private reply (or dry run) → queue a delayed
  *      public reply once the DM outcome is final
@@ -48,8 +78,22 @@ export async function handleComments(batch: MessageBatch<CommentMessage>, env: E
   }
   await classifyUnclear(ready, env);
   for (const p of ready) {
-    await finish(p, env);
+    if (p.retryIn !== undefined) await holdForDecisions(p, env);
+    else await finish(p, env);
   }
+}
+
+/** Put a comment back to `pending` and retry its message once Gemini has room again. */
+async function holdForDecisions(p: Prepared, env: Env) {
+  const c = p.msg.body;
+  try {
+    await setDmStatus(env.DB, c.comment_id, "pending", Date.now(), p.retryReason ?? "decisions_retry");
+  } catch (err) {
+    // Row stays `sending`; the reconciler moves it back after 10 minutes.
+    log("error", "consumer.hold_failed", { comment_id: c.comment_id, error: String(err) });
+  }
+  log("info", "consumer.decisions_retry", { comment_id: c.comment_id, attempts: p.attempts, retry_in_s: p.retryIn });
+  p.msg.retry({ delaySeconds: p.retryIn });
 }
 
 /** Pass 1. Returns null when the message is already acked or retried. */
@@ -88,7 +132,7 @@ async function prepare(msg: Message<CommentMessage>, env: Env): Promise<Prepared
     }
     const cls: Classification = claim.approved
       ? { label: "wants_link", confidence: 1, source: "manual", unclear: false }
-      : classifyByKeywords(c.text, parseKeywords(reel.keywords));
+      : initialClassification(c.text);
     return { msg, reel, attempts: claim.attempts, cls, now };
   } catch (err) {
     await releaseAfterError(env, msg, claim.attempts, err, false);
@@ -97,14 +141,20 @@ async function prepare(msg: Message<CommentMessage>, env: Env): Promise<Prepared
 }
 
 /**
- * Pass 2. Ask the Decisions API about comments the keyword rules couldn't
- * decide, one call per Reel. Without GEMINI_API_KEY the keyword labels stand.
- * If the call fails, unclear comments go to `review` so none is dropped
- * silently, and the DM path never waits on Gemini.
+ * Pass 2. Ask the Decisions API about every comment that has text, one call
+ * per Reel. Nobody gets a DM the API didn't approve:
+ * - temporary failure (429, 5xx, timeout): the comments are retried later,
+ *   up to DECISIONS_MAX_ATTEMPTS, then go to `review`
+ * - other failures (400, safety block) and no GEMINI_API_KEY: `review`
  */
 async function classifyUnclear(ready: Prepared[], env: Env) {
   const unclear = ready.filter((p) => p.cls.unclear);
-  if (unclear.length === 0 || !env.GEMINI_API_KEY) return;
+  if (unclear.length === 0) return;
+  if (!env.GEMINI_API_KEY) {
+    log("warn", "decisions.no_api_key", { comments: unclear.length });
+    for (const p of unclear) p.cls = { ...p.cls, unclear: false };
+    return;
+  }
 
   const byReel = new Map<string, Prepared[]>();
   for (const p of unclear) {
@@ -116,13 +166,20 @@ async function classifyUnclear(ready: Prepared[], env: Env) {
   for (const [mediaId, group] of byReel) {
     const outcome = await decide(
       env.GEMINI_API_KEY,
-      group[0].reel.title,
+      { title: group[0].reel.title, requestPhrases: parseKeywords(group[0].reel.keywords) },
       group.map((p) => ({ id: p.msg.body.comment_id, text: p.msg.body.text ?? "" })),
     );
     if (!outcome.ok) {
       log("warn", "decisions.failed", { media_id: mediaId, comments: group.length, status: outcome.status, error: outcome.error });
     }
+    const retryIn =
+      !outcome.ok && isTransientDecisionsError(outcome.status) ? decisionsRetryDelay(outcome.error) : undefined;
     for (const p of group) {
+      if (!outcome.ok && retryIn !== undefined && p.attempts < DECISIONS_MAX_ATTEMPTS) {
+        p.retryIn = retryIn;
+        p.retryReason = `decisions_retry:${outcome.status ?? "network"}`;
+        continue;
+      }
       const r = outcome.ok ? outcome.results.get(p.msg.body.comment_id) : undefined;
       p.cls = r
         ? { label: r.label, confidence: r.confidence, source: "decisions", unclear: false }

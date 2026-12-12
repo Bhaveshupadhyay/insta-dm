@@ -281,6 +281,8 @@ A row stuck in `sending` is ambiguous: the DM may or may not have gone out. Re-s
 ## 6. Classification
 
 ### Step 1: keyword rules (no AI call)
+
+> **Superseded 2026-12-13:** keyword rules no longer decide anything. A keyword says nothing about intent ("I don't need the link" contains "link"), so every comment with text goes to the Decisions API, with the Reel's keywords passed as `request_phrases` for context. Without a key, or if the call fails, comments go to `review`. See `src/classify.ts` and `src/decisions.ts`.
 - Normalize the text: lowercase, remove emojis and punctuation, collapse repeated letters ("linkkk" → "link").
 - Match the Reel's `keywords` plus common variants: `link, lnk, details, detail, send, dm, guide, pdf, bhej, bhejo, bhej do, chahiye, plz send, please send, me, interested`.
 - If the comment is short (≤ 6 words) and has a keyword → `wants_link`, confidence 1.0, source `keyword`.

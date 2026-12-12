@@ -14,6 +14,12 @@ export default defineConfig(async () => {
             WEBHOOK_VERIFY_TOKEN: "test-verify-token",
             IG_USER_ID: "17840000000000000",
             ADMIN_TOKEN: "test-admin-token",
+            // .dev.vars may hold real keys for `wrangler dev` and the eval
+            // scripts; tests must never call Gemini or Telegram for real.
+            // Tests that need a key set it themselves and mock fetch.
+            GEMINI_API_KEY: "",
+            TELEGRAM_BOT_TOKEN: "",
+            TELEGRAM_CHAT_ID: "",
           },
         },
       }),
