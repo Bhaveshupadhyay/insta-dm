@@ -266,3 +266,82 @@ describe("live sending (DRY_RUN=false, Instagram mocked)", () => {
     expect(await env.TOKENS.get("ig_usage_high")).toBe("91");
   });
 });
+
+describe("Decisions API for unclear comments (Gemini mocked)", () => {
+  const withKey = { ...env, GEMINI_API_KEY: "gem-key" } as Env;
+
+  function decisionsReturning(answers: Record<string, { choice: string; wants_link: number }>) {
+    return vi.spyOn(globalThis, "fetch").mockImplementation(async (input: RequestInfo | URL) => {
+      expect(String(input)).toContain("/v1beta/decisions");
+      const out = Object.fromEntries(
+        Object.entries(answers).map(([k, a]) => [
+          k,
+          { type: "choice", choice: a.choice, probabilities: { wants_link: a.wants_link, other: 1 - a.wants_link, question: 0, spam: 0 }, confidence: 0.9 },
+        ]),
+      );
+      return Response.json({ answers: out });
+    });
+  }
+
+  it("sends only unclear comments, in one call per Reel, and applies the thresholds", async () => {
+    const spy = decisionsReturning({
+      q0: { choice: "wants_link", wants_link: 0.93 },
+      q1: { choice: "wants_link", wants_link: 0.65 },
+      q2: { choice: "other", wants_link: 0.02 },
+    });
+    await run(
+      [
+        msg({ comment_id: "kw", user_id: "u0", text: "link" }), // keyword rule, no API call
+        msg({ comment_id: "c-1", user_id: "u1", text: "where can I get the full itinerary you followed in this video" }),
+        msg({ comment_id: "c-2", user_id: "u2", text: "wow can you also share this with my sister she would love it" }),
+        msg({ comment_id: "c-3", user_id: "u3", text: "this is so beautiful" }),
+      ],
+      withKey,
+    );
+    expect(spy).toHaveBeenCalledTimes(1);
+    const body = JSON.parse((spy.mock.calls[0][1] as RequestInit).body as string);
+    expect(Object.values(JSON.parse(body.input).comments)).toHaveLength(3);
+
+    expect(await commentRow("kw")).toMatchObject({ label: "wants_link", label_source: "keyword", dm_status: "dry_run" });
+    expect(await commentRow("c-1")).toMatchObject({ label: "wants_link", label_source: "decisions", confidence: 0.93, dm_status: "dry_run" });
+    expect(await commentRow("c-2")).toMatchObject({ label: "review", label_source: "decisions", confidence: 0.65, dm_status: "review" });
+    expect(await commentRow("c-3")).toMatchObject({ label: "other", label_source: "decisions", dm_status: "skipped" });
+  });
+
+  it("makes one call per Reel when a batch spans Reels", async () => {
+    await addReel("reel-2");
+    const spy = decisionsReturning({ q0: { choice: "other", wants_link: 0.1 } });
+    await run(
+      [
+        msg({ comment_id: "c-1", text: "nice shot" }),
+        msg({ comment_id: "c-2", media_id: "reel-2", text: "nice edit" }),
+      ],
+      withKey,
+    );
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it("makes no call when every comment is decided by keywords", async () => {
+    const spy = vi.spyOn(globalThis, "fetch");
+    await run([msg({ text: "link" }), msg({ comment_id: "c-2", user_id: "u2", text: "check my profile" })], withKey);
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("sends unclear comments to review when the API fails, without holding up keyword DMs", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ error: { code: 429, message: "RESOURCE_EXHAUSTED" } }, { status: 429 }));
+    const result = await run(
+      [msg({ comment_id: "kw", text: "link" }, "a"), msg({ comment_id: "c-1", user_id: "u1", text: "so good" }, "b")],
+      withKey,
+    );
+    expect(result.explicitAcks).toEqual(["a", "b"]);
+    expect((await commentRow("kw"))!.dm_status).toBe("dry_run");
+    expect(await commentRow("c-1")).toMatchObject({ label: "review", label_source: "fallback", dm_status: "review" });
+  });
+
+  it("keeps keyword labels when no GEMINI_API_KEY is set", async () => {
+    const spy = vi.spyOn(globalThis, "fetch");
+    await run([msg({ text: "so good" })]);
+    expect(spy).not.toHaveBeenCalled();
+    expect(await commentRow("c-1")).toMatchObject({ label: "other", label_source: "keyword", dm_status: "skipped" });
+  });
+});

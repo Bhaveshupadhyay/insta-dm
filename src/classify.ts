@@ -8,7 +8,7 @@ export type Label = "wants_link" | "question" | "spam" | "other" | "review";
 export interface Classification {
   label: Label;
   confidence: number | null;
-  source: "keyword";
+  source: "keyword" | "decisions" | "fallback";
   /** True when the rules couldn't decide; Phase 3 asks the Decisions API about these. */
   unclear: boolean;
 }
@@ -30,6 +30,9 @@ export const DEFAULT_KEYWORDS = [
   "plz send",
   "please send",
   "interested",
+  "info",
+  "share karo",
+  "share kro",
 ];
 
 /** Keywords that count only when they are the whole comment ("me", "me 🙋"). */

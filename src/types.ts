@@ -13,6 +13,8 @@ export interface Env {
   IG_APP_SECRET: string;
   WEBHOOK_VERIFY_TOKEN: string;
   IG_USER_ID: string;
+  /** Optional: without it, unclear comments keep their keyword label. */
+  GEMINI_API_KEY?: string;
 }
 
 /** What the webhook puts on the comments-in queue. */

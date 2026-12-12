@@ -5,7 +5,8 @@
   "compatibility_date": "2026-12-01",
   "observability": { "enabled": true },
 
-  // Phases 1–2: webhook -> comments-in queue -> claim -> classify -> private reply.
+  // Phases 1–3: webhook -> comments-in queue -> claim -> classify (keywords, then
+  // Decisions API) -> private reply.
   // The public-replies queue and cron triggers are added in later phases,
   // together with the handlers that use them.
   // Resource ids are left out on purpose: `wrangler deploy` provisions the
@@ -35,5 +36,6 @@
   }
   // Secrets (wrangler secret put <NAME>):
   //   IG_APP_SECRET, WEBHOOK_VERIFY_TOKEN, IG_USER_ID
-  //   (GEMINI_API_KEY and ADMIN_TOKEN arrive in later phases)
+  //   GEMINI_API_KEY (optional: without it unclear comments keep their keyword label)
+  //   (ADMIN_TOKEN arrives in Phase 6)
 }

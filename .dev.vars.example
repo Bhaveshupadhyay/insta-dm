@@ -2,3 +2,4 @@
 IG_APP_SECRET=replace-me
 WEBHOOK_VERIFY_TOKEN=replace-me
 IG_USER_ID=replace-me
+GEMINI_API_KEY=

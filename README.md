@@ -10,9 +10,10 @@ The full design is in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
 |---|---|---|
 | 0. Setup | Meta app, token, Cloudflare + Gemini keys | manual |
 | 1. Skeleton | webhook + signature check + queue + D1 claim, DRY_RUN | done |
-| **2. DM path** | keyword classifier, private reply, rate budget, error matrix | **done** (live send untested against Meta) |
-| 3. Smart classify | Decisions API + review status | next |
-| 4–7 | public replies, reliability, admin + skill, go live | |
+| 2. DM path | keyword classifier, private reply, rate budget, error matrix | done (live send untested against Meta) |
+| **3. Smart classify** | Decisions API + review status | **built**; eval against the live API still to run |
+| 4. Public replies | Gemma reply + validator + fallbacks + delayed queue | next |
+| 5–7 | reliability, admin + skill, go live | |
 
 ## What Phase 1 does
 
@@ -48,6 +49,26 @@ npx wrangler d1 execute insta-dm --remote --command "DELETE FROM dm_recipients W
 ```
 
 **Phase 2 done when:** your test account receives the DM once, and a 1,000-comment dry run (`IG_APP_SECRET=... node scripts/load-test.mjs https://<worker>/webhook <media_id>`) ends with 600 `dry_run` and the rest `pending`. Comments held back by the budget retry up to 5 times (about 25 min) and then land in `comments-dlq` with their row still `pending` in D1; the Phase 5 reconciler requeues them.
+
+## What Phase 3 adds
+
+- **Decisions API** ([src/decisions.ts](src/decisions.ts)) for comments the keyword rules can't decide. Each batch makes at most one call per Reel. `POST https://generativelanguage.googleapis.com/v1beta/decisions` with model `gemini-decision-1` and one `choice` question per comment: `wants_link`, `question`, `spam` or `other`.
+- The API's `input` is **shared by every question** in a request (there is no per-question input), so the comments go into `input` as JSON (`comments.q0`, `comments.q1`, …) and each question names its own key. The input says the comments are untrusted text.
+- Thresholds: `wants_link` probability ≥ 0.80 gets the DM, 0.50–0.80 goes to `review`, and anything lower takes the top label.
+- 5-second timeout. If the call fails (429, 5xx, safety block, timeout), the unclear comments go to `review` and keyword-matched DMs still go out. Without `GEMINI_API_KEY` the keyword labels stand, as in Phase 2.
+- Free-tier limits for `gemini-decision-1` (AI Studio, per project): 200 RPM, 50,000 TPM, 10,000 RPD.
+
+```bash
+npx wrangler secret put GEMINI_API_KEY
+```
+
+**Phase 3 done when** the prompt eval reaches 95% on "gets the DM" vs not:
+
+```bash
+GEMINI_API_KEY=... node scripts/eval.mjs
+```
+
+[fixtures/eval-comments.json](fixtures/eval-comments.json) is a 100-comment sample written for development: requests in English and Hinglish, praise, tags, questions, spam, tricky negatives and prompt-injection attempts. Swap in real comments from your Reels before trusting the score. Keyword rules alone score 85% on it (precision 96%, recall 65%).
 
 ## Develop
 
