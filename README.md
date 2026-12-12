@@ -9,9 +9,10 @@ The full design is in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
 | Phase | | |
 |---|---|---|
 | 0. Setup | Meta app, token, Cloudflare + Gemini keys | manual |
-| **1. Skeleton** | webhook + signature check + queue + D1 claim, DRY_RUN | **done** |
-| 2. DM path | keyword classifier, private reply, rate budget, error matrix | next |
-| 3–7 | smart classify, public replies, reliability, admin + skill, go live | |
+| 1. Skeleton | webhook + signature check + queue + D1 claim, DRY_RUN | done |
+| **2. DM path** | keyword classifier, private reply, rate budget, error matrix | **done** (live send untested against Meta) |
+| 3. Smart classify | Decisions API + review status | next |
+| 4–7 | public replies, reliability, admin + skill, go live | |
 
 ## What Phase 1 does
 
@@ -19,6 +20,34 @@ The full design is in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
 - `POST /webhook` checks `X-Hub-Signature-256` (HMAC-SHA256 with the app secret, constant-time compare), drops your own comments and comments on Reels not in the `reels` table, queues the rest to `comments-in` in one `sendBatch`, and returns 200. It never calls Instagram or Gemini.
 - The `comments-in` consumer **claims** each comment with `INSERT … ON CONFLICT DO NOTHING`, so a comment delivered twice is stored once and the second copy is dropped. Comments on disabled Reels become `skipped`, comments older than 6.5 days become `expired`, and the rest wait as `pending` for the DM path in Phase 2.
 - Nothing is sent to Instagram yet. `DRY_RUN` stays `true`.
+
+## What Phase 2 adds
+
+- **Keyword classifier** ([src/classify.ts](src/classify.ts)): normalizes the comment (lowercase, no emoji or punctuation, repeated letters squashed), checks spam patterns first, then the Reel's keywords plus common English/Hinglish ones. A short comment (≤ 6 words) with a keyword is `wants_link`. A longer one goes to `review`. Everything else is skipped (Phase 3 sends the unclear ones to the Decisions API). `me` counts only as the whole comment.
+- **One DM per user per Reel** through `dm_recipients`.
+- **Hourly budget** ([src/ratelimit.ts](src/ratelimit.ts)): at most `DM_PER_HOUR` (600) DMs in any rolling hour, dry-run ones included. Over budget, the comment goes back to `pending` and the message retries in 5 min (10 min while Meta's usage headers report over 80%).
+- **Private reply** ([src/instagram.ts](src/instagram.ts)) with the error matrix from the plan: rate limits retry in 5–15 min, 5xx/timeouts back off exponentially, an expired token (190) or a permission error pauses all sending (`paused` key in KV), a deleted comment or unavailable user is `failed`, and "already replied" counts as `sent`.
+- With `DRY_RUN=true` nothing is sent; the row becomes `dry_run`, which counts toward the budget.
+
+The access token lives in KV under `ig_token`:
+
+```bash
+npx wrangler kv key put --binding TOKENS --remote ig_token '{"access_token":"<long-lived token>"}'
+```
+
+To resume after a pause (until `/admin/resume` exists in Phase 6):
+
+```bash
+npx wrangler kv key delete --binding TOKENS --remote paused
+```
+
+**Before turning `DRY_RUN` off**, clear dry-run rows, or the people in them will count as already DM'd:
+
+```bash
+npx wrangler d1 execute insta-dm --remote --command "DELETE FROM dm_recipients WHERE comment_id IN (SELECT comment_id FROM comments WHERE dm_status = 'dry_run'); DELETE FROM comments WHERE dm_status = 'dry_run';"
+```
+
+**Phase 2 done when:** your test account receives the DM once, and a 1,000-comment dry run (`IG_APP_SECRET=... node scripts/load-test.mjs https://<worker>/webhook <media_id>`) ends with 600 `dry_run` and the rest `pending`. Comments held back by the budget retry up to 5 times (about 25 min) and then land in `comments-dlq` with their row still `pending` in D1; the Phase 5 reconciler requeues them.
 
 ## Develop
 

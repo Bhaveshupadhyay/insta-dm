@@ -5,14 +5,15 @@
   "compatibility_date": "2026-12-01",
   "observability": { "enabled": true },
 
-  // Phase 1 (skeleton): webhook -> comments-in queue -> D1 claim.
-  // The public-replies queue, KV token store and cron triggers are added in
-  // later phases, together with the handlers that use them.
-  // database_id is left out on purpose: `wrangler deploy` provisions the
-  // database and writes the id back here on first deploy.
+  // Phases 1–2: webhook -> comments-in queue -> claim -> classify -> private reply.
+  // The public-replies queue and cron triggers are added in later phases,
+  // together with the handlers that use them.
+  // Resource ids are left out on purpose: `wrangler deploy` provisions the
+  // D1 database and KV namespace and writes the ids back here on first deploy.
   "d1_databases": [
     { "binding": "DB", "database_name": "insta-dm", "migrations_dir": "migrations" }
   ],
+  "kv_namespaces": [{ "binding": "TOKENS" }],
   "queues": {
     "producers": [{ "binding": "COMMENTS_Q", "queue": "comments-in" }],
     "consumers": [
@@ -28,7 +29,9 @@
   },
   "vars": {
     "DRY_RUN": "true",
-    "DM_PER_HOUR": "600"
+    "DM_PER_HOUR": "600",
+    // Supported for ~2 years after release; confirm the current version (plan §15.4).
+    "IG_API_VERSION": "v24.0"
   }
   // Secrets (wrangler secret put <NAME>):
   //   IG_APP_SECRET, WEBHOOK_VERIFY_TOKEN, IG_USER_ID

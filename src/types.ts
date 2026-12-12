@@ -1,10 +1,13 @@
 export interface Env {
   DB: D1Database;
   COMMENTS_Q: Queue<CommentMessage>;
+  /** Access token (key "ig_token"), pause flag ("paused"), usage flag. */
+  TOKENS: KVNamespace;
 
   // vars
   DRY_RUN: string;
   DM_PER_HOUR: string;
+  IG_API_VERSION: string;
 
   // secrets
   IG_APP_SECRET: string;
@@ -31,7 +34,9 @@ export type DmStatus =
   | "duplicate_user"
   | "failed"
   | "expired"
-  | "review";
+  | "review"
+  /** DRY_RUN: would have been sent. Counts toward the hourly budget. */
+  | "dry_run";
 
 export interface ReelRow {
   media_id: string;

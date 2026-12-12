@@ -34,4 +34,5 @@ export async function resetDb() {
     env.DB.prepare("DELETE FROM reels"),
     env.DB.prepare("DELETE FROM dm_recipients"),
   ]);
+  await Promise.all(["ig_token", "paused", "ig_usage_high"].map((k) => env.TOKENS.delete(k)));
 }

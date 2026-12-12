@@ -1,3 +1,4 @@
+import type { Classification } from "./classify";
 import type { CommentMessage, DmStatus, ReelRow } from "./types";
 
 /** IDs of Reels with automation turned on. */
@@ -13,16 +14,20 @@ export async function getReel(db: D1Database, mediaId: string): Promise<ReelRow 
 }
 
 /**
- * Claim a comment: insert its row in state `sending`. Returns false when the
- * row already exists, which means another delivery of the same comment got
- * there first and this one must be dropped.
+ * Claim a comment by moving it to `sending`. Returns the attempt number, or
+ * null when someone else has it or it is already finished.
+ *
+ * - New comment: insert the row (attempt 1).
+ * - Row exists and is `pending` (a retry, or a requeue from the reconciler):
+ *   take it over with a conditional UPDATE.
+ * - Any other state: a duplicate delivery → drop it.
  */
 export async function claimComment(
   db: D1Database,
   msg: CommentMessage,
   now: number,
-): Promise<boolean> {
-  const res = await db
+): Promise<number | null> {
+  const inserted = await db
     .prepare(
       `INSERT INTO comments
          (comment_id, media_id, user_id, username, text, commented_at,
@@ -32,7 +37,17 @@ export async function claimComment(
     )
     .bind(msg.comment_id, msg.media_id, msg.user_id, msg.username, msg.text, msg.ts, now)
     .run();
-  return res.meta.changes === 1;
+  if (inserted.meta.changes === 1) return 1;
+
+  const retaken = await db
+    .prepare(
+      `UPDATE comments SET dm_status = 'sending', attempts = attempts + 1, updated_at = ?
+       WHERE comment_id = ? AND dm_status = 'pending'
+       RETURNING attempts`,
+    )
+    .bind(now, msg.comment_id)
+    .first<{ attempts: number }>();
+  return retaken?.attempts ?? null;
 }
 
 export async function setDmStatus(
@@ -47,5 +62,59 @@ export async function setDmStatus(
       "UPDATE comments SET dm_status = ?, last_error = ?, updated_at = ? WHERE comment_id = ?",
     )
     .bind(status, lastError, now, commentId)
+    .run();
+}
+
+export async function setLabel(db: D1Database, commentId: string, c: Classification, now: number) {
+  await db
+    .prepare(
+      "UPDATE comments SET label = ?, confidence = ?, label_source = ?, updated_at = ? WHERE comment_id = ?",
+    )
+    .bind(c.label, c.confidence, c.source, now, commentId)
+    .run();
+}
+
+/** Mark a DM as sent (or as a dry-run send). dm_sent_at feeds the hourly budget. */
+export async function markSent(
+  db: D1Database,
+  commentId: string,
+  status: "sent" | "dry_run",
+  now: number,
+  note: string | null = null,
+) {
+  await db
+    .prepare(
+      "UPDATE comments SET dm_status = ?, dm_sent_at = ?, last_error = ?, updated_at = ? WHERE comment_id = ?",
+    )
+    .bind(status, now, note, now, commentId)
+    .run();
+}
+
+/**
+ * Reserve the one DM this user gets for this Reel. Returns false when they
+ * already have one (a person commenting "link" 3 times gets 1 DM).
+ */
+export async function addRecipient(
+  db: D1Database,
+  mediaId: string,
+  userId: string,
+  commentId: string,
+  now: number,
+): Promise<boolean> {
+  const res = await db
+    .prepare(
+      `INSERT INTO dm_recipients (media_id, user_id, comment_id, sent_at)
+       VALUES (?, ?, ?, ?) ON CONFLICT(media_id, user_id) DO NOTHING`,
+    )
+    .bind(mediaId, userId, commentId, now)
+    .run();
+  return res.meta.changes === 1;
+}
+
+/** Undo addRecipient, but only the reservation this comment made. */
+export async function removeRecipient(db: D1Database, mediaId: string, userId: string, commentId: string) {
+  await db
+    .prepare("DELETE FROM dm_recipients WHERE media_id = ? AND user_id = ? AND comment_id = ?")
+    .bind(mediaId, userId, commentId)
     .run();
 }
