@@ -24,6 +24,8 @@ export const DECISIONS_MODEL = "gemini-decision-1";
 const TIMEOUT_MS = 5_000;
 
 export const DM_THRESHOLD = 0.8;
+/** Like a comment only when the API is this sure it's one to endorse. */
+export const LIKE_THRESHOLD = 0.7;
 export const REVIEW_THRESHOLD = 0.5;
 
 type Choice = "wants_link" | "question" | "spam" | "other";
@@ -38,6 +40,15 @@ export const CRITERIA: Record<Choice, string> = {
   other: "Praise, reactions, emojis, jokes, tagging friends, opinions, or anything else.",
 };
 
+/**
+ * Should the creator like this comment? A like is a public endorsement, so
+ * when in doubt, skip. Asked in the same call as the intent question.
+ */
+export const LIKE_CRITERIA: Record<"like" | "skip", string> = {
+  like: "Praise, love, emotional or appreciative emojis, agreeing with the Reel, a personal story it reminded them of, a friendly joke, a genuine question, or asking for the next part or link.",
+  skip: "Spam or self-promotion, insults or mockery, calling the Reel fake, wrong, copied or a waste of time, arguing against it, hate, sexual or abusive text, only tagging someone, or too unclear to judge.",
+};
+
 export interface DecisionInput {
   /** Caller's id for the comment (returned as the result key). */
   id: string;
@@ -49,6 +60,8 @@ export interface DecisionResult {
   /** Probability of wants_link. */
   confidence: number;
   probabilities: Record<string, number>;
+  /** Probability the comment is one to like; null if the API gave no answer. */
+  like: number | null;
 }
 
 export type DecisionsOutcome =
@@ -63,7 +76,7 @@ export function labelFromAnswer(choice: string, probabilities: Record<string, nu
   else if (p >= REVIEW_THRESHOLD) label = "review";
   else if (choice === "wants_link") label = "review"; // top pick but under 0.5: not confident
   else label = choice as Label;
-  return { label, confidence: p, probabilities };
+  return { label, confidence: p, probabilities, like: null };
 }
 
 /** What the Decisions API is told about the Reel. */
@@ -83,7 +96,7 @@ export function buildRequest(reel: ReelContext, comments: DecisionInput[]) {
     comments: Object.fromEntries(comments.map((c, i) => [`q${i}`, c.text])),
   };
   const about = reelTitle ? ` about "${reelTitle}"` : "";
-  const questions = Object.fromEntries(
+  const questions: Record<string, { type: string; instructions: string; criteria: Record<string, string> }> = Object.fromEntries(
     comments.map((_, i) => [
       `q${i}`,
       {
@@ -93,6 +106,13 @@ export function buildRequest(reel: ReelContext, comments: DecisionInput[]) {
       },
     ]),
   );
+  comments.forEach((_, i) => {
+    questions[`l${i}`] = {
+      type: "choice",
+      instructions: `Consider only the text at comments.q${i}: an Instagram comment on the creator's own Reel${about}. Should the creator like it? When in doubt, skip.`,
+      criteria: LIKE_CRITERIA,
+    };
+  });
   return { model: DECISIONS_MODEL, input: JSON.stringify(input), questions };
 }
 
@@ -148,7 +168,10 @@ export async function decide(
   const results = new Map<string, DecisionResult>();
   comments.forEach((c, i) => {
     const a = body.answers?.[`q${i}`];
-    if (a?.choice && a.probabilities) results.set(c.id, labelFromAnswer(a.choice, a.probabilities));
+    if (!a?.choice || !a.probabilities) return;
+    const l = body.answers?.[`l${i}`];
+    const like = l?.probabilities ? (l.probabilities.like ?? (l.choice === "like" ? 1 : 0)) : null;
+    results.set(c.id, { ...labelFromAnswer(a.choice, a.probabilities), like });
   });
   return { ok: true, results };
 }

@@ -12,6 +12,7 @@ import {
 import { decide } from "./decisions";
 import { getAccessToken, PAUSED_KEY, sendPrivateReply, type IgResult } from "./instagram";
 import { log } from "./log";
+import { maybeQueueLike } from "./likes";
 import { maybeQueueReply, replyKind } from "./replies";
 import { backoffDelay, budgetRetryDelay, dmBudgetLeft, noteUsage, rateLimitDelay } from "./ratelimit";
 import { dmsEnabled, isDryRun, type CommentMessage, type Env, type ReelRow } from "./types";
@@ -184,7 +185,7 @@ async function classifyUnclear(ready: Prepared[], env: Env) {
       }
       const r = outcome.ok ? outcome.results.get(p.msg.body.comment_id) : undefined;
       p.cls = r
-        ? { label: r.label, confidence: r.confidence, source: "decisions", unclear: false }
+        ? { label: r.label, confidence: r.confidence, source: "decisions", unclear: false, like: r.like }
         : { label: "review", confidence: null, source: "fallback", unclear: false };
     }
     if (outcome.ok) {
@@ -206,6 +207,7 @@ async function finish(p: Prepared, env: Env) {
 
   try {
     await setLabel(env.DB, c.comment_id, cls, now);
+    await maybeQueueLike(env, c.comment_id, cls.like, c.text, now);
 
     // DMs off (DMS_ENABLED), or a Reel found by itself with no link set yet:
     // a link request, sure or not, gets a public reply like any other comment

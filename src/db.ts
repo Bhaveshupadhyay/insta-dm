@@ -85,9 +85,9 @@ export async function setDmStatus(
 export async function setLabel(db: D1Database, commentId: string, c: Classification, now: number) {
   await db
     .prepare(
-      "UPDATE comments SET label = ?, confidence = ?, label_source = ?, updated_at = ? WHERE comment_id = ?",
+      "UPDATE comments SET label = ?, confidence = ?, label_source = ?, like_score = COALESCE(?, like_score), updated_at = ? WHERE comment_id = ?",
     )
-    .bind(c.label, c.confidence, c.source, now, commentId)
+    .bind(c.label, c.confidence, c.source, c.like ?? null, now, commentId)
     .run();
 }
 

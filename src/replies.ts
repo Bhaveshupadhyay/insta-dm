@@ -1,4 +1,5 @@
 import { notify } from "./alerts";
+import { processLike } from "./likes";
 import { lowerReplyRate, recentReplies, setReplyStatus } from "./db";
 import { generateReply, validateReply, type ReplyKind } from "./generate";
 import { getAccessToken, PAUSED_KEY, postCommentReply } from "./instagram";
@@ -72,7 +73,8 @@ export async function maybeQueueReply(
 export async function handleReplies(batch: MessageBatch<ReplyMessage>, env: Env) {
   for (const msg of batch.messages) {
     try {
-      await processReply(msg, env);
+      if (msg.body.action === "like") await processLike(msg, env);
+      else await processReply(msg, env);
     } catch (err) {
       log("error", "replies.process_failed", { comment_id: msg.body.comment_id, error: String(err) });
       msg.retry({ delaySeconds: backoffDelay(msg.attempts) });

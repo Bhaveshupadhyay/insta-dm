@@ -98,7 +98,7 @@ async function stats(env: Env, url: URL) {
   const hours = Math.min(24 * 30, Math.max(1, Number(url.searchParams.get("hours")) || 24));
   const now = Date.now();
   const since = now - hours * HOUR_MS;
-  const counts = async (col: "dm_status" | "reply_status") => {
+  const counts = async (col: "dm_status" | "reply_status" | "like_status") => {
     const { results } = await env.DB.prepare(
       `SELECT ${col} AS k, COUNT(*) AS n FROM comments WHERE updated_at > ? GROUP BY ${col} ORDER BY ${col}`,
     )
@@ -117,6 +117,7 @@ async function stats(env: Env, url: URL) {
     window_hours: hours,
     dm_status: await counts("dm_status"),
     reply_status: await counts("reply_status"),
+    like_status: await counts("like_status"),
     dms_last_hour: dmsLastHour?.n ?? 0,
     dm_budget_left: Math.max(0, await dmBudgetLeft(env, now)),
     dead_letters: Object.fromEntries(deadByQueue.results.map((r) => [r.queue, r.n])),

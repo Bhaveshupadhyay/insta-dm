@@ -119,6 +119,20 @@ npm run db:migrate:remote                    # applies 0002_dead_letters.sql
 
 `DMS_ENABLED` is `"false"` in [wrangler.jsonc](wrangler.jsonc): nobody is DM'd. Every comment is still classified, and a link request (sure or unsure) gets a public reply like any other comment, so "Part 2 kab?" gets "working on it, coming soon". Set it to `"true"` to turn link DMs back on for Reels that have a `dm_template`.
 
+## Liking comments
+
+The Decisions API call that sorts each batch of comments also asks, for each comment, whether you'd want to like it ([src/decisions.ts](src/decisions.ts), `LIKE_CRITERIA`). Praise, emotion, agreement, personal stories, questions and "Part 2" requests are liked. Spam, insults, "fake/copied story" comments, tag-only comments and anything unclear are not. A like is a public endorsement, so only a probability of 0.7 or more counts. The like goes out 5–60 s later through the public-replies queue, one at a time (Meta locks an account for an hour after 50 like requests in 5 seconds). `like_status` and `like_score` on each comment show what happened, and `/admin/stats` counts them. `LIKES_ENABLED = "false"` turns it off. In `DRY_RUN`, likes are recorded as `dry_run`.
+
+Meta has comment likes only in the Instagram API **with Facebook Login** (`POST graph.facebook.com/v27.0/{ig_user_id}/likes`, permissions `instagram_basic` and `instagram_manage_engagement`), so it needs its own token, next to the Instagram Login one:
+
+```bash
+npx wrangler kv key put --binding TOKENS --remote fb_token '{"access_token":"<long-lived Facebook user token>","ig_user_id":"<Instagram account id>","expires_at":<ms>}'
+npx wrangler secret put FB_APP_ID       # optional: renew the token daily
+npx wrangler secret put FB_APP_SECRET   # optional
+```
+
+Without `fb_token` comments are still judged, but marked `skipped`. A token Meta rejects stops likes only (KV key `likes_paused`; delete it after storing a new token), never replies. Asking the like question makes each Decisions call about 1.6 times the input tokens, which matters on the free tier's 50,000 tokens per minute only for very busy Reels.
+
 ## New Reels and their scripts
 
 Instagram sends no webhook for a new post, so the hourly sweep looks first ([src/discover.ts](src/discover.ts)):

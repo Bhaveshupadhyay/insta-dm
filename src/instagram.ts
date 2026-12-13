@@ -234,8 +234,22 @@ export function postCommentReply(env: Env, token: string, commentId: string, mes
   return igPost(env, token, `${encodeURIComponent(commentId)}/replies`, { message });
 }
 
+/**
+ * Like a comment from your account. Only the Instagram API with Facebook
+ * Login has this (graph.facebook.com, instagram_manage_engagement), so it
+ * takes the Facebook Login token, not the Instagram Login one.
+ * POST /{ig_user_id}/likes { comment_id } → { success: true }; liking twice is a no-op.
+ */
+export function likeComment(env: Env, fbToken: string, igUserId: string, commentId: string): Promise<IgResult> {
+  const url = `https://graph.facebook.com/${env.FB_API_VERSION ?? "v27.0"}/${encodeURIComponent(igUserId)}/likes`;
+  return postJson(url, fbToken, { comment_id: commentId });
+}
+
 async function igPost(env: Env, token: string, path: string, payload: unknown): Promise<IgResult> {
-  const url = `https://graph.instagram.com/${env.IG_API_VERSION}/${path}`;
+  return postJson(`https://graph.instagram.com/${env.IG_API_VERSION}/${path}`, token, payload);
+}
+
+async function postJson(url: string, token: string, payload: unknown): Promise<IgResult> {
   let res: Response;
   try {
     res = await fetch(url, {

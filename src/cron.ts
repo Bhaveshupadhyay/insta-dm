@@ -10,6 +10,7 @@ import {
   saveTokenRecord,
 } from "./instagram";
 import { discoverReels } from "./discover";
+import { renewFbTokenIfDue } from "./likes";
 import { log } from "./log";
 import { dmBudgetLeft, HOUR_MS } from "./ratelimit";
 import type { CommentMessage, Env } from "./types";
@@ -41,6 +42,7 @@ export async function runCron(cron: string, env: Env, now = Date.now()) {
       return sweep(env, now);
     case CRON_DAILY:
       await refreshTokenIfDue(env, now);
+      await renewFbTokenIfDue(env, now);
       return dailySummary(env, now);
     default:
       log("error", "cron.unknown", { cron });

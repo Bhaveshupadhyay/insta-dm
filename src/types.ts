@@ -9,6 +9,13 @@ export interface Env {
   DRY_RUN: string;
   /** "true" sends link DMs; anything else means public replies only. */
   DMS_ENABLED?: string;
+  /** "false" stops liking comments. Liking also needs the fb_token KV key. */
+  LIKES_ENABLED?: string;
+  /** Graph API version for graph.facebook.com (comment likes), e.g. v27.0 */
+  FB_API_VERSION?: string;
+  /** Optional: lets the daily cron renew the Facebook Login token in fb_token. */
+  FB_APP_ID?: string;
+  FB_APP_SECRET?: string;
   DM_PER_HOUR: string;
   IG_API_VERSION: string;
   /** gemma-4-26b-a4b-it or gemma-4-31b-it */
@@ -43,6 +50,8 @@ export interface CommentMessage {
 /** What the comments consumer puts on the public-replies queue. */
 export interface ReplyMessage {
   comment_id: string;
+  /** "like": like the comment (src/likes.ts); unset: post the public reply. */
+  action?: "like";
 }
 
 export type ReplyStatus = "pending" | "queued" | "sent" | "skipped" | "failed" | "dry_run";
@@ -94,5 +103,6 @@ export interface IgWebhookPayload {
 }
 
 export const isDryRun = (env: Env) => env.DRY_RUN !== "false";
+export const likesEnabled = (env: Env) => env.LIKES_ENABLED !== "false";
 /** DMs are off unless DMS_ENABLED is "true": every comment gets a public reply only. */
 export const dmsEnabled = (env: Env) => env.DMS_ENABLED === "true";

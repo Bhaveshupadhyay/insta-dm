@@ -38,7 +38,7 @@ export async function resetDb() {
   await Promise.all(["ig_token", "paused", "ig_usage_high"].map((k) => env.TOKENS.delete(k)));
 }
 
-export type Verdict = { choice: string; wants_link: number };
+export type Verdict = { choice: string; wants_link: number; like?: number };
 
 /** What the mocked Decisions API says about the comment texts the tests use. */
 export function testVerdict(text: string): Verdict {
@@ -67,13 +67,19 @@ export function stubFetch(
     const url = urlOf(input);
     if (url.includes("/v1beta/decisions")) {
       const comments: Record<string, string> = JSON.parse(JSON.parse(init!.body as string).input).comments;
-      const answers = Object.fromEntries(
+      const answers: Record<string, unknown> = Object.fromEntries(
         Object.entries(comments).map(([k, text]) => {
           const v = verdict(text);
           const rest = (1 - v.wants_link) / 3;
           return [k, { type: "choice", choice: v.choice, probabilities: { wants_link: v.wants_link, other: rest, question: rest, spam: rest }, confidence: 0.9 }];
         }),
       );
+      // The like question (l0, l1, …) for each comment: spam isn't liked.
+      for (const [k, text] of Object.entries(comments)) {
+        const v = verdict(text);
+        const like = v.like ?? (v.choice === "spam" ? 0.02 : 0.9);
+        answers[`l${k.slice(1)}`] = { type: "choice", choice: like >= 0.5 ? "like" : "skip", probabilities: { like, skip: 1 - like }, confidence: 0.9 };
+      }
       return Response.json({ answers });
     }
     if (!other) throw new Error(`unexpected fetch ${url}`);
