@@ -22,15 +22,21 @@ interface ReplyRow {
   script: string | null;
 }
 
-/** Only @mentions (plus emoji or punctuation): someone tagging a friend. */
+/**
+ * Only @mentions or #names (plus emoji or punctuation): someone tagging a
+ * friend, e.g. "@rafsan_islam07" or "#aryan".
+ */
 export function isTagOnly(text: string | null | undefined): boolean {
-  if (!text || !/@[\w.]+/.test(text)) return false;
-  return !/[\p{L}\p{N}]/u.test(text.replace(/@[\w.]+/g, ""));
+  if (!text || !/[@#][\w.]+/u.test(text)) return false;
+  return !/[\p{L}\p{N}]/u.test(text.replace(/[@#][\p{L}\p{N}_.]+/gu, ""));
 }
+
+/** A comment with no text at all: a GIF or sticker. Nothing to reply to. */
+export const hasNoText = (text: string | null | undefined): boolean => text === null || (typeof text === "string" && !text.trim());
 
 /** Which kind of reply a comment gets; null = none. Tag-only comments get none. */
 export function replyKind(dmStatus: string, label: string | null, text?: string | null): ReplyKind | null {
-  if (isTagOnly(text)) return null;
+  if (hasNoText(text) || isTagOnly(text)) return null;
   if (dmStatus === "sent" || dmStatus === "dry_run") return "dm_sent";
   if (dmStatus !== "skipped") return null; // review, duplicate_user, failed, expired, pending…
   if (label === "question") return "question";
