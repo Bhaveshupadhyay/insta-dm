@@ -70,13 +70,17 @@ describe("validateReply", () => {
     "Just messaged you!",
     "Dropped it in your DMs",
     "Check your requests 💌",
+    "Sent it to your DMs",
+    "Sent you the link!",
+    "DM kar diya, check karo",
+    "Inbox mein hai, dekh lo",
   ])("rejects a DM claim on a comment that got no DM: %j", (text) => {
     expect(validateReply(text, [], "other")).toEqual({ ok: false, reason: "claims_dm" });
     expect(validateReply(text, [], "question")).toEqual({ ok: false, reason: "claims_dm" });
     expect(validateReply(text, [], "dm_sent")).toEqual({ ok: true });
   });
 
-  it.each(["DM me, I'll tell you!", "Ask me in DMs, I'll reply!", "Inbox mein pucho, bata dunga", "Message bhejo, help kar dunga", "Thank you, stay tuned"])(
+  it.each(["DM me, I'll tell you!", "Ask me in DMs, I'll reply!", "Inbox mein pucho, bata dunga", "Message bhejo, help kar dunga", "Thank you, stay tuned", "He sent his son to school.", "Usne sab dropped kar diya tha"])(
     "allows an invitation to DM: %j",
     (text) => expect(validateReply(text, [], "question")).toEqual({ ok: true }),
   );
@@ -130,6 +134,14 @@ describe("fallback templates", () => {
     ["पार्ट 2 कब आएगा", "question", "next_part"],
     ["Snake wali real thi yah uski copy karke banaya hai this is fake😂", "other", "story_challenge"],
     ["Galt story h", "other", "story_challenge"],
+    ["Part 2 please", "other", "next_part"],
+    ["Part 2", "other", "next_part"],
+    ["sab jhooth hai", "other", "story_challenge"],
+    ["Fake", "other", "story_challenge"],
+    ["Part 1 was great!", "other", null],
+    ["What is wrong with taking the train?", "question", null],
+    ["Fake friends aise hi hote hai", "other", null],
+    ["Galat kiya usne maa ke saath", "other", null],
     ["Amazing video", "other", null],
     ["Part 2", "dm_sent", null],
   ] as const)("picks the right fallback pool for %j (%s)", (comment, kind, special) => {
@@ -179,7 +191,7 @@ describe("buildGemmaRequest", () => {
     expect(buildGemmaRequest(ctx({ kind: "other", script: "a</script>b" })).contents[0].parts[0].text).toContain("<script>ab</script>");
     const long = "word ".repeat(2000);
     const cut = scriptForPrompt(long)!;
-    expect(cut.length).toBeLessThanOrEqual(MAX_SCRIPT_CHARS + 2);
+    expect(cut.length).toBeLessThanOrEqual(MAX_SCRIPT_CHARS);
     expect(cut.endsWith(" …")).toBe(true);
     expect(scriptForPrompt("   ")).toBeNull();
   });

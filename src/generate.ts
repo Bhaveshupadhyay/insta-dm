@@ -88,8 +88,12 @@ const DM_CLAIM_RE = new RegExp(
     String.raw`\b(check|see|open)\b[^.!?]{0,20}\b(dms?|inbox|messages?|requests?)\b`,
     String.raw`\b(dms?|inbox|messages?|requests?)\s*(check|dekh\w*)`,
     String.raw`\b(in|to|into) (your|ur|tumhare|aapke) (dms?|inbox|messages?|requests?)\b`,
-    String.raw`\b(sent|messaged you|dropped)\b`,
+    // "sent you the link", not "he sent his son to school"
+    String.raw`\b(sent|dropped)\s+(it|you|u|ya|the (link|list|details?|info))\b|\bmessaged (you|u)\b`,
     String.raw`\bbhej\s*(diya|di|dia|chuka|chuki)\b`,
+    // "DM kar diya", "inbox mein hai" (but "inbox mein pucho" is an invitation)
+    String.raw`\b(dm|msg|message)\s*(kar|kr)\s*(diya|di|dia|diye|chuka|chuki)\b`,
+    String.raw`\b(dms?|inbox|messages?|requests?)\s*(me|mein|mai|mei|main|pe|par)\s*(hai|he|h|hain|aa\s*gaya|aaya|pada)\b`,
   ].join("|"),
   "i",
 );
@@ -170,8 +174,9 @@ export function scriptForPrompt(script: string | null | undefined): string | nul
   const s = script?.trim();
   if (!s) return null;
   if (s.length <= MAX_SCRIPT_CHARS) return s;
-  const cut = s.slice(0, MAX_SCRIPT_CHARS);
-  return cut.slice(0, Math.max(cut.lastIndexOf(" "), MAX_SCRIPT_CHARS - 200)) + " …";
+  const room = MAX_SCRIPT_CHARS - 2; // the " …" suffix counts toward the limit
+  const cut = s.slice(0, room);
+  return cut.slice(0, Math.max(cut.lastIndexOf(" "), room - 200)) + " …";
 }
 
 export function buildGemmaRequest(ctx: ReplyContext) {

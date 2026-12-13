@@ -61,7 +61,7 @@ export interface DecisionResult {
   confidence: number;
   probabilities: Record<string, number>;
   /** Probability the comment is one to like; null if the API gave no answer. */
-  like: number | null;
+  like?: number | null; // undefined: the like question wasn't asked
 }
 
 export type DecisionsOutcome =
@@ -171,8 +171,9 @@ export async function decide(
   comments.forEach((c, i) => {
     const a = body.answers?.[`q${i}`];
     if (!a?.choice || !a.probabilities) return;
-    const l = body.answers?.[`l${i}`];
-    const like = l?.probabilities ? (l.probabilities.like ?? (l.choice === "like" ? 1 : 0)) : null;
+    // Read a like answer only if we asked; otherwise leave it undefined (= not judged).
+    const l = reel.askLike ? body.answers?.[`l${i}`] : undefined;
+    const like = !reel.askLike ? undefined : l?.probabilities ? (l.probabilities.like ?? (l.choice === "like" ? 1 : 0)) : null;
     results.set(c.id, { ...labelFromAnswer(a.choice, a.probabilities), like });
   });
   return { ok: true, results };

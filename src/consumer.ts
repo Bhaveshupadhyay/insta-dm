@@ -198,6 +198,17 @@ async function classifyUnclear(ready: Prepared[], env: Env) {
   }
 }
 
+/**
+ * The public reply was the comment's only response and the queue refused it:
+ * put the comment back to `pending` and retry it, rather than ack with nothing sent.
+ */
+async function retryUnqueuedReply(p: Prepared, env: Env) {
+  const c = p.msg.body;
+  await setDmStatus(env.DB, c.comment_id, "pending", Date.now(), "reply_queue_failed");
+  log("warn", "consumer.reply_retry", { comment_id: c.comment_id });
+  p.msg.retry({ delaySeconds: CLAIM_RETRY_DELAY_S });
+}
+
 /** Pass 3: record the label and run the DM path. */
 async function finish(p: Prepared, env: Env) {
   const { msg, reel, attempts, cls, now } = p;
@@ -207,16 +218,18 @@ async function finish(p: Prepared, env: Env) {
 
   try {
     await setLabel(env.DB, c.comment_id, cls, now);
-    await maybeQueueLike(env, c.comment_id, cls.like, c.text, now);
+    await maybeQueueLike(env, c.comment_id, cls.like, c.text, cls.label);
 
     // DMs off (DMS_ENABLED), or a Reel found by itself with no link set yet:
     // a link request, sure or not, gets a public reply like any other comment
     // ("Part 2?" gets the coming-soon reply).
     if ((cls.label === "wants_link" || cls.label === "review") && (!dmsEnabled(env) || !reel.dm_template.trim())) {
       const reason = dmsEnabled(env) ? "no_dm_offer" : "dms_off";
+      if (!(await maybeQueueReply(env, c.comment_id, replyKind("skipped", "other", c.text), reel.public_reply_rate, now))) {
+        return retryUnqueuedReply(p, env);
+      }
       await setDmStatus(env.DB, c.comment_id, "skipped", now, reason);
       log("info", "consumer.skipped", { comment_id: c.comment_id, reason, label: cls.label });
-      await maybeQueueReply(env, c.comment_id, replyKind("skipped", "other", c.text), reel.public_reply_rate, now);
       return msg.ack();
     }
 
@@ -227,9 +240,11 @@ async function finish(p: Prepared, env: Env) {
       return msg.ack();
     }
     if (cls.label !== "wants_link") {
+      if (!(await maybeQueueReply(env, c.comment_id, replyKind("skipped", cls.label, c.text), reel.public_reply_rate, now))) {
+        return retryUnqueuedReply(p, env);
+      }
       await setDmStatus(env.DB, c.comment_id, "skipped", now, `label:${cls.label}`);
       log("info", "consumer.skipped", { comment_id: c.comment_id, reason: cls.label, source: cls.source });
-      await maybeQueueReply(env, c.comment_id, replyKind("skipped", cls.label, c.text), reel.public_reply_rate, now);
       return msg.ack();
     }
 

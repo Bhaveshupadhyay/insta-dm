@@ -223,10 +223,14 @@ async function upsertReel(env: Env, b: Record<string, unknown>) {
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(media_id) DO UPDATE SET
        title = excluded.title, keywords = excluded.keywords, dm_template = excluded.dm_template,
-       faq = excluded.faq, script = excluded.script, script_source = excluded.script_source, public_reply_rate = excluded.public_reply_rate, enabled = excluded.enabled
+       faq = excluded.faq, public_reply_rate = excluded.public_reply_rate, enabled = excluded.enabled,
+       -- A request without "script" keeps whatever is in the row now, not what was read above
+       -- (discovery or another upload may have written it since).
+       script = CASE WHEN ? THEN excluded.script ELSE reels.script END,
+       script_source = CASE WHEN ? THEN excluded.script_source ELSE reels.script_source END
      RETURNING *`,
   )
-    .bind(mediaId, row.title, row.keywords, row.dm_template, row.faq, row.script, row.script_source, row.public_reply_rate, row.enabled, Date.now())
+    .bind(mediaId, row.title, row.keywords, row.dm_template, row.faq, row.script, row.script_source, row.public_reply_rate, row.enabled, Date.now(), script !== undefined ? 1 : 0, script !== undefined ? 1 : 0)
     .first<ReelRow>();
   resetReelCache();
   log("info", "admin.reel_saved", { media_id: mediaId, created: !existing });

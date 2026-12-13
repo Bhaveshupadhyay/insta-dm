@@ -2,7 +2,7 @@ import { createExecutionContext, createMessageBatch, env, getQueueResult } from 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildRequest, decide, LIKE_THRESHOLD } from "../src/decisions";
 import worker from "../src/index";
-import { likeDelaySeconds, renewFbTokenIfDue, shouldLike } from "../src/likes";
+import { likeDelaySeconds, renewFbTokenIfDue, requeueFailedLikes, shouldLike } from "../src/likes";
 import type { CommentMessage, Env, ReplyMessage } from "../src/types";
 import { addReel, commentRow, gemEnv, resetDb, stubFetch, type Verdict } from "./helpers";
 
@@ -72,20 +72,18 @@ describe("like decision", () => {
   });
 
   it("asks no like question when likes are off (the default)", async () => {
-    let sent: { questions: Record<string, unknown> } | undefined;
-    stubFetch();
-    const orig = globalThis.fetch;
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      if (String(input).includes("/decisions")) sent = JSON.parse(String(init?.body));
-      return orig(input, init);
-    });
+    const spy = stubFetch();
     const { e } = capturingReplies({ LIKES_ENABLED: undefined });
     const batch = createMessageBatch<CommentMessage>("comments-in", [{ id: "m0", timestamp: Date.now(), attempts: 1, body: comment("c", "Sahi baat he") }]);
     const ctx = createExecutionContext();
     await worker.queue(batch, e, ctx);
-    await getQueueResult(batch, ctx);
-    expect(Object.keys(sent!.questions)).toEqual(["q0"]);
-    expect(await commentRow("c")).toMatchObject({ like_status: null, like_score: null });
+    const result = await getQueueResult(batch, ctx);
+    const calls = spy.mock.calls.filter(([u]) => String(u instanceof Request ? u.url : u).includes("/decisions"));
+    expect(calls).toHaveLength(1);
+    expect(Object.keys(JSON.parse(String(calls[0][1]!.body)).questions)).toEqual(["q0"]);
+    // Classified on the normal path, not a Decisions failure + retry.
+    expect(result.retryMessages).toEqual([]);
+    expect(await commentRow("c")).toMatchObject({ label: "other", label_source: "decisions", like_status: null, like_score: null });
   });
 
   it("reads the like probability back per comment", async () => {
@@ -98,7 +96,7 @@ describe("like decision", () => {
         },
       }),
     ) as unknown as typeof fetch;
-    const out = await decide("k", { title: null }, [{ id: "a", text: "❤️" }, { id: "b", text: "x" }], f);
+    const out = await decide("k", { title: null, askLike: true }, [{ id: "a", text: "❤️" }, { id: "b", text: "x" }], f);
     if (!out.ok) throw new Error("expected ok");
     expect(out.results.get("a")!.like).toBe(0.93);
     expect(out.results.get("b")!.like).toBeNull(); // no l1 answer: no like
@@ -134,6 +132,26 @@ describe("queueing likes from the comments consumer", () => {
     expect(likes[0].delaySeconds).toBeGreaterThanOrEqual(5);
   });
 
+  it("never likes a comment labelled spam, whatever its like score", async () => {
+    const { e, sent } = capturingReplies();
+    await runComments([comment("s", "nice video, check my page")], e, () => ({ choice: "spam", wants_link: 0.01, like: 0.9 }));
+    expect((await commentRow("s"))!.like_status).toBe("skipped");
+    expect(sent.filter((x) => x.body.action === "like")).toEqual([]);
+  });
+
+  it("a like the queue refused is marked queue_failed and the reconciler sends it again", async () => {
+    let fail = true;
+    const sent: ReplyMessage[] = [];
+    const q = { send: async (body: ReplyMessage) => { if (fail && body.action === "like") throw new Error("queue down"); sent.push(body); } };
+    const e = gemEnv({ REPLIES_Q: q }) as Env;
+    await runComments([comment("good", "Sahi baat he")], e, verdict);
+    expect((await commentRow("good"))!.like_status).toBe("queue_failed");
+    fail = false;
+    expect(await requeueFailedLikes(e, Date.now())).toBe(1);
+    expect((await commentRow("good"))!.like_status).toBe("queued");
+    expect(sent.filter((m) => m.action === "like")).toEqual([{ comment_id: "good", action: "like" }]);
+  });
+
   it("never likes a tag-only comment", async () => {
     const { e, sent } = capturingReplies();
     await runComments([comment("tag", "@rafsan_islam07")], e, () => ({ choice: "other", wants_link: 0.01, like: 0.99 }));
@@ -144,7 +162,7 @@ describe("queueing likes from the comments consumer", () => {
   it("queues nothing with LIKES_ENABLED=false", async () => {
     const { e, sent } = capturingReplies({ LIKES_ENABLED: "false" });
     await runComments([comment("good", "Sahi baat he")], e, verdict);
-    expect((await commentRow("good"))!.like_status).toBe("skipped");
+    expect((await commentRow("good"))!.like_status).toBeNull(); // not even judged
     expect(sent.filter((s) => s.body.action === "like")).toEqual([]);
   });
 });

@@ -18,6 +18,7 @@ export const MAX_VIDEO_BYTES = 60 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT_MS = 30_000;
 const UPLOAD_TIMEOUT_MS = 60_000;
 const GENERATE_TIMEOUT_MS = 90_000;
+const DELETE_TIMEOUT_MS = 10_000;
 const POLL_EVERY_MS = 2_000;
 const POLL_MAX = 30; // ~1 min of processing
 
@@ -53,7 +54,12 @@ export async function downloadVideo(
   if (!res.ok) return { ok: false, error: `download_${res.status}` };
   const length = Number(res.headers.get("content-length") ?? 0);
   if (length > MAX_VIDEO_BYTES) return { ok: false, error: `too_large:${length}` };
-  const bytes = await res.arrayBuffer();
+  let bytes: ArrayBuffer;
+  try {
+    bytes = await res.arrayBuffer(); // the stream can still break after the headers
+  } catch (err) {
+    return { ok: false, error: `download_body: ${String(err)}` };
+  }
   if (bytes.byteLength > MAX_VIDEO_BYTES) return { ok: false, error: `too_large:${bytes.byteLength}` };
   const mime = (res.headers.get("content-type") ?? "video/mp4").split(";")[0].trim();
   return { ok: true, bytes, mime: mime.startsWith("video/") ? mime : "video/mp4" };
@@ -132,12 +138,18 @@ export async function transcribeVideo(
       .join("")
       .replace(/\*\*/g, "")
       .trim();
+    // Nothing back (e.g. a blocked prompt): fail, so the caption script stays and is retried.
+    if (!out) return { ok: false, error: "empty_output" };
     const script = scriptForPrompt(caption?.trim() ? `${out}\n\nCaption: ${caption.trim()}` : out);
     return script ? { ok: true, script } : { ok: false, error: "empty_output" };
   } catch (err) {
     return { ok: false, error: `transcribe: ${String(err)}` };
   } finally {
     // 5. clean up; ignore failures (files expire after 48 h)
-    if (file?.name) await fetchImpl(`${API}/v1beta/${file.name}`, { method: "DELETE", headers: key }).catch(() => undefined);
+    if (file?.name) {
+      await fetchImpl(`${API}/v1beta/${file.name}`, { method: "DELETE", headers: key, signal: AbortSignal.timeout(DELETE_TIMEOUT_MS) }).catch(
+        () => undefined,
+      );
+    }
   }
 }

@@ -48,7 +48,9 @@ export function replyDelaySeconds(rand: () => number = Math.random): number {
 /**
  * Called by the comments consumer once a comment's DM decision is final.
  * Queues a delayed public reply with probability public_reply_rate.
- * Never throws: a reply must never hold up or undo a DM.
+ * Never throws: a reply must never hold up or undo a DM. Returns false only
+ * when the queue refused the reply, so a caller whose reply is the comment's
+ * only response can retry the comment.
  */
 export async function maybeQueueReply(
   env: Env,
@@ -56,17 +58,24 @@ export async function maybeQueueReply(
   kind: ReplyKind | null,
   publicReplyRate: number,
   now: number,
-): Promise<void> {
+): Promise<boolean> {
   try {
     if (!kind || Math.random() >= publicReplyRate) {
       await setReplyStatus(env.DB, commentId, "skipped", now);
-      return;
+      return true;
     }
     await env.REPLIES_Q.send({ comment_id: commentId }, { delaySeconds: replyDelaySeconds(), contentType: "json" });
-    await setReplyStatus(env.DB, commentId, "queued", now);
   } catch (err) {
     log("error", "replies.queue_failed", { comment_id: commentId, error: String(err) });
+    return false;
   }
+  try {
+    await setReplyStatus(env.DB, commentId, "queued", now);
+  } catch (err) {
+    // The reply is on its way; only the status is stale.
+    log("error", "replies.status_failed", { comment_id: commentId, error: String(err) });
+  }
+  return true;
 }
 
 /** public-replies consumer (batch size 1, concurrency 1). */

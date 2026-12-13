@@ -128,8 +128,18 @@ describe("discoverReels", () => {
     const p = discoverReels(gem(), "tok", Date.now());
     await env.DB.prepare("UPDATE reels SET script = 'mine', script_source = 'manual' WHERE media_id = 'r-1'").run();
     await vi.runAllTimersAsync();
-    await p;
+    const out = await p;
     expect(await reelRow("r-1")).toMatchObject({ script: "mine", script_source: "manual" });
+    expect(out.transcribed).toEqual([]); // nothing was replaced, so don't report it
+  });
+
+  it("Reels with no video don't use up the run's transcription attempts", async () => {
+    fakeWorld([reel("r-a", { media_url: undefined }), reel("r-b", { media_url: undefined }), reel("r-c")]);
+    const p = discoverReels(gem(), "tok", Date.now());
+    await vi.runAllTimersAsync();
+    const out = await p;
+    expect(out.transcribed).toEqual(["r-c"]);
+    expect(out.failed.map((f) => f.media_id).sort()).toEqual(["r-a", "r-b"]);
   });
 });
 
@@ -174,6 +184,21 @@ describe("transcribe", () => {
     expect(body.contents[0].parts[0]).toEqual({ file_data: { mime_type: "video/mp4", file_uri: "https://gem/files/abc" } });
     expect(body.contents[0].parts[1].text).toContain("Har pyaar 💔");
     expect(deleted).toEqual(["files/abc"]);
+  });
+
+  it("an empty transcript is a failure, even with a caption to add", async () => {
+    const { deleted } = fakeWorld([], "");
+    const r = await transcribeVideo("k", "m", { bytes: new ArrayBuffer(10), mime: "video/mp4" }, "Har pyaar 💔", fetch, noSleep);
+    expect(r).toEqual({ ok: false, error: "empty_output" });
+    expect(deleted).toEqual(["files/abc"]);
+  });
+
+  it("a video stream that breaks after the headers is a download error, not a throw", async () => {
+    const body = new ReadableStream({ start: (c) => (c.enqueue(new Uint8Array(5)), c.error(new Error("reset"))) });
+    const f = vi.fn(async () => new Response(body, { headers: { "content-type": "video/mp4" } })) as unknown as typeof fetch;
+    const r = await downloadVideo("https://cdn.example/x.mp4", f);
+    expect(r).toMatchObject({ ok: false });
+    expect((r as { error: string }).error).toMatch(/^download_body/);
   });
 
   it("deletes the uploaded file even when generation fails", async () => {

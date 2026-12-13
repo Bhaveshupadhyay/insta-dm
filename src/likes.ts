@@ -56,8 +56,9 @@ export function likeDelaySeconds(rand: () => number = Math.random): number {
 }
 
 /** Whether a comment with this score and text gets a like. */
-export function shouldLike(score: number | null | undefined, text: string | null): boolean {
-  return typeof score === "number" && score >= LIKE_THRESHOLD && !isTagOnly(text);
+export function shouldLike(score: number | null | undefined, text: string | null, label?: string): boolean {
+  // The like and intent answers are independent: never like what was labelled spam.
+  return typeof score === "number" && score >= LIKE_THRESHOLD && label !== "spam" && !isTagOnly(text);
 }
 
 /**
@@ -71,20 +72,51 @@ export async function maybeQueueLike(
   commentId: string,
   score: number | null | undefined,
   text: string | null,
-  now: number,
+  label?: string,
 ): Promise<void> {
   if (score === undefined) return;
+  let claimed = false;
   try {
-    const like = likesEnabled(env) && shouldLike(score, text);
+    const like = likesEnabled(env) && shouldLike(score, text, label);
     const set = await env.DB.prepare("UPDATE comments SET like_status = ? WHERE comment_id = ? AND like_status IS NULL")
       .bind(like ? "queued" : "skipped", commentId)
       .run();
-    if (like && set.meta.changes > 0) {
-      await env.REPLIES_Q.send({ comment_id: commentId, action: "like" }, { delaySeconds: likeDelaySeconds(), contentType: "json" });
-    }
+    claimed = like && set.meta.changes > 0;
+    if (claimed) await sendLike(env, commentId);
   } catch (err) {
     log("error", "likes.queue_failed", { comment_id: commentId, error: String(err) });
+    // Leave it for requeueFailedLikes (every 15 min), not stuck as `queued` with no message.
+    if (claimed) await setLikeStatus(env, commentId, "queue_failed").catch(() => undefined);
   }
+}
+
+function sendLike(env: Env, commentId: string) {
+  return env.REPLIES_Q.send({ comment_id: commentId, action: "like" }, { delaySeconds: likeDelaySeconds(), contentType: "json" });
+}
+
+const REQUEUE_LIKES_MAX = 50;
+const REQUEUE_LIKES_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/** Reconciler: queue again the likes whose first send failed (last 24 h only). */
+export async function requeueFailedLikes(env: Env, now: number): Promise<number> {
+  if (!likesEnabled(env)) return 0;
+  const { results } = await env.DB.prepare(
+    "SELECT comment_id FROM comments WHERE like_status = 'queue_failed' AND commented_at > ? ORDER BY commented_at LIMIT ?",
+  )
+    .bind(now - REQUEUE_LIKES_WINDOW_MS, REQUEUE_LIKES_MAX)
+    .all<{ comment_id: string }>();
+  let n = 0;
+  for (const { comment_id } of results) {
+    try {
+      await sendLike(env, comment_id);
+      await setLikeStatus(env, comment_id, "queued");
+      n++;
+    } catch (err) {
+      log("error", "likes.requeue_failed", { comment_id, error: String(err) });
+      break; // the queue is still refusing; try again next run
+    }
+  }
+  return n;
 }
 
 async function setLikeStatus(env: Env, commentId: string, status: string) {

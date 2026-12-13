@@ -28,13 +28,37 @@ export const REPLY_RULES = [
 export const OFF_VOICE_RE =
   /\b\w+(ungi|oongi)\b|\b\w+ti\s+(hoon|hu|hun|hoo)\b|\b(rahi|gayi|gai|chuki)\s+(hoon|hu|hun)\b/i;
 
-/** Asks when the next part comes ("Part 2 kab aayega?"). */
-export const NEXT_PART_RE =
-  /\b(next|agla|agle|agli|dusra|doosra)\s*(part|episode|ep|bhag|bhaag)\b|\bpart\s*-?\s*(\d+|two|do)\b|पार्ट|अगला\s*भाग|भाग\s*\d/i;
+/**
+ * Asks when the next part comes ("Part 2 kab aayega?", "Part 2 please", or
+ * just "Part 2"), not a mention of one ("Part 1 was great!").
+ */
+const PART = String.raw`(\bpart\s*-?\s*(\d+|two|do)\b|पार्ट\s*\d*|भाग\s*\d+)`;
+const ASK = String.raw`(kab|when|aa?y[eia]|chahiye|chaiye|please|plz|pls|upload|lao|jaldi|soon|bhi|\?|कब|आए|जल्दी|चाहिए|लाओ)`;
+export const NEXT_PART_RE = new RegExp(
+  [
+    String.raw`\b(next|agla|agle|agli|dusra|doosra)\s*(part|episode|ep|bhag|bhaag)\b|अगला\s*भाग`,
+    String.raw`${PART}[^.!]{0,30}${ASK}`,
+    String.raw`\b(kab|when|please|plz|pls|upload)\b[^.!?]{0,20}${PART}`,
+    String.raw`^\W*${PART}\W*$`,
+  ].join("|"),
+  "i",
+);
 
-/** Says the story is fake, wrong or copied. */
-export const STORY_CHALLENGE_RE =
-  /\b(fake|galat|galt|glt|jhoot|jhooth|jhuth|jhoothi|copy|copied|wrong|bakwas|bakwaas|false|scripted)\b|real\s*nahi|sach\s*nahi|झूठ|गलत|फेक/i;
+/**
+ * Says the story is fake, wrong or copied: the word has to be about the story
+ * ("Galt story h", "this is fake", "sab jhooth hai", or just "Fake"), so
+ * "fake friends", "galat kiya usne" or "what is wrong with trains?" don't count.
+ */
+const CHALLENGE = String.raw`(fake|galat|galt|glt|jhoot|jhooth|jhuth|jhoothi|copy|copied|wrong|bakwas|bakwaas|false|scripted)`;
+export const STORY_CHALLENGE_RE = new RegExp(
+  [
+    String.raw`\b(story|kahani|kahaani|video|reel|this|ye|yeh|ya|its|it's|sab|bilkul|totally)\W+(\w+\W+){0,2}${CHALLENGE}\b`,
+    String.raw`\b${CHALLENGE}\W+(story|kahani|kahaani|video|reel|hai|he|h|hain|bro|bhai|yaar)\b`,
+    String.raw`^\W*${CHALLENGE}\W*$`,
+    String.raw`real\s*nahi|sach\s*nahi|झूठ|गलत|फेक`,
+  ].join("|"),
+  "i",
+);
 
 /** Fallbacks for those two cases, used instead of the kind's templates. */
 export const SPECIAL_TEMPLATES: Record<"next_part" | "story_challenge", Record<Lang, string[]>> = {

@@ -97,11 +97,15 @@ export async function discoverReels(
     const r = known.get(m.id)!;
     return r.script_source === "caption" && r.created_at > now - VIDEO_RETRY_MS;
   });
-  for (const m of due.slice(0, TRANSCRIBE_PER_RUN)) {
+  let attempts = 0;
+  for (const m of due) {
+    // A Reel with no downloadable video (e.g. licensed music) keeps its
+    // caption script and doesn't use up one of this run's attempts.
     if (!m.media_url) {
       out.failed.push({ media_id: m.id, error: "no_media_url" });
       continue;
     }
+    if (attempts++ >= TRANSCRIBE_PER_RUN) break;
     const video = await downloadVideo(m.media_url, fetchImpl);
     const res = video.ok
       ? await transcribeVideo(env.GEMINI_API_KEY, env.GEMINI_VIDEO_MODEL, video, m.caption ?? null, fetchImpl)
@@ -111,10 +115,10 @@ export async function discoverReels(
       continue;
     }
     // Only replace a caption script: you may have set one yourself meanwhile.
-    await env.DB.prepare("UPDATE reels SET script = ?, script_source = 'video' WHERE media_id = ? AND script_source = 'caption'")
+    const saved = await env.DB.prepare("UPDATE reels SET script = ?, script_source = 'video' WHERE media_id = ? AND script_source = 'caption'")
       .bind(res.script, m.id)
       .run();
-    out.transcribed.push(m.id);
+    if (saved.meta.changes > 0) out.transcribed.push(m.id);
   }
 
   log("info", "discover.done", { ...out, failed: out.failed.length ? out.failed : undefined });

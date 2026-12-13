@@ -10,7 +10,7 @@ import {
   saveTokenRecord,
 } from "./instagram";
 import { discoverReels } from "./discover";
-import { renewFbTokenIfDue } from "./likes";
+import { renewFbTokenIfDue, requeueFailedLikes } from "./likes";
 import { log } from "./log";
 import { dmBudgetLeft, HOUR_MS } from "./ratelimit";
 import type { CommentMessage, Env } from "./types";
@@ -74,6 +74,11 @@ export async function reconcile(env: Env, now: number) {
     .bind(now - IN_FLIGHT_GRACE_MS - 1, now - STUCK_AFTER_MS)
     .run();
 
+  const likesRequeued = await requeueFailedLikes(env, now).catch((err) => {
+    log("error", "cron.likes_requeue_failed", { error: String(err) });
+    return 0;
+  });
+
   let requeued = 0;
   const paused = await env.TOKENS.get(PAUSED_KEY);
   const room = paused ? 0 : Math.min(REQUEUE_MAX, Math.max(0, await dmBudgetLeft(env, now)));
@@ -111,6 +116,7 @@ export async function reconcile(env: Env, now: number) {
     expired: expired.meta.changes,
     unstuck: unstuck.meta.changes,
     requeued,
+    likes_requeued: likesRequeued,
     paused: Boolean(paused),
   });
   return { expired: expired.meta.changes, unstuck: unstuck.meta.changes, requeued };
