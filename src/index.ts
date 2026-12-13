@@ -1,4 +1,5 @@
 import { handleAdmin } from "./admin";
+import { notify } from "./alerts";
 import { handleComments } from "./consumer";
 import { runCron } from "./cron";
 import { handleDeadLetters } from "./dlq";
@@ -8,34 +9,73 @@ import type { CommentMessage, Env, ReplyMessage } from "./types";
 import { handleEvent, handleVerify } from "./webhook";
 
 export default {
-  async fetch(request, env, _ctx): Promise<Response> {
-    const url = new URL(request.url);
-    if (url.pathname === "/webhook") {
-      if (request.method === "GET") return handleVerify(url, env);
-      if (request.method === "POST") return handleEvent(request, env);
-      return new Response("method not allowed", { status: 405, headers: { allow: "GET, POST" } });
+  async fetch(request, env, ctx): Promise<Response> {
+    try {
+      return await route(request, env);
+    } catch (err) {
+      ctx.waitUntil(crashed(env, "fetch", err, { path: new URL(request.url).pathname }));
+      return new Response("internal error", { status: 500 });
     }
-    if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) return handleAdmin(request, env);
-    if (url.pathname === "/health") return new Response("ok");
-    return new Response("not found", { status: 404 });
   },
 
   async queue(batch, env, _ctx): Promise<void> {
-    switch (batch.queue) {
-      case "comments-in":
-        return handleComments(batch as MessageBatch<CommentMessage>, env);
-      case "public-replies":
-        return handleReplies(batch as MessageBatch<ReplyMessage>, env);
-      case "comments-dlq":
-      case "replies-dlq":
-        return handleDeadLetters(batch, env);
-      default:
-        log("error", "queue.unknown", { queue: batch.queue });
-        batch.retryAll();
+    try {
+      await routeQueue(batch, env);
+    } catch (err) {
+      await crashed(env, `queue ${batch.queue}`, err, { queue: batch.queue, messages: batch.messages.length });
+      throw err;
     }
   },
 
   async scheduled(controller, env, _ctx): Promise<void> {
-    await runCron(controller.cron, env, controller.scheduledTime);
+    try {
+      await runCron(controller.cron, env, controller.scheduledTime);
+    } catch (err) {
+      await crashed(env, `cron "${controller.cron}"`, err, { cron: controller.cron });
+      throw err;
+    }
   },
 } satisfies ExportedHandler<Env, CommentMessage | ReplyMessage>;
+
+/** An exception escaped a handler: alert (at most once per 15 min per handler). */
+function crashed(env: Env, where: string, err: unknown, fields: Record<string, unknown>) {
+  const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+  return notify(
+    env,
+    "worker.crashed",
+    `Unhandled error in ${where}: ${detail}`.slice(0, 1000),
+    {
+      ...fields,
+      error: detail,
+      stack: err instanceof Error ? err.stack : undefined,
+    },
+    { cooldownS: 15 * 60, throttleKey: `worker.crashed:${where}` },
+  );
+}
+
+async function route(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  if (url.pathname === "/webhook") {
+    if (request.method === "GET") return handleVerify(url, env);
+    if (request.method === "POST") return handleEvent(request, env);
+    return new Response("method not allowed", { status: 405, headers: { allow: "GET, POST" } });
+  }
+  if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) return handleAdmin(request, env);
+  if (url.pathname === "/health") return new Response("ok");
+  return new Response("not found", { status: 404 });
+}
+
+async function routeQueue(batch: MessageBatch, env: Env): Promise<void> {
+  switch (batch.queue) {
+    case "comments-in":
+      return handleComments(batch as MessageBatch<CommentMessage>, env);
+    case "public-replies":
+      return handleReplies(batch as MessageBatch<ReplyMessage>, env);
+    case "comments-dlq":
+    case "replies-dlq":
+      return handleDeadLetters(batch, env);
+    default:
+      log("error", "queue.unknown", { queue: batch.queue });
+      batch.retryAll();
+  }
+}

@@ -21,6 +21,8 @@ export const EXPIRE_AFTER_MS = 6.5 * 24 * 60 * 60 * 1000;
 
 const CLAIM_RETRY_DELAY_S = 30;
 const PAUSED_RETRY_DELAY_S = 900;
+/** Repeated alerts of one kind (rate limits, API failures) reach Slack/Telegram at most once per this. */
+const ALERT_COOLDOWN_S = 30 * 60;
 
 /**
  * A comment whose Decisions call failed for a temporary reason (429, 5xx,
@@ -173,6 +175,15 @@ async function classifyUnclear(ready: Prepared[], env: Env) {
     );
     if (!outcome.ok) {
       log("warn", "decisions.failed", { media_id: mediaId, comments: group.length, status: outcome.status, error: outcome.error });
+      await notify(
+        env,
+        outcome.status === 429 ? "decisions.rate_limited" : "decisions.failed",
+        outcome.status === 429
+          ? `Gemini Decisions API is rate limiting (429). Comments are being retried, then sent to review.`
+          : `Gemini Decisions API failed (${outcome.status ?? "network error"}): ${outcome.error.slice(0, 300)}`,
+        { media_id: mediaId, comments: group.length, status: outcome.status },
+        { cooldownS: ALERT_COOLDOWN_S },
+      );
     }
     const retryIn =
       !outcome.ok && isTransientDecisionsError(outcome.status) ? decisionsRetryDelay(outcome.error) : undefined;
@@ -301,6 +312,15 @@ async function finish(p: Prepared, env: Env) {
         await release(`${res.outcome}:${res.code ?? res.status}`);
         const delay = rateLimitDelay();
         log("warn", "consumer.ig_rate_limited", { ...fields, retry_in_s: delay });
+        await notify(
+          env,
+          `consumer.ig_${res.outcome}`,
+          res.outcome === "spam_blocked"
+            ? `Instagram flagged a DM as spam (code ${res.code ?? res.status}). DMs are backing off and retrying.`
+            : `Instagram is rate limiting DMs (code ${res.code ?? res.status}). Retrying in about ${Math.round(delay / 60)} min.`,
+          fields,
+          { cooldownS: ALERT_COOLDOWN_S },
+        );
         return msg.retry({ delaySeconds: delay });
       }
       case "transient": {

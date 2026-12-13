@@ -1,25 +1,85 @@
 import { log } from "./log";
 import type { Env } from "./types";
 
+/** KV key prefix for alert cooldowns (in the TOKENS namespace). */
+const COOLDOWN_PREFIX = "alert_cooldown:";
+/** KV's shortest expirationTtl. */
+const MIN_COOLDOWN_S = 60;
+
+export interface NotifyOptions {
+  level?: "info" | "error";
+  /**
+   * Send at most one message per `throttleKey` per this many seconds (still
+   * logged every time). For alerts that can fire once per queued message,
+   * such as rate limits. KV is eventually consistent, so a burst across
+   * isolates may let a few duplicates through.
+   */
+  cooldownS?: number;
+  /** Defaults to the event name. */
+  throttleKey?: string;
+}
+
 /**
- * Tell the owner something needs attention. Always logs; also sends a
- * Telegram message when TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are set.
- * Never throws.
+ * Tell the owner something needs attention. Always logs; also posts to Slack
+ * when SLACK_WEBHOOK_URL is set and to Telegram when TELEGRAM_BOT_TOKEN and
+ * TELEGRAM_CHAT_ID are set. Never throws.
  */
 export async function notify(
   env: Env,
   event: string,
   text: string,
   fields: Record<string, unknown> = {},
-  level: "info" | "error" = "error",
+  levelOrOptions: "info" | "error" | NotifyOptions = "error",
 ) {
+  const opts: NotifyOptions = typeof levelOrOptions === "string" ? { level: levelOrOptions } : levelOrOptions;
+  const level = opts.level ?? "error";
   log(level, event, { ...fields, alert: level === "error", text });
-  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return;
+
+  const slack = Boolean(env.SLACK_WEBHOOK_URL);
+  const telegram = Boolean(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID);
+  if (!slack && !telegram) return;
+  if (opts.cooldownS && (await inCooldown(env, opts.throttleKey ?? event, opts.cooldownS))) return;
+
+  const message = `insta-dm: ${text}`;
+  await Promise.all([
+    slack ? sendSlack(env.SLACK_WEBHOOK_URL!, event, message, level) : undefined,
+    telegram ? sendTelegram(env.TELEGRAM_BOT_TOKEN!, env.TELEGRAM_CHAT_ID!, message) : undefined,
+  ]);
+}
+
+/** True if this key alerted recently; otherwise starts its cooldown. Fails open. */
+async function inCooldown(env: Env, key: string, cooldownS: number): Promise<boolean> {
+  const kvKey = COOLDOWN_PREFIX + key;
   try {
-    const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    if (await env.TOKENS.get(kvKey)) return true;
+    await env.TOKENS.put(kvKey, String(Date.now()), { expirationTtl: Math.max(MIN_COOLDOWN_S, Math.ceil(cooldownS)) });
+  } catch (err) {
+    log("warn", "alerts.cooldown_failed", { key, error: String(err) });
+  }
+  return false;
+}
+
+async function sendSlack(url: string, event: string, text: string, level: "info" | "error") {
+  const icon = level === "error" ? ":rotating_light:" : ":information_source:";
+  try {
+    const res = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text: `insta-dm: ${text}`.slice(0, 4000) }),
+      body: JSON.stringify({ text: `${icon} ${text}`.slice(0, 3900) + `\n\`${event}\`` }),
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!res.ok) log("warn", "alerts.slack_failed", { status: res.status });
+  } catch (err) {
+    log("warn", "alerts.slack_failed", { error: String(err) });
+  }
+}
+
+async function sendTelegram(token: string, chatId: string, text: string) {
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, text: text.slice(0, 4000) }),
       signal: AbortSignal.timeout(5_000),
     });
     if (!res.ok) log("warn", "alerts.telegram_failed", { status: res.status });

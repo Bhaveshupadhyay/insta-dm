@@ -144,6 +144,7 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
     }
     case "rate_limited":
       log("warn", "replies.rate_limited", fields);
+      await notify(env, "replies.rate_limited", `Instagram is rate limiting public replies (code ${res.code ?? res.status}). Retrying in ${Math.round(SLOW_DOWN_DELAY_S / 60)} min.`, fields, { cooldownS: 30 * 60 });
       return msg.retry({ delaySeconds: SLOW_DOWN_DELAY_S });
     case "transient":
       log("warn", "replies.transient", { ...fields, message: res.message });

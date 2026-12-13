@@ -103,10 +103,12 @@ Cron jobs ([src/cron.ts](src/cron.ts)). Cron only cleans up; it never sends a DM
 
 - **Dead letters**: consumers on `comments-dlq` and `replies-dlq` copy each dead message into the `dead_letters` table (migration `0002`), so the summary can count them and `/admin/replay-dlq` can replay them.
 - **Kill switch**: the `paused` KV key stops DMs, public replies, the sweep and requeueing. An expired token or permission error sets it automatically. `POST /admin/resume` clears it, and the reconciler picks up everything that was held.
-- **Alerts**: pauses, spam blocks, token-refresh failures and the daily summary are logged with `alert: true`. If you set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`, they also go to that Telegram chat.
+- **Alerts**: pauses, spam blocks, token-refresh failures, rate limits (Instagram DMs, public replies, the Gemini Decisions API), Decisions API failures, messages landing in a DLQ, unhandled errors in any handler, and the daily summary are logged with `alert: true`. If you set `SLACK_WEBHOOK_URL` they also go to that Slack channel, and if you set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`, to that Telegram chat. Alerts that can fire once per message (rate limits, API failures, DLQ, crashes) reach Slack/Telegram at most once per 15–30 minutes per kind; every occurrence is still logged.
+- **Slack setup**: create a Slack app at api.slack.com/apps → *Incoming Webhooks* → turn on → *Add New Webhook to Workspace* → pick the channel, then `npx wrangler secret put SLACK_WEBHOOK_URL` and paste the `https://hooks.slack.com/services/...` URL.
 - A comment retried after a crash now reuses its own one-DM-per-user reservation, so it is no longer marked `duplicate_user`. `DM_PER_HOUR = "0"` now stops DMs (it used to fall back to 600).
 
 ```bash
+npx wrangler secret put SLACK_WEBHOOK_URL    # optional
 npx wrangler secret put TELEGRAM_BOT_TOKEN   # optional
 npx wrangler secret put TELEGRAM_CHAT_ID     # optional
 npm run db:migrate:remote                    # applies 0002_dead_letters.sql
