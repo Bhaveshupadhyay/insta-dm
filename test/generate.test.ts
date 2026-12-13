@@ -54,6 +54,10 @@ describe("validateReply", () => {
     ["Message on +91-98765-43210", "phone"],
     ["DM me on WhatsApp", "blocked_word:whatsapp"],
     ["guaranteed results!", "blocked_word:guaranteed"],
+    ["Please provide the comment you want me to reply to!", "assistant_speak"],
+    ["Please provide the comment you would like me to reply to!", "assistant_speak"],
+    ["I'm sorry, I didn't quite get that! 😅", "assistant_speak"],
+    ["Could you clarify what you mean?", "assistant_speak"],
   ])("rejects %j (%s)", (text, reason) => {
     expect(validateReply(text, [])).toEqual({ ok: false, reason });
   });

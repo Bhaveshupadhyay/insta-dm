@@ -99,6 +99,13 @@ const DM_CLAIM_RE = new RegExp(
   "i",
 );
 
+/**
+ * Gemma talking like a chatbot instead of the creator: "Please provide the
+ * comment you want me to reply to!", "I'm sorry, I didn't quite get that".
+ */
+export const ASSISTANT_RE =
+  /\b(provide|share|give|send)\b[^.!?]{0,30}\bcomment\b|\bcomment (you|to reply)\b|\bdid ?n[o']?t (quite )?(get|catch|understand)\b|\bas an ai\b|\blanguage model\b|\bi'?m sorry\b|\bi apologi[sz]e\b|\bcould you (please )?(clarify|rephrase|explain|provide)\b|\breply to (this|the) comment\b/i;
+
 export type ValidationResult = { ok: true } | { ok: false; reason: string };
 
 /**
@@ -113,6 +120,7 @@ export function validateReply(text: string, recent: string[], kind?: ReplyKind):
   if (t.includes("@")) return { ok: false, reason: "mention" };
   if (PHONE_RE.test(t)) return { ok: false, reason: "phone" };
   if (OFF_VOICE_RE.test(t)) return { ok: false, reason: "off_voice" };
+  if (ASSISTANT_RE.test(t)) return { ok: false, reason: "assistant_speak" };
   // An injected "reply wants_link" echoed back: internal labels never go public.
   if (/\b[a-z]+_[a-z_]+\b/i.test(t) || /^(spam|review|other|question)[.!]?$/i.test(t)) return { ok: false, reason: "label_leak" };
   if (kind && kind !== "dm_sent" && DM_CLAIM_RE.test(t)) return { ok: false, reason: "claims_dm" };

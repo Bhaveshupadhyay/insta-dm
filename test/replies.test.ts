@@ -88,12 +88,17 @@ describe("replyKind", () => {
     ["pending", "wants_link", null],
   ])("dm %s / label %s → %s", (dm, label, kind) => expect(replyKind(dm, label)).toBe(kind));
 
-  it.each(["@rafsan_islam07", "@a.b @c_d", "@friend 😂😂", " @x! "])("gives no reply to a tag-only comment: %j", (text) => {
+  it.each(["@rafsan_islam07", "@a.b @c_d", "@friend 😂😂", " @x! ", "#aryan", "#rehan 😂", "@r0ch_c 💯"])("gives no reply to a tag-only comment: %j", (text) => {
     expect(isTagOnly(text)).toBe(true);
     expect(replyKind("skipped", "other", text)).toBeNull();
   });
 
-  it.each(["@rahul_22 dekh", "email me at x", "nice", null])("still replies to %j", (text) => {
+  it.each([null, "", "   "])("gives no reply to a comment with no text (GIF or sticker): %j", (text) => {
+    expect(replyKind("skipped", "other", text)).toBeNull();
+    expect(replyKind("sent", "wants_link", text)).toBeNull();
+  });
+
+  it.each(["@rahul_22 dekh", "email me at x", "nice", "#1 story", "❤️", undefined])("still replies to %j", (text) => {
     expect(isTagOnly(text)).toBe(false);
     expect(replyKind("skipped", "other", text)).toBe("other");
   });
