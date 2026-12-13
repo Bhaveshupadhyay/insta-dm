@@ -17,6 +17,9 @@ export default defineConfig(async () => {
             // wrangler.jsonc ships with DMs off; the DM path is still tested.
             DMS_ENABLED: "true",
             LIKES_ENABLED: "true",
+            // Tests are written against graph.instagram.com; facebook-host tests set it themselves.
+            IG_GRAPH_HOST: "",
+            FB_APP_ID: "",
             // .dev.vars may hold real keys for `wrangler dev` and the eval
             // scripts; tests must never call Gemini, Telegram or Slack for real.
             // Tests that need a key set it themselves and mock fetch.

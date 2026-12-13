@@ -11,6 +11,8 @@ export interface Env {
   DMS_ENABLED?: string;
   /** "true" likes good comments. Needs the fb_token KV key (Facebook Login, linked Page). */
   LIKES_ENABLED?: string;
+  /** graph.instagram.com (Instagram Login, default) or graph.facebook.com (Unified login apps). */
+  IG_GRAPH_HOST?: string;
   /** Graph API version for graph.facebook.com (comment likes), e.g. v27.0 */
   FB_API_VERSION?: string;
   /** Optional: lets the daily cron renew the Facebook Login token in fb_token. */
