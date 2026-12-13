@@ -9,6 +9,7 @@ import {
   refreshAccessToken,
   saveTokenRecord,
 } from "./instagram";
+import { discoverReels } from "./discover";
 import { log } from "./log";
 import { dmBudgetLeft, HOUR_MS } from "./ratelimit";
 import type { CommentMessage, Env } from "./types";
@@ -128,6 +129,13 @@ export async function sweep(env: Env, now: number) {
   if (!token) {
     log("warn", "cron.sweep_skipped", { reason: "no_access_token" });
     return { queued: 0 };
+  }
+
+  // New Reels first, so this same sweep picks up their early comments.
+  try {
+    await discoverReels(env, token, now);
+  } catch (err) {
+    log("error", "discover.failed", { error: String(err) });
   }
 
   let queued = 0;

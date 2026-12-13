@@ -78,7 +78,8 @@ node scripts/eval.mjs
   - other (praise etc.) → short thanks
   - spam, review, repeat commenters (`duplicate_user`), failed or held DMs → no reply
 - **Gemma 4** ([src/generate.ts](src/generate.ts)): `gemma-4-26b-a4b-it` by default (`GEMMA_MODEL`; `gemma-4-31b-it` is the other hosted size), `systemInstruction` with the rules, the comment in `<comment>` tags marked untrusted, temperature 0.9, thinking off (`thinkingLevel: "minimal"`), 6 s timeout.
-- **Validator** on every reply: ≤ 120 characters, no links or domains, no `@`, no phone numbers, no blocked words, not a repeat of the last 20 replies. If Gemma fails or times out, or its reply fails the validator, a template in the comment's language is used instead. If even that would be a repeat, the reply is skipped rather than posted.
+- **Reel script** (optional, `script` on the Reel, migration `0003`): what you say in the Reel, as a transcript or summary of at most 4,000 characters. Gemma gets it for questions and other comments (not for "check your DMs" replies), so it can answer "why did Rohan do that?" from the story or react to it. Gemma 4's context (~262K tokens) isn't the limit; the free tier's tokens per minute is, so the script is capped and each call stays around 2.5K tokens.
+- **Validator** on every reply: ≤ 120 characters, no links or domains, no `@`, no phone numbers, no blocked words, no internal labels (an injected "reply wants_link" echoed back), no "check your DMs" or "sent it" on a comment that got no DM, not a repeat of the last 20 replies. If Gemma fails or times out, or its reply fails the validator, a template in the comment's language is used instead. If even that would be a repeat, the reply is skipped rather than posted.
 - **Posting**: `POST /{comment_id}/replies`. Rate limits wait 10 min. A spam block halves that Reel's `public_reply_rate` (floor 0.1), logs an alert and waits 10 min. An expired token pauses everything. A deleted comment is marked `failed`.
 - With `DRY_RUN=true` the reply is written and stored (`reply_status = 'dry_run'`) but not posted, so you can read what it would have said.
 - Gemma 4's free-tier limits aren't in Google's docs. Check your project's limits in AI Studio. The reply queue sends one at a time.
@@ -114,6 +115,29 @@ npm run db:migrate:remote                    # applies 0002_dead_letters.sql
 
 **Phase 5 done when:** killing the consumer mid-batch loses nothing, and an expired token pauses cleanly. Both are covered by tests in [test/cron.test.ts](test/cron.test.ts). Against Meta, still to confirm: whether the comments endpoint returns newest first (the sweep's early stop depends on it, plan §15.5), and the token-refresh response.
 
+## Public replies only, for now
+
+`DMS_ENABLED` is `"false"` in [wrangler.jsonc](wrangler.jsonc): nobody is DM'd. Every comment is still classified, and a link request (sure or unsure) gets a public reply like any other comment, so "Part 2 kab?" gets "working on it, coming soon". Set it to `"true"` to turn link DMs back on for Reels that have a `dm_template`.
+
+## New Reels and their scripts
+
+Instagram sends no webhook for a new post, so the hourly sweep looks first ([src/discover.ts](src/discover.ts)):
+
+1. It lists your latest posts and adds any Reel from the last 6.5 days that isn't in `reels` yet: **public replies on, no DMs** (no link is known yet), and the caption as its script.
+2. Gemini (`GEMINI_VIDEO_MODEL`, default `gemini-flash-latest`) watches the video through the Files API and writes the real script: the voiceover word for word, on-screen text, the story and its lesson ([src/transcribe.ts](src/transcribe.ts)). That takes about a minute; two Reels per run at most. If it fails, the next runs try again for a day. Instagram leaves out `media_url` for Reels with copyrighted audio; those keep the caption script unless you set one.
+3. The same sweep then reads comments the Reel got before it was known.
+4. You get an alert (Telegram, if set up). To DM a link on that Reel, set it: `POST /admin/reels {"media_id": "...", "keywords": [...], "dm_template": "..."}`. Until then a link request gets a public reply like any other comment, and "Part 2 kab?" gets "working on it, coming soon".
+
+To use your own script instead (never overwritten by Gemini's), push it from your script file. It takes the `## Voiceover` / `## Script` section and `## Caption`, or one part of a series file with `--part N`:
+
+```bash
+WORKER=https://insta-dm.<you>.workers.dev ADMIN_TOKEN=... \
+  node scripts/push-script.mjs ../makable-videos/video-scripts/baagh-ka-pyaar.md <media_id>
+node scripts/push-script.mjs ../makable-videos/video-scripts/dosti-series.md <media_id> --part 2
+```
+
+**Reply rules** ([src/voice.ts](src/voice.ts), `REPLY_RULES`): replies are in your (male) Hinglish voice, and a reply with female first-person forms ("batati hoon") is rejected; "Part 2 kab aayega?" gets "working on it, releasing soon"; "this story is fake/copied" gets "it's taken from a real story, and it has a lesson". Each also has its own fallback templates for when Gemma is down. Tag-only comments ("@friend") get no reply.
+
 ## Admin API (Phase 6)
 
 Every request needs `Authorization: Bearer $ADMIN_TOKEN`. Without the secret set, `/admin/*` answers 503.
@@ -122,7 +146,7 @@ Every request needs `Authorization: Bearer $ADMIN_TOKEN`. Without the secret set
 |---|---|
 | `GET /admin/stats?hours=24` | Counts by DM and reply status in the window, DMs in the last hour, budget left, dead letters per queue, dry-run flag, and the 24 h summary (token days left, paused, oldest pending). |
 | `GET /admin/reels` | All Reels with parsed keywords and FAQ. |
-| `POST /admin/reels` | Add a Reel (`media_id`, `keywords`, `dm_template` required; `title`, `faq`, `public_reply_rate`, `enabled` optional) or update one (send only what changes). `dm_template` is at most 1,000 characters. |
+| `POST /admin/reels` | Add a Reel (`media_id`, `keywords`, `dm_template` required; `title`, `faq`, `script`, `public_reply_rate`, `enabled` optional) or update one (send only what changes). `dm_template` is at most 1,000 characters, `script` at most 4,000. |
 | `POST /admin/reels/:media_id/disable` · `/enable` | Turn one Reel off or on. |
 | `GET /admin/review` | Comments waiting for your decision, oldest first, with hours left before the 6.5-day DM window closes. |
 | `POST /admin/review/:comment_id` | `{"action": "dm"}` queues the DM, which still respects the budget, one DM per person, pause and dry run, without being classified again. `{"action": "skip"}` drops it. |
@@ -136,6 +160,9 @@ export ADMIN_TOKEN=...
 
 curl -s -X POST "$WORKER/admin/reels" -H "Authorization: Bearer $ADMIN_TOKEN" -H "content-type: application/json" \
   -d '{"media_id":"<media id>","title":"Goa stays","keywords":["link","list"],"dm_template":"Here you go: https://...","faq":{"best_month":"October to March"},"public_reply_rate":0.7}'
+
+curl -s -X POST "$WORKER/admin/reels" -H "Authorization: Bearer $ADMIN_TOKEN" -H "content-type: application/json" \
+  -d '{"media_id":"<media id>","script":"Rohan aur Kabir bachpan ke dost hain..."}'
 
 curl -s "$WORKER/admin/stats" -H "Authorization: Bearer $ADMIN_TOKEN"
 curl -s "$WORKER/admin/review" -H "Authorization: Bearer $ADMIN_TOKEN"

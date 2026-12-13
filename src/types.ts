@@ -7,10 +7,14 @@ export interface Env {
 
   // vars
   DRY_RUN: string;
+  /** "true" sends link DMs; anything else means public replies only. */
+  DMS_ENABLED?: string;
   DM_PER_HOUR: string;
   IG_API_VERSION: string;
   /** gemma-4-26b-a4b-it or gemma-4-31b-it */
   GEMMA_MODEL: string;
+  /** Watches new Reels to write their script, e.g. gemini-flash-latest. */
+  GEMINI_VIDEO_MODEL: string;
 
   // secrets
   IG_APP_SECRET: string;
@@ -61,6 +65,10 @@ export interface ReelRow {
   keywords: string;
   dm_template: string;
   faq: string | null;
+  /** What the Reel says (transcript or summary), for public replies. */
+  script: string | null;
+  /** manual | video | caption */
+  script_source: string | null;
   public_reply_rate: number;
   enabled: number;
   created_at: number;
@@ -86,3 +94,5 @@ export interface IgWebhookPayload {
 }
 
 export const isDryRun = (env: Env) => env.DRY_RUN !== "false";
+/** DMs are off unless DMS_ENABLED is "true": every comment gets a public reply only. */
+export const dmsEnabled = (env: Env) => env.DMS_ENABLED === "true";

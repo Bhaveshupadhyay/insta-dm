@@ -93,6 +93,12 @@ describe("reels", () => {
       reel: { title: "Goa stays", dm_template: "Here you go: https://example.com/goa", public_reply_rate: 0.3 },
     });
 
+    const withScript = await call("POST", "/admin/reels", { media_id: "reel-2", script: "  Goa mein 3 din, 5 stays.  " });
+    expect(withScript.data.reel).toMatchObject({ script: "Goa mein 3 din, 5 stays.", public_reply_rate: 0.3 });
+    const kept = await call("POST", "/admin/reels", { media_id: "reel-2", title: "Goa stays 2" });
+    expect(kept.data.reel.script).toBe("Goa mein 3 din, 5 stays.");
+    expect((await call("POST", "/admin/reels", { media_id: "reel-2", script: null })).data.reel.script).toBeNull();
+
     const list = await call("GET", "/admin/reels");
     expect(list.data.reels.map((r: { media_id: string }) => r.media_id).sort()).toEqual(["reel-1", "reel-2"]);
   });
@@ -104,6 +110,8 @@ describe("reels", () => {
     [{ media_id: "new", keywords: ["link"], dm_template: "x".repeat(1001) }, "1000"],
     [{ media_id: "reel-1", public_reply_rate: 2 }, "public_reply_rate"],
     [{ media_id: "reel-1", enabled: "yes" }, "enabled"],
+    [{ media_id: "reel-1", script: 5 }, "script"],
+    [{ media_id: "reel-1", script: "x".repeat(4001) }, "at most 4000"],
   ])("rejects %o", async (body, msg) => {
     const r = await call("POST", "/admin/reels", body);
     expect(r.status).toBe(400);

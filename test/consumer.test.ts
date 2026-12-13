@@ -150,6 +150,25 @@ describe("classification", () => {
     expect(await recipients()).toHaveLength(1);
   });
 
+  it("never DMs on a Reel with no link set (found by itself) and queues a public reply instead", async () => {
+    await env.DB.prepare("UPDATE reels SET dm_template = '', keywords = '[]' WHERE media_id = 'reel-1'").run();
+    await run([msg()], live);
+    expect(await commentRow("c-1")).toMatchObject({ label: "wants_link", dm_status: "skipped", last_error: "no_dm_offer", reply_status: "queued", dm_sent_at: null });
+    expect(await recipients()).toHaveLength(0);
+    expect(igCalls()).toHaveLength(0);
+  });
+
+  it.each([
+    ["link plz", "wants_link"],
+    ["I watched this three times, can you please share the link with me", "review"],
+  ])("with DMs off, %j (%s) gets a public reply and no DM", async (text, label) => {
+    if (label === "review") verdict = () => ({ choice: "wants_link", wants_link: 0.65 });
+    await run([msg({ text })], { ...live, DMS_ENABLED: "false" } as Env);
+    expect(await commentRow("c-1")).toMatchObject({ label, dm_status: "skipped", last_error: "dms_off", reply_status: "queued", dm_sent_at: null });
+    expect(await recipients()).toHaveLength(0);
+    expect(igCalls()).toHaveLength(0);
+  });
+
   it.each([
     ["I don't need the link", { choice: "other", wants_link: 0.04 }, "skipped", "other"],
     ["amazing video bhai", { choice: "other", wants_link: 0.02 }, "skipped", "other"],

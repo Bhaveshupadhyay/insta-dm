@@ -14,7 +14,7 @@ import { getAccessToken, PAUSED_KEY, sendPrivateReply, type IgResult } from "./i
 import { log } from "./log";
 import { maybeQueueReply, replyKind } from "./replies";
 import { backoffDelay, budgetRetryDelay, dmBudgetLeft, noteUsage, rateLimitDelay } from "./ratelimit";
-import { isDryRun, type CommentMessage, type Env, type ReelRow } from "./types";
+import { dmsEnabled, isDryRun, type CommentMessage, type Env, type ReelRow } from "./types";
 
 /** Private replies are allowed for 7 days; stop at 6.5 for a safety margin. */
 export const EXPIRE_AFTER_MS = 6.5 * 24 * 60 * 60 * 1000;
@@ -207,6 +207,17 @@ async function finish(p: Prepared, env: Env) {
   try {
     await setLabel(env.DB, c.comment_id, cls, now);
 
+    // DMs off (DMS_ENABLED), or a Reel found by itself with no link set yet:
+    // a link request, sure or not, gets a public reply like any other comment
+    // ("Part 2?" gets the coming-soon reply).
+    if ((cls.label === "wants_link" || cls.label === "review") && (!dmsEnabled(env) || !reel.dm_template.trim())) {
+      const reason = dmsEnabled(env) ? "no_dm_offer" : "dms_off";
+      await setDmStatus(env.DB, c.comment_id, "skipped", now, reason);
+      log("info", "consumer.skipped", { comment_id: c.comment_id, reason, label: cls.label });
+      await maybeQueueReply(env, c.comment_id, replyKind("skipped", "other", c.text), reel.public_reply_rate, now);
+      return msg.ack();
+    }
+
     // Only confident link requests get a DM
     if (cls.label === "review") {
       await setDmStatus(env.DB, c.comment_id, "review", now);
@@ -216,7 +227,7 @@ async function finish(p: Prepared, env: Env) {
     if (cls.label !== "wants_link") {
       await setDmStatus(env.DB, c.comment_id, "skipped", now, `label:${cls.label}`);
       log("info", "consumer.skipped", { comment_id: c.comment_id, reason: cls.label, source: cls.source });
-      await maybeQueueReply(env, c.comment_id, replyKind("skipped", cls.label), reel.public_reply_rate, now);
+      await maybeQueueReply(env, c.comment_id, replyKind("skipped", cls.label, c.text), reel.public_reply_rate, now);
       return msg.ack();
     }
 

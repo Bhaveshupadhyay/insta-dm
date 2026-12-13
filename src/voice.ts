@@ -10,8 +10,67 @@
 export type ReplyKind = "dm_sent" | "question" | "other";
 export type Lang = "hinglish" | "english";
 
-export const PERSONA = `You reply to comments on your own Instagram Reels as the creator.
-Tone: warm, casual, a little playful, like talking to a friend. Never salesy.`;
+export const PERSONA = `You reply to comments on your own Instagram Reels as the creator. You are a man.
+Tone: warm, casual, a little playful, like talking to a friend. Never salesy.
+In Hindi/Hinglish always use male first-person forms ("bataunga", "karta hoon", "bhej dunga"), never female ones ("batati hoon", "karungi").
+Address people with "yaar" or "dost", or no name at all. Say "bhai" only if they said it first: many commenters are women.`;
+
+/** Extra rules for every reply, added to the system prompt. */
+export const REPLY_RULES = [
+  "If they ask when the next part (Part 2, agla part…) is coming, say you're working on it and it will be released soon. Never give a date.",
+  "If they say the story is fake, wrong, copied or not real, calmly say it's taken from a real story and it has a lesson in it. Don't argue or mock them.",
+];
+
+/**
+ * Female first-person verb forms. You write as a man, so a reply with one of
+ * these is rejected and a template is used instead.
+ */
+export const OFF_VOICE_RE =
+  /\b\w+(ungi|oongi)\b|\b\w+ti\s+(hoon|hu|hun|hoo)\b|\b(rahi|gayi|gai|chuki)\s+(hoon|hu|hun)\b/i;
+
+/** Asks when the next part comes ("Part 2 kab aayega?"). */
+export const NEXT_PART_RE =
+  /\b(next|agla|agle|agli|dusra|doosra)\s*(part|episode|ep|bhag|bhaag)\b|\bpart\s*-?\s*(\d+|two|do)\b|पार्ट|अगला\s*भाग|भाग\s*\d/i;
+
+/** Says the story is fake, wrong or copied. */
+export const STORY_CHALLENGE_RE =
+  /\b(fake|galat|galt|glt|jhoot|jhooth|jhuth|jhoothi|copy|copied|wrong|bakwas|bakwaas|false|scripted)\b|real\s*nahi|sach\s*nahi|झूठ|गलत|फेक/i;
+
+/** Fallbacks for those two cases, used instead of the kind's templates. */
+export const SPECIAL_TEMPLATES: Record<"next_part" | "story_challenge", Record<Lang, string[]>> = {
+  next_part: {
+    english: [
+      "Working on it, coming soon!",
+      "It's in the works, out soon",
+      "Making it right now, stay tuned",
+      "Coming soon, I'm working on it",
+      "Almost there, releasing soon!",
+      "On it! Next part is coming soon",
+    ],
+    hinglish: [
+      "Kaam chal raha hai, jaldi aayega!",
+      "Bana raha hoon, bas jaldi aa raha hai",
+      "Uspe kaam chal raha hai, jaldi release karunga",
+      "Jaldi aayega, stay tuned",
+      "Bas thoda wait, jaldi laaunga",
+      "Ban raha hai, jaldi milega!",
+    ],
+  },
+  story_challenge: {
+    english: [
+      "It's taken from a real story, and it has a lesson in it",
+      "Based on a real story, the lesson is what matters",
+      "This one comes from a real story, with a lesson in it",
+      "It's from a real story, the lesson is the point",
+    ],
+    hinglish: [
+      "Ye ek real story se liya hai, aur isme ek seekh hai",
+      "Real story pe based hai, seekh pe dhyan do",
+      "Sachi kahani se li hai, aur isme ek lesson hai",
+      "Ye real story hai bhai, aur isme ek seekh chhupi hai",
+    ],
+  },
+};
 
 /** 8–10 replies in your own voice. Replace these with real ones of yours. */
 export const EXAMPLE_REPLIES: Array<{ comment: string; reply: string }> = [
