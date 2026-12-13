@@ -18,6 +18,8 @@ export interface Env {
   IG_USER_ID: string;
   /** Decides every DM. Without it, comments go to `review` and nobody is DM'd. */
   GEMINI_API_KEY?: string;
+  /** Optional: alerts and the daily summary go to this Slack incoming webhook. */
+  SLACK_WEBHOOK_URL?: string;
   /** Optional: alerts and the daily summary go to this Telegram chat. */
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_CHAT_ID?: string;
