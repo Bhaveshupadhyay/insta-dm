@@ -182,6 +182,17 @@ describe("kill switch", () => {
   });
 });
 
+describe("sweep on demand", () => {
+  it("runs the sweep and reports what it queued; with no token it queues nothing", async () => {
+    await env.TOKENS.delete("ig_token");
+    expect(await call("POST", "/admin/sweep")).toMatchObject({ status: 200, data: { queued: 0 } });
+  });
+
+  it("needs the admin token", async () => {
+    expect((await call("POST", "/admin/sweep", undefined, env, "wrong")).status).toBe(401);
+  });
+});
+
 describe("stats", () => {
   it("reports counts, budget, dead letters and the 24 h summary", async () => {
     const now = Date.now();

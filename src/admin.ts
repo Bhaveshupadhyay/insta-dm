@@ -8,9 +8,10 @@
  *   GET  /admin/review                   POST /admin/review/:comment_id  {action: "dm" | "skip"}
  *   POST /admin/pause {reason?}          POST /admin/resume
  *   POST /admin/replay-dlq {limit?}      POST /admin/discard-dlq {limit?}
+ *   POST /admin/sweep                    run the hourly sweep now (new Reels + missed comments)
  */
 import { EXPIRE_AFTER_MS } from "./consumer";
-import { buildSummary } from "./cron";
+import { buildSummary, sweep } from "./cron";
 import { MAX_SCRIPT_CHARS } from "./generate";
 import { PAUSED_KEY } from "./instagram";
 import { log } from "./log";
@@ -64,6 +65,11 @@ export async function handleAdmin(request: Request, env: Env): Promise<Response>
         return json(await decideReview(env, id, await body(request)));
       case "POST /pause":
         return json(await pause(env, await body(request)));
+      case "POST /sweep": {
+        const out = await sweep(env, Date.now());
+        log("info", "admin.sweep", out);
+        return json(out);
+      }
       case "POST /resume":
         return json(await resume(env));
       case "POST /replay-dlq":
