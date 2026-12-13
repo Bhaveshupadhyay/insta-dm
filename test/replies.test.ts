@@ -4,7 +4,7 @@ import worker from "../src/index";
 import { maybeQueueReply, replyDelaySeconds, replyKind } from "../src/replies";
 import type { CommentMessage, Env, ReplyMessage } from "../src/types";
 import { FALLBACK_TEMPLATES } from "../src/voice";
-import { addReel, commentRow, resetDb } from "./helpers";
+import { addReel, commentRow, gemEnv, resetDb, stubFetch } from "./helpers";
 
 const live = { ...env, DRY_RUN: "false" } as Env;
 
@@ -25,7 +25,8 @@ async function runReplies(commentId: string, e: Env = env) {
   return { acked: result.explicitAcks.includes("r1"), retried: result.retryMessages.length > 0, delay };
 }
 
-async function runComments(messages: CommentMessage[], e: Env = env) {
+async function runComments(messages: CommentMessage[], e: Env = gemEnv()) {
+  stubFetch();
   const batch = createMessageBatch<CommentMessage>(
     "comments-in",
     messages.map((body, i) => ({ id: `m${i}`, timestamp: Date.now(), attempts: 1, body })),

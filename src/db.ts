@@ -17,6 +17,13 @@ export interface Claim {
   attempts: number;
   /** You approved this comment from review: send the DM without classifying. */
   approved: boolean;
+  /**
+   * A retaken comment the Decisions API already approved (an earlier attempt
+   * saved the label, then was held by the budget, a rate limit or a crash):
+   * reuse that answer instead of asking again, so a DM Instagram may already
+   * have delivered still reaches the already-sent handling.
+   */
+  decided?: { confidence: number | null };
 }
 
 /**
@@ -49,12 +56,15 @@ export async function claimComment(
     .prepare(
       `UPDATE comments SET dm_status = 'sending', attempts = attempts + 1, updated_at = ?
        WHERE comment_id = ? AND dm_status = 'pending'
-       RETURNING attempts, label, label_source`,
+       RETURNING attempts, label, label_source, confidence`,
     )
     .bind(now, msg.comment_id)
-    .first<{ attempts: number; label: string | null; label_source: string | null }>();
+    .first<{ attempts: number; label: string | null; label_source: string | null; confidence: number | null }>();
   if (!retaken) return null;
-  return { attempts: retaken.attempts, approved: retaken.label_source === "manual" && retaken.label === "wants_link" };
+  const approved = retaken.label_source === "manual" && retaken.label === "wants_link";
+  const decided =
+    retaken.label_source === "decisions" && retaken.label === "wants_link" ? { confidence: retaken.confidence } : undefined;
+  return { attempts: retaken.attempts, approved, decided };
 }
 
 export async function setDmStatus(

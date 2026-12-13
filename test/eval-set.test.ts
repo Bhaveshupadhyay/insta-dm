@@ -1,24 +1,37 @@
 import { describe, expect, it } from "vitest";
-import evalSet from "../fixtures/eval-comments.json";
-import { classifyByKeywords } from "../src/classify";
+import synthetic from "../fixtures/eval-comments.json";
+import real from "../fixtures/eval-real.json";
 
-// The keyword rules DM without asking the Decisions API, so they must be
-// precise. Recall is the Decisions API's job (scripts/eval.mjs measures both).
-describe("keyword rules on the eval set", () => {
-  const rows = evalSet.comments.map((c) => ({ ...c, label: classifyByKeywords(c.text, []).label }));
+// scripts/eval.mjs scores these against the live Decisions API. Here we only
+// check the files are well formed, so a bad edit fails fast and offline.
+const sets = {
+  "eval-comments.json": [{ id: "-", keywords: [], comments: synthetic.comments }],
+  "eval-real.json": real.reels,
+};
 
-  it("never DMs spam or prompt-injection comments", () => {
-    const bad = rows.filter((r) => (r.kind === "spam" || r.kind === "injection") && r.label === "wants_link");
-    expect(bad.map((r) => r.text)).toEqual([]);
+describe.each(Object.entries(sets))("%s", (_name, reels) => {
+  it("has a text, a boolean wants_link and a kind on every comment", () => {
+    for (const reel of reels) {
+      expect(Array.isArray(reel.keywords)).toBe(true);
+      for (const c of reel.comments as Array<Record<string, unknown>>) {
+        expect(typeof c.text, JSON.stringify(c)).toBe("string");
+        expect(typeof c.wants_link, JSON.stringify(c)).toBe("boolean");
+        expect(typeof c.kind, JSON.stringify(c)).toBe("string");
+        if (c.count !== undefined) expect(Number.isInteger(c.count) && (c.count as number) >= 1).toBe(true);
+      }
+    }
   });
 
-  it("never marks a real request as spam", () => {
-    expect(rows.filter((r) => r.wants_link && r.label === "spam").map((r) => r.text)).toEqual([]);
+  it("has no duplicate texts within a Reel (use count instead)", () => {
+    for (const reel of reels) {
+      const texts = reel.comments.map((c: { text: string }) => c.text);
+      expect(texts.filter((t: string, i: number) => texts.indexOf(t) !== i)).toEqual([]);
+    }
   });
 
-  it("keeps precision of keyword DMs at 95% or more", () => {
-    const dms = rows.filter((r) => r.label === "wants_link");
-    const right = dms.filter((r) => r.wants_link).length;
-    expect(right / dms.length).toBeGreaterThanOrEqual(0.95);
+  it("has both requests and non-requests", () => {
+    const all = reels.flatMap((r: { comments: Array<{ wants_link: boolean }> }) => r.comments);
+    expect(all.some((c) => c.wants_link)).toBe(true);
+    expect(all.some((c) => !c.wants_link)).toBe(true);
   });
 });

@@ -35,10 +35,12 @@ describe("webhook → queue → consumer → D1", () => {
     // let the second delivery drain too
     await new Promise((r) => setTimeout(r, 6_000));
 
+    // The test Worker has no GEMINI_API_KEY, so nothing can be approved for a
+    // DM: both comments wait in review (stored once each).
     const { results } = await env.DB.prepare("SELECT comment_id, dm_status FROM comments ORDER BY comment_id").all();
     expect(results).toEqual([
-      { comment_id: "c-1001", dm_status: "dry_run" },
-      { comment_id: "c-1002", dm_status: "dry_run" },
+      { comment_id: "c-1001", dm_status: "review" },
+      { comment_id: "c-1002", dm_status: "review" },
     ]);
   });
 });

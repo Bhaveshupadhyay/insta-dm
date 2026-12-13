@@ -2,10 +2,12 @@
 // Phase 4 check: generate a public reply for each comment in the eval set and
 // confirm every reply that would be posted passes the validator.
 //
-//   GEMINI_API_KEY=... node scripts/eval-replies.mjs [fixtures/eval-comments.json] [--model gemma-4-31b-it]
+//   node scripts/eval-replies.mjs [fixtures/eval-comments.json] [--model gemma-4-31b-it]
 //
+// GEMINI_API_KEY comes from the shell or from .dev.vars.
 // Without GEMINI_API_KEY every reply is a fallback template. Calls are spaced
 // ~2 s apart to stay under a ~30 RPM free-tier limit. Needs Node 22.18+.
+import "./env.mjs";
 import { readFileSync } from "node:fs";
 import { generateReply, validateReply } from "../src/generate.ts";
 

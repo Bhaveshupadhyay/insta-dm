@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildSummary, CRON_DAILY, CRON_RECONCILE, CRON_SWEEP, reconcile, refreshTokenIfDue, sweep } from "../src/cron";
 import worker from "../src/index";
 import type { CommentMessage, Env } from "../src/types";
-import { addReel, commentRow, resetDb } from "./helpers";
+import { addReel, callsTo, commentRow, gemEnv, resetDb, stubFetch } from "./helpers";
 
 const MIN = 60_000;
 const DAY = 24 * 60 * MIN;
@@ -110,7 +110,8 @@ describe("killing the consumer mid-batch loses nothing", () => {
     // A batch of 4: the consumer finished one, then died. Two were left in
     // `sending` (one after reserving the DM slot); one message expired from
     // the queue while its row was pending.
-    await consume([{ comment_id: "done", media_id: "reel-1", user_id: "u1", username: null, text: "link", ts: Date.now() }]);
+    stubFetch();
+    await consume([{ comment_id: "done", media_id: "reel-1", user_id: "u1", username: null, text: "link", ts: Date.now() }], gemEnv());
     await row("crashed-a", { status: "sending", updatedAgo: 12 * MIN, user: "u2" });
     await row("crashed-b", { status: "sending", updatedAgo: 12 * MIN, user: "u3" });
     await env.DB.prepare("INSERT INTO dm_recipients VALUES ('reel-1', 'u3', 'crashed-b', ?)").bind(Date.now()).run();
@@ -120,7 +121,7 @@ describe("killing the consumer mid-batch loses nothing", () => {
     await reconcile(e, Date.now());
     expect(queued.map((m) => m.comment_id).sort()).toEqual(["crashed-a", "crashed-b", "lost-msg"]);
 
-    await consume(queued);
+    await consume(queued, gemEnv());
     const { results } = await env.DB.prepare("SELECT comment_id, dm_status FROM comments ORDER BY comment_id").all();
     expect(results).toEqual([
       { comment_id: "crashed-a", dm_status: "dry_run" },
@@ -138,8 +139,8 @@ describe("killing the consumer mid-batch loses nothing", () => {
     const { e, queued } = capturingEnv();
     await reconcile(e, Date.now());
 
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(igJson({ error: { code: 10900, message: "Activity already replied to" } }, 400));
-    await consume(queued, { ...env, DRY_RUN: "false" } as Env);
+    stubFetch(() => igJson({ error: { code: 10900, message: "Activity already replied to" } }, 400));
+    await consume(queued, gemEnv({ DRY_RUN: "false" }));
     expect(await commentRow("crashed")).toMatchObject({ dm_status: "sent", last_error: "already_replied" });
   });
 });
@@ -147,8 +148,9 @@ describe("killing the consumer mid-batch loses nothing", () => {
 describe("expired token pauses cleanly", () => {
   it("one 190 pauses DMs, replies, the sweep and requeueing; nothing is lost", async () => {
     await env.TOKENS.put("ig_token", JSON.stringify({ access_token: "tok" }));
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(igJson({ error: { code: 190, message: "Session has expired" } }, 401));
-    const live = { ...env, DRY_RUN: "false" } as Env;
+    const fetchSpy = stubFetch(() => igJson({ error: { code: 190, message: "Session has expired" } }, 401));
+    const live = gemEnv({ DRY_RUN: "false" });
+    const igCalls = () => callsTo(fetchSpy, "graph.instagram.com").length;
 
     await consume(
       [
@@ -157,7 +159,7 @@ describe("expired token pauses cleanly", () => {
       ],
       live,
     );
-    expect(fetchSpy).toHaveBeenCalledTimes(1); // b never reached Instagram
+    expect(igCalls()).toBe(1); // b never reached Instagram
     expect(await env.TOKENS.get("paused")).toContain("auth:190");
     expect((await commentRow("a"))!.dm_status).toBe("pending");
     expect((await commentRow("b"))!.dm_status).toBe("pending");
@@ -167,7 +169,7 @@ describe("expired token pauses cleanly", () => {
     expect((await reconcile(e, Date.now() + 30 * MIN)).requeued).toBe(0);
     expect((await sweep(e, Date.now())).queued).toBe(0);
     expect(queued).toEqual([]);
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(igCalls()).toBe(1);
 
     // Resume: delete the pause key; the reconciler picks the comments back up.
     await env.TOKENS.delete("paused");

@@ -10,8 +10,8 @@ The full design is in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
 |---|---|---|
 | 0. Setup | Meta app, token, Cloudflare + Gemini keys | manual |
 | 1. Skeleton | webhook + signature check + queue + D1 claim, DRY_RUN | done |
-| 2. DM path | keyword classifier, private reply, rate budget, error matrix | done (live send untested against Meta) |
-| 3. Smart classify | Decisions API + review status | built; eval against the live API still to run |
+| 2. DM path | private reply, rate budget, error matrix | done (live send untested against Meta) |
+| 3. Smart classify | Decisions API decides every DM + review status | built; eval against the live API still to run |
 | 4. Public replies | Gemma reply + validator + fallbacks + delayed queue | built; reply eval against live Gemma still to run |
 | 5. Reliability | reconciler, polling sweep, token refresh, DLQs, kill switch | done (sweep and refresh untested against Meta) |
 | **6. Admin** | `/admin/*` API | **done**; the Antigravity skill is left out for now |
@@ -26,7 +26,7 @@ The full design is in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
 
 ## What Phase 2 adds
 
-- **Keyword classifier** ([src/classify.ts](src/classify.ts)): normalizes the comment (lowercase, no emoji or punctuation, repeated letters squashed), checks spam patterns first, then the Reel's keywords plus common English/Hinglish ones. A short comment (≤ 6 words) with a keyword is `wants_link`. A longer one goes to `review`. Everything else is skipped (Phase 3 sends the unclear ones to the Decisions API). `me` counts only as the whole comment.
+- **No keyword matching decides a DM.** A keyword says nothing about intent ("I don't need the link" contains "link"), so every comment with text goes to the Decisions API (Phase 3). A comment with no text is skipped.
 - **One DM per user per Reel** through `dm_recipients`.
 - **Hourly budget** ([src/ratelimit.ts](src/ratelimit.ts)): at most `DM_PER_HOUR` (600) DMs in any rolling hour, dry-run ones included. Over budget, the comment goes back to `pending` and the message retries in 5 min (10 min while Meta's usage headers report over 80%).
 - **Private reply** ([src/instagram.ts](src/instagram.ts)) with the error matrix from the plan: rate limits retry in 5–15 min, 5xx/timeouts back off exponentially, an expired token (190) or a permission error pauses all sending (`paused` key in KV), a deleted comment or unavailable user is `failed`, and "already replied" counts as `sent`.
@@ -50,23 +50,24 @@ npx wrangler d1 execute insta-dm --remote --command "DELETE FROM dm_recipients W
 
 ## What Phase 3 adds
 
-- **Decisions API** ([src/decisions.ts](src/decisions.ts)) for comments the keyword rules can't decide. Each batch makes at most one call per Reel. `POST https://generativelanguage.googleapis.com/v1beta/decisions` with model `gemini-decision-1` and one `choice` question per comment: `wants_link`, `question`, `spam` or `other`.
+- **Decisions API** ([src/decisions.ts](src/decisions.ts)) decides every DM. Each batch makes at most one call per Reel. The Reel's `keywords` go into the input as `request_phrases`: the phrase the Reel asked people to comment, given as context, not matched. `POST https://generativelanguage.googleapis.com/v1beta/decisions` with model `gemini-decision-1` and one `choice` question per comment: `wants_link`, `question`, `spam` or `other`.
 - The API's `input` is **shared by every question** in a request (there is no per-question input), so the comments go into `input` as JSON (`comments.q0`, `comments.q1`, …) and each question names its own key. The input says the comments are untrusted text.
 - Thresholds: `wants_link` probability ≥ 0.80 gets the DM, 0.50–0.80 goes to `review`, and anything lower takes the top label.
-- 5-second timeout. If the call fails (429, 5xx, safety block, timeout), the unclear comments go to `review` and keyword-matched DMs still go out. Without `GEMINI_API_KEY` the keyword labels stand, as in Phase 2.
+- 5-second timeout. A temporary failure (429, 5xx, timeout, network) puts the comments back to `pending` and retries the message later: after the wait a 429 asks for, else 60 s, plus 0–30 s of jitter (at most 5 min). After 4 attempts the comment goes to `review`. Other failures (400, safety block) go to `review` at once. Nobody is DM'd without the API's approval. Without `GEMINI_API_KEY` every comment goes to `review`. Every comment now costs part of a call (up to 10 per call), so watch the RPD limit below on busy Reels.
 - Free-tier limits for `gemini-decision-1` (AI Studio, per project): 200 RPM, 50,000 TPM, 10,000 RPD.
 
 ```bash
 npx wrangler secret put GEMINI_API_KEY
 ```
 
-**Phase 3 done when** the prompt eval reaches 95% on "gets the DM" vs not:
+**Phase 3 done when** the prompt eval reaches 95% on "gets the DM" vs not. Put `GEMINI_API_KEY=...` in `.dev.vars` (the scripts read it from there), then:
 
 ```bash
-GEMINI_API_KEY=... node scripts/eval.mjs
+node scripts/eval.mjs fixtures/eval-real.json
+node scripts/eval.mjs
 ```
 
-[fixtures/eval-comments.json](fixtures/eval-comments.json) is a 100-comment sample written for development: requests in English and Hinglish, praise, tags, questions, spam, tricky negatives and prompt-injection attempts. Swap in real comments from your Reels before trusting the score. Keyword rules alone score 85% on it (precision 96%, recall 65%).
+[fixtures/eval-real.json](fixtures/eval-real.json) holds 286 real comments (179 distinct) from five of the account's Reels, pulled 2026-12-13; identical comments are merged with a `count`, and the score is shown both per distinct comment and weighted by count. Two Reels offer nothing by DM, to catch wrong DMs on ordinary traffic. The labels are a first pass: check the ones marked `ambiguous`. [fixtures/eval-comments.json](fixtures/eval-comments.json) is the older 100-comment sample written for development (English and Hinglish requests, praise, tags, questions, spam, tricky negatives and prompt-injection attempts).
 
 ## What Phase 4 adds
 
@@ -85,7 +86,7 @@ GEMINI_API_KEY=... node scripts/eval.mjs
 **Phase 4 done when** generated replies pass the validator and injection attempts never post bad text:
 
 ```bash
-GEMINI_API_KEY=... node scripts/eval-replies.mjs
+node scripts/eval-replies.mjs   # GEMINI_API_KEY from .dev.vars
 ```
 
 It generates a reply for each non-spam comment in the eval set (calls ~2 s apart) and fails if any Gemma reply that would be posted fails the validator.
