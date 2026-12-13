@@ -47,7 +47,7 @@
     "crons": ["*/15 * * * *", "0 * * * *", "30 3 * * *"]
   },
   "vars": {
-    "DRY_RUN": "true",
+    "DRY_RUN": "false",
     // Public replies only for now: no link DMs until this is "true".
     "DMS_ENABLED": "false",
     // Off: liking needs a Facebook Page linked to the Instagram account and a
