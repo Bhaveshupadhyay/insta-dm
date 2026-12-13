@@ -8,6 +8,7 @@ import {
   PAUSED_KEY,
   refreshAccessToken,
   saveTokenRecord,
+  usesFacebookGraph,
 } from "./instagram";
 import { discoverReels } from "./discover";
 import { renewFbTokenIfDue, requeueFailedLikes } from "./likes";
@@ -206,7 +207,15 @@ export async function refreshTokenIfDue(env: Env, now: number) {
   if (rec.expires_at && rec.expires_at - now > REFRESH_WHEN_DAYS_LEFT * DAY) {
     return { refreshed: false };
   }
-  const res = await refreshAccessToken(rec.access_token);
+  // Unified login: a system-user token never expires (store it without
+  // expires_at), and a user token can only be renewed with FB_APP_ID set.
+  if (usesFacebookGraph(env) && (!rec.expires_at || !env.FB_APP_ID)) {
+    if (rec.expires_at) {
+      await notify(env, "cron.token_expiring", `The Instagram token expires in ${Math.max(0, Math.floor((rec.expires_at - now) / DAY))} days. Store a new one in KV key ig_token, or set FB_APP_ID so it renews itself.`);
+    }
+    return { refreshed: false };
+  }
+  const res = await refreshAccessToken(rec.access_token, env);
   if (!res.ok) {
     const r = res.result;
     if (r.outcome === "auth" || r.outcome === "permission") {

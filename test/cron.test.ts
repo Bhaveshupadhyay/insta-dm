@@ -288,6 +288,38 @@ describe("token refresh", () => {
   });
 });
 
+describe("Unified login (graph.facebook.com)", () => {
+  const fb = { ...env, IG_GRAPH_HOST: "graph.facebook.com", FB_APP_ID: "app-1", IG_APP_SECRET: "sec" } as Env;
+
+  it("never refreshes or pauses a token with no expiry (a system-user token)", async () => {
+    await env.TOKENS.put("ig_token", JSON.stringify({ access_token: "EAA-system" }));
+    const spy = vi.spyOn(globalThis, "fetch");
+    expect((await refreshTokenIfDue(fb, Date.now())).refreshed).toBe(false);
+    expect(spy).not.toHaveBeenCalled();
+    expect(await env.TOKENS.get("paused")).toBeNull();
+  });
+
+  it("renews a 60-day user token near expiry with fb_exchange_token", async () => {
+    await env.TOKENS.put("ig_token", JSON.stringify({ access_token: "EAA-old", expires_at: Date.now() + 10 * DAY }));
+    const spy = vi.spyOn(globalThis, "fetch").mockResolvedValue(igJson({ access_token: "EAA-new", expires_in: 5_184_000 }));
+    const now = Date.now();
+    expect((await refreshTokenIfDue(fb, now)).refreshed).toBe(true);
+    expect(String(spy.mock.calls[0][0])).toBe(
+      `https://graph.facebook.com/${env.IG_API_VERSION}/oauth/access_token?grant_type=fb_exchange_token&client_id=app-1&client_secret=sec&fb_exchange_token=EAA-old`,
+    );
+    expect(JSON.parse((await env.TOKENS.get("ig_token"))!)).toMatchObject({ access_token: "EAA-new", expires_at: now + 5_184_000_000 });
+  });
+
+  it("reads Reels and comments from graph.facebook.com", async () => {
+    await env.TOKENS.put("ig_token", JSON.stringify({ access_token: "EAA-system" }));
+    const spy = stubFetch((url) => (url.includes("/media?") ? Response.json({ data: [] }) : Response.json({ data: [] })));
+    await sweep(fb, Date.now());
+    const urls = spy.mock.calls.map(([u]) => String(u instanceof Request ? u.url : u));
+    expect(urls.length).toBeGreaterThan(0);
+    expect(urls.every((u) => u.startsWith(`https://graph.facebook.com/${env.IG_API_VERSION}/`))).toBe(true);
+  });
+});
+
 describe("daily summary", () => {
   it("counts the last 24 h and what needs attention", async () => {
     const now = Date.now();

@@ -107,6 +107,17 @@ export async function getAccessToken(env: Env): Promise<string | null> {
   return (await getTokenRecord(env))?.access_token ?? null;
 }
 
+/**
+ * Base URL for the Graph API. Apps on Instagram Login use graph.instagram.com
+ * (tokens start IGAA); newer apps on Unified login (Facebook Login for
+ * Business) get Facebook-style tokens (EAA…) that only graph.facebook.com accepts.
+ */
+export function graphBase(env: Env): string {
+  return `https://${env.IG_GRAPH_HOST || "graph.instagram.com"}/${env.IG_API_VERSION}`;
+}
+
+export const usesFacebookGraph = (env: Env) => (env.IG_GRAPH_HOST || "").includes("facebook");
+
 export async function saveTokenRecord(env: Env, rec: TokenRecord): Promise<void> {
   await env.TOKENS.put(TOKEN_KEY, JSON.stringify(rec));
 }
@@ -117,8 +128,14 @@ export async function saveTokenRecord(env: Env, rec: TokenRecord): Promise<void>
  */
 export async function refreshAccessToken(
   token: string,
+  env?: Env,
 ): Promise<{ ok: true; access_token: string; expires_in: number } | { ok: false; result: IgResult }> {
-  const url = `https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token&access_token=${encodeURIComponent(token)}`;
+  // Unified login: swap for a new 60-day token with the app's id and secret.
+  const url =
+    env && usesFacebookGraph(env)
+      ? `${graphBase(env)}/oauth/access_token?grant_type=fb_exchange_token&client_id=${encodeURIComponent(env.FB_APP_ID ?? "")}` +
+        `&client_secret=${encodeURIComponent(env.IG_APP_SECRET)}&fb_exchange_token=${encodeURIComponent(token)}`
+      : `https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token&access_token=${encodeURIComponent(token)}`;
   const res = await igGet(url, null);
   if (res.result.outcome !== "ok") return { ok: false, result: res.result };
   const data = res.data as { access_token?: string; expires_in?: number };
@@ -148,7 +165,7 @@ export async function listComments(
 ): Promise<{ result: IgResult; comments: IgComment[]; next: string | null }> {
   const url = mediaIdOrNextUrl.startsWith("https://")
     ? mediaIdOrNextUrl
-    : `https://graph.instagram.com/${env.IG_API_VERSION}/${encodeURIComponent(mediaIdOrNextUrl)}/comments?fields=id,text,username,from,timestamp&limit=50`;
+    : `${graphBase(env)}/${encodeURIComponent(mediaIdOrNextUrl)}/comments?fields=id,text,username,from,timestamp&limit=50`;
   const res = await igGet(url, token);
   const data = (res.data ?? {}) as { data?: IgComment[]; paging?: { next?: string } };
   return { result: res.result, comments: data.data ?? [], next: data.paging?.next ?? null };
@@ -171,7 +188,7 @@ export interface IgMedia {
  */
 export async function listRecentMedia(env: Env, token: string, limit = 10): Promise<{ result: IgResult; media: IgMedia[] }> {
   const fields = "id,caption,media_product_type,media_type,media_url,permalink,timestamp";
-  const url = `https://graph.instagram.com/${env.IG_API_VERSION}/${encodeURIComponent(env.IG_USER_ID)}/media?fields=${fields}&limit=${limit}`;
+  const url = `${graphBase(env)}/${encodeURIComponent(env.IG_USER_ID)}/media?fields=${fields}&limit=${limit}`;
   const res = await igGet(url, token);
   return { result: res.result, media: ((res.data ?? {}) as { data?: IgMedia[] }).data ?? [] };
 }
@@ -246,7 +263,7 @@ export function likeComment(env: Env, fbToken: string, igUserId: string, comment
 }
 
 async function igPost(env: Env, token: string, path: string, payload: unknown): Promise<IgResult> {
-  return postJson(`https://graph.instagram.com/${env.IG_API_VERSION}/${path}`, token, payload);
+  return postJson(`${graphBase(env)}/${path}`, token, payload);
 }
 
 async function postJson(url: string, token: string, payload: unknown): Promise<IgResult> {
