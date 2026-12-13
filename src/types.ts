@@ -9,7 +9,7 @@ export interface Env {
   DRY_RUN: string;
   /** "true" sends link DMs; anything else means public replies only. */
   DMS_ENABLED?: string;
-  /** "false" stops liking comments. Liking also needs the fb_token KV key. */
+  /** "true" likes good comments. Needs the fb_token KV key (Facebook Login, linked Page). */
   LIKES_ENABLED?: string;
   /** Graph API version for graph.facebook.com (comment likes), e.g. v27.0 */
   FB_API_VERSION?: string;
@@ -103,6 +103,6 @@ export interface IgWebhookPayload {
 }
 
 export const isDryRun = (env: Env) => env.DRY_RUN !== "false";
-export const likesEnabled = (env: Env) => env.LIKES_ENABLED !== "false";
+export const likesEnabled = (env: Env) => env.LIKES_ENABLED === "true";
 /** DMs are off unless DMS_ENABLED is "true": every comment gets a public reply only. */
 export const dmsEnabled = (env: Env) => env.DMS_ENABLED === "true";

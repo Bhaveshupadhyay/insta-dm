@@ -84,6 +84,8 @@ export interface ReelContext {
   title: string | null;
   /** The Reel's keywords: the phrase(s) the Reel asked people to comment to get the DM. Context only. */
   requestPhrases?: string[];
+  /** Also ask, per comment, whether to like it (only when likes are on: it costs ~75% more input tokens). */
+  askLike?: boolean;
 }
 
 /** Build the request body. Question keys are q0, q1, … in input order. */
@@ -106,7 +108,7 @@ export function buildRequest(reel: ReelContext, comments: DecisionInput[]) {
       },
     ]),
   );
-  comments.forEach((_, i) => {
+  if (reel.askLike) comments.forEach((_, i) => {
     questions[`l${i}`] = {
       type: "choice",
       instructions: `Consider only the text at comments.q${i}: an Instagram comment on the creator's own Reel${about}. Should the creator like it? When in doubt, skip.`,

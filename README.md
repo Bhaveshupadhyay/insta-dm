@@ -119,9 +119,11 @@ npm run db:migrate:remote                    # applies 0002_dead_letters.sql
 
 `DMS_ENABLED` is `"false"` in [wrangler.jsonc](wrangler.jsonc): nobody is DM'd. Every comment is still classified, and a link request (sure or unsure) gets a public reply like any other comment, so "Part 2 kab?" gets "working on it, coming soon". Set it to `"true"` to turn link DMs back on for Reels that have a `dm_template`.
 
-## Liking comments
+## Liking comments (off)
 
-The Decisions API call that sorts each batch of comments also asks, for each comment, whether you'd want to like it ([src/decisions.ts](src/decisions.ts), `LIKE_CRITERIA`). Praise, emotion, agreement, personal stories, questions and "Part 2" requests are liked. Spam, insults, "fake/copied story" comments, tag-only comments and anything unclear are not. A like is a public endorsement, so only a probability of 0.7 or more counts. The like goes out 5–60 s later through the public-replies queue, one at a time (Meta locks an account for an hour after 50 like requests in 5 seconds). `like_status` and `like_score` on each comment show what happened, and `/admin/stats` counts them. `LIKES_ENABLED = "false"` turns it off. In `DRY_RUN`, likes are recorded as `dry_run`.
+Off by default (`LIKES_ENABLED = "false"`): Meta allows comment likes only for an Instagram account linked to a Facebook Page, and @justmoodbites has none yet. To turn it on, link a Page, store `fb_token` as below and set `LIKES_ENABLED = "true"`. While it's off, nothing below happens and the Decisions call doesn't ask the like question.
+
+When on, the Decisions API call that sorts each batch of comments also asks, for each comment, whether you'd want to like it ([src/decisions.ts](src/decisions.ts), `LIKE_CRITERIA`). Praise, emotion, agreement, personal stories, questions and "Part 2" requests are liked. Spam, insults, "fake/copied story" comments, tag-only comments and anything unclear are not. A like is a public endorsement, so only a probability of 0.7 or more counts. The like goes out 5–60 s later through the public-replies queue, one at a time (Meta locks an account for an hour after 50 like requests in 5 seconds). `like_status` and `like_score` on each comment show what happened, and `/admin/stats` counts them. In `DRY_RUN`, likes are recorded as `dry_run`.
 
 Meta has comment likes only in the Instagram API **with Facebook Login** (`POST graph.facebook.com/v27.0/{ig_user_id}/likes`, permissions `instagram_basic` and `instagram_manage_engagement`), so it needs its own token, next to the Instagram Login one:
 

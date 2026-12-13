@@ -50,9 +50,9 @@
     "DRY_RUN": "true",
     // Public replies only for now: no link DMs until this is "true".
     "DMS_ENABLED": "false",
-    // Like the comments the Decisions API says are worth liking. Needs the
+    // Off: liking needs a Facebook Page linked to the Instagram account and a
     // Facebook Login token in KV key fb_token (see README).
-    "LIKES_ENABLED": "true",
+    "LIKES_ENABLED": "false",
     "FB_API_VERSION": "v27.0",
     "DM_PER_HOUR": "600",
     // Supported for ~2 years after release; confirm the current version (plan §15.4).

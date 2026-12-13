@@ -15,7 +15,7 @@ import { log } from "./log";
 import { maybeQueueLike } from "./likes";
 import { maybeQueueReply, replyKind } from "./replies";
 import { backoffDelay, budgetRetryDelay, dmBudgetLeft, noteUsage, rateLimitDelay } from "./ratelimit";
-import { dmsEnabled, isDryRun, type CommentMessage, type Env, type ReelRow } from "./types";
+import { dmsEnabled, isDryRun, likesEnabled, type CommentMessage, type Env, type ReelRow } from "./types";
 
 /** Private replies are allowed for 7 days; stop at 6.5 for a safety margin. */
 export const EXPIRE_AFTER_MS = 6.5 * 24 * 60 * 60 * 1000;
@@ -169,7 +169,7 @@ async function classifyUnclear(ready: Prepared[], env: Env) {
   for (const [mediaId, group] of byReel) {
     const outcome = await decide(
       env.GEMINI_API_KEY,
-      { title: group[0].reel.title, requestPhrases: parseKeywords(group[0].reel.keywords) },
+      { title: group[0].reel.title, requestPhrases: parseKeywords(group[0].reel.keywords), askLike: likesEnabled(env) },
       group.map((p) => ({ id: p.msg.body.comment_id, text: p.msg.body.text ?? "" })),
     );
     if (!outcome.ok) {

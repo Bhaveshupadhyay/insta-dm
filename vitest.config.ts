@@ -16,6 +16,7 @@ export default defineConfig(async () => {
             ADMIN_TOKEN: "test-admin-token",
             // wrangler.jsonc ships with DMs off; the DM path is still tested.
             DMS_ENABLED: "true",
+            LIKES_ENABLED: "true",
             // .dev.vars may hold real keys for `wrangler dev` and the eval
             // scripts; tests must never call Gemini or Telegram for real.
             // Tests that need a key set it themselves and mock fetch.

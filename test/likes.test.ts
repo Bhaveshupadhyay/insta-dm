@@ -65,10 +65,27 @@ afterEach(() => vi.restoreAllMocks());
 
 describe("like decision", () => {
   it("asks a like question per comment in the same Decisions call", () => {
-    const req = buildRequest({ title: "Baagh" }, [{ id: "a", text: "❤️" }, { id: "b", text: "fake" }]);
+    const req = buildRequest({ title: "Baagh", askLike: true }, [{ id: "a", text: "❤️" }, { id: "b", text: "fake" }]);
     expect(Object.keys(req.questions).sort()).toEqual(["l0", "l1", "q0", "q1"]);
     expect(req.questions.l1.instructions).toContain("comments.q1");
     expect(Object.keys(req.questions.l0.criteria)).toEqual(["like", "skip"]);
+  });
+
+  it("asks no like question when likes are off (the default)", async () => {
+    let sent: { questions: Record<string, unknown> } | undefined;
+    stubFetch();
+    const orig = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input).includes("/decisions")) sent = JSON.parse(String(init?.body));
+      return orig(input, init);
+    });
+    const { e } = capturingReplies({ LIKES_ENABLED: undefined });
+    const batch = createMessageBatch<CommentMessage>("comments-in", [{ id: "m0", timestamp: Date.now(), attempts: 1, body: comment("c", "Sahi baat he") }]);
+    const ctx = createExecutionContext();
+    await worker.queue(batch, e, ctx);
+    await getQueueResult(batch, ctx);
+    expect(Object.keys(sent!.questions)).toEqual(["q0"]);
+    expect(await commentRow("c")).toMatchObject({ like_status: null, like_score: null });
   });
 
   it("reads the like probability back per comment", async () => {
