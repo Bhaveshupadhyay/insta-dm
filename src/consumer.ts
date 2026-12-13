@@ -132,7 +132,9 @@ async function prepare(msg: Message<CommentMessage>, env: Env): Promise<Prepared
     }
     const cls: Classification = claim.approved
       ? { label: "wants_link", confidence: 1, source: "manual", unclear: false }
-      : initialClassification(c.text);
+      : claim.decided
+        ? { label: "wants_link", confidence: claim.decided.confidence, source: "decisions", unclear: false }
+        : initialClassification(c.text);
     return { msg, reel, attempts: claim.attempts, cls, now };
   } catch (err) {
     await releaseAfterError(env, msg, claim.attempts, err, false);

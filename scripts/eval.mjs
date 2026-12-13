@@ -140,4 +140,9 @@ if (amb.length) {
   console.log("\nAmbiguous (not scored):");
   for (const r of amb) console.log(`  ${r.reel} expected ${r.wants_link ? "DM" : "no DM"}, got ${r.label}: ${JSON.stringify(r.text)}`);
 }
-if (failedCalls || (u.all && (u.all - u.fp - u.fn) / u.all < 0.95)) process.exitCode = 1;
+if (scored.length === 0) {
+  console.error("\nNo comments left to score (every row is ambiguous or the set is empty): cannot check the 95% target.");
+  process.exitCode = 1;
+} else if (failedCalls || (u.all - u.fp - u.fn) / u.all < 0.95) {
+  process.exitCode = 1;
+}

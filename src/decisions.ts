@@ -121,9 +121,19 @@ export async function decide(
     return { ok: false, error: `network: ${String(err)}` };
   }
 
+  let text: string;
+  try {
+    text = await res.text();
+  } catch (err) {
+    // The headers arrived but the body didn't: a timeout or dropped
+    // connection, so no status, which the consumer retries.
+    const name = err instanceof Error ? err.name : "";
+    const kind = name === "TimeoutError" || name === "AbortError" ? "timeout" : "network";
+    return { ok: false, error: `${kind}: reading body after ${res.status}: ${String(err)}`.slice(0, 300) };
+  }
   let body: DecisionsResponse;
   try {
-    body = (await res.json()) as DecisionsResponse;
+    body = JSON.parse(text) as DecisionsResponse;
   } catch {
     return { ok: false, status: res.status, error: `bad_json (${res.status})` };
   }

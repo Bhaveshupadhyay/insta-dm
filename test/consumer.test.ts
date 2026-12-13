@@ -447,4 +447,39 @@ describe("retry after a crash", () => {
     await run([msg()]);
     expect((await commentRow("c-1"))!.dm_status).toBe("dry_run");
   });
+  it("reuses the saved Decisions approval when recovering a send, without asking again", async () => {
+    // Instagram took the DM, then the worker crashed before markSent: the
+    // reconciler put the row back to pending with its Decisions label.
+    await env.TOKENS.put("ig_token", JSON.stringify({ access_token: "tok-123" }));
+    await env.DB.prepare(
+      `INSERT INTO comments (comment_id, media_id, user_id, text, commented_at, label, confidence, label_source, dm_status, attempts, last_error, updated_at)
+       VALUES ('c-1', 'reel-1', '1111', 'link plz', ?, 'wants_link', 0.91, 'decisions', 'pending', 1, 'reconciler:stuck_sending', ?)`,
+    ).bind(Date.now(), Date.now()).run();
+    await env.DB.prepare("INSERT INTO dm_recipients VALUES ('reel-1', '1111', 'c-1', ?)").bind(Date.now()).run();
+    // Were it asked again, the API would refuse this time.
+    decisionsDown = Response.json({ error: { code: "safety", message: "blocked" } }, { status: 400 });
+    ig = async () => igResponse(400, { error: { code: 10900, message: "Activity already replied to" } });
+
+    await run([msg({}, "resend")], live);
+    expect(decisionCalls()).toHaveLength(0);
+    expect(await commentRow("c-1")).toMatchObject({
+      dm_status: "sent",
+      last_error: "already_replied",
+      label: "wants_link",
+      label_source: "decisions",
+      confidence: 0.91,
+      attempts: 2,
+    });
+  });
+
+  it("still asks the Decisions API about a retaken comment it never approved", async () => {
+    await env.DB.prepare(
+      `INSERT INTO comments (comment_id, media_id, user_id, text, commented_at, dm_status, attempts, last_error, updated_at)
+       VALUES ('c-1', 'reel-1', '1111', 'link plz', ?, 'pending', 1, 'decisions_retry:429', ?)`,
+    ).bind(Date.now(), Date.now()).run();
+    await run([msg()]);
+    expect(decisionCalls()).toHaveLength(1);
+    expect((await commentRow("c-1"))!.dm_status).toBe("dry_run");
+  });
 });
+

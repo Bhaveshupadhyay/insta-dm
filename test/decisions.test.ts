@@ -102,6 +102,23 @@ describe("decide", () => {
     expect(out).toMatchObject({ ok: false, error: expect.stringContaining("network") });
   });
 
+  const failingBody = (err: Error) =>
+    new Response(new ReadableStream({ start: (c) => c.error(err) }), { status: 200, headers: { "content-type": "application/json" } });
+
+  it.each([
+    ["a timeout", new DOMException("The operation timed out.", "TimeoutError"), "timeout"],
+    ["a dropped connection", new TypeError("terminated"), "network"],
+  ])("returns a retryable error (no status) when %s cuts the body off after a 200", async (_what, err, kind) => {
+    const out = await decide("k", { title: null }, comments, (async () => failingBody(err)) as unknown as typeof fetch);
+    expect(out).toMatchObject({ ok: false, error: expect.stringMatching(new RegExp(`^${kind}: reading body after 200`)) });
+    expect(out.ok === false && out.status).toBeUndefined();
+  });
+
+  it("keeps a real JSON parse failure as bad_json with its status", async () => {
+    const out = await decide("k", { title: null }, comments, (async () => new Response("<html>oops", { status: 200 })) as unknown as typeof fetch);
+    expect(out).toMatchObject({ ok: false, status: 200, error: "bad_json (200)" });
+  });
+
   it("makes no call for an empty list", async () => {
     const fetchMock = vi.fn();
     expect(await decide("k", { title: null }, [], fetchMock as unknown as typeof fetch)).toMatchObject({ ok: true });

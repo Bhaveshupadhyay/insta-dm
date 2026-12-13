@@ -6,9 +6,22 @@ import { existsSync, readFileSync } from "node:fs";
 const file = new URL("../.dev.vars", import.meta.url);
 if (existsSync(file)) {
   for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
-    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/);
-    if (!m || line.trimStart().startsWith("#")) continue;
-    const value = m[2].replace(/^(['"])(.*)\1$/, "$2");
+    if (line.trimStart().startsWith("#")) continue;
+    const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if (!m) continue;
+    const value = parseValue(m[2]);
     if (value && process.env[m[1]] === undefined) process.env[m[1]] = value;
   }
+}
+
+/**
+ * Dotenv-style value, as wrangler reads .dev.vars: a quoted value keeps
+ * everything inside the quotes (including #); an unquoted value ends at an
+ * inline comment (" #") and is trimmed.
+ */
+export function parseValue(raw) {
+  const v = raw.trim();
+  const quoted = v.match(/^(['"`])([\s\S]*?)\1(\s+#.*)?\s*$/);
+  if (quoted) return quoted[2];
+  return v.replace(/(^|\s+)#.*$/, "").trim();
 }
