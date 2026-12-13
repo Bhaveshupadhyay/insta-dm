@@ -61,7 +61,26 @@ export const STORY_CHALLENGE_RE = new RegExp(
 );
 
 /** Fallbacks for those two cases, used instead of the kind's templates. */
-export const SPECIAL_TEMPLATES: Record<"next_part" | "story_challenge", Record<Lang, string[]>> = {
+/**
+ * The comment's mood, for picking a stock reply when Gemma can't write one.
+ * Sad is checked before praise, so "💔❤️" gets the warm reply.
+ */
+export const SAD_RE =
+  /[😢😭💔🥀😓😞🥺😔☹😿😥😪]|\b(sad|crying|cried|emotional|dukh|dukhi|udaas|rula\s*(diya|di|dete?)|ro\s*(diya|di|pada|padi|gaya|gayi)|rona\s*aa)\b|रुला|रो\s*(दिया|पड़ा)|दुख/iu;
+export const LAUGH_RE = /[😂🤣😆😹]|\b(haha+|hehe+|lol|lmao)\b/iu;
+export const PRAISE_RE =
+  /[❤♥💖💗💓💞💕🧡💛💚💙💜🤍😍🥰😘🤩🔥👏🙌💯✨👍👌🙏😊☺💐🌹]|\b(nice|best|great|amazing|awesome|osm|superb|love|loved|lovely|beautiful|wow|wah+|waah+|mast|badhiya|bdhiya|accha|achha|acha|kamaal|kamal|zabardast|jabardast|shandar|shaandaar|heart\s*touching|goosebumps|thanks?|thank\s*you|shukriya|sahi|perfect|brilliant|excellent|outstanding|fantastic|bawal|op)\b/iu;
+
+/** Which stock replies fit this comment; null = none fits, so post nothing. */
+export type Mood = "sad" | "laugh" | "praise" | null;
+export function commentMood(comment: string): Mood {
+  if (SAD_RE.test(comment)) return "sad";
+  if (LAUGH_RE.test(comment)) return "laugh";
+  if (PRAISE_RE.test(comment)) return "praise";
+  return null;
+}
+
+export const SPECIAL_TEMPLATES: Record<"next_part" | "story_challenge" | "sad" | "laugh", Record<Lang, string[]>> = {
   next_part: {
     english: [
       "Working on it, coming soon!",
@@ -93,6 +112,25 @@ export const SPECIAL_TEMPLATES: Record<"next_part" | "story_challenge", Record<L
       "Sachi kahani se li hai, aur isme ek lesson hai",
       "Ye real story hai bhai, aur isme ek seekh chhupi hai",
     ],
+  },
+  // A sad or emotional comment: warm, never "glad you enjoyed it".
+  sad: {
+    english: [
+      "I know, this one hits hard ❤️",
+      "Felt the same while making it 💔",
+      "Some stories stay with you ❤️",
+      "It touched me too, thank you for feeling it",
+    ],
+    hinglish: [
+      "Haan yaar, ye kahani dil ko chhoo jaati hai ❤️",
+      "Banate waqt main bhi emotional ho gaya tha 💔",
+      "Kuch kahaniyan dil mein reh jaati hain ❤️",
+      "Samajh sakta hoon yaar, dil bhaari ho jaata hai 💔",
+    ],
+  },
+  laugh: {
+    english: ["Haha 😂", "😂😂 love this", "Haha, that's a good one 😂", "Haha true 😂"],
+    hinglish: ["Haha 😂", "😂😂 sahi hai", "Haha, ekdum sahi 😂", "Ye bhi sahi hai yaar 😂"],
   },
 };
 

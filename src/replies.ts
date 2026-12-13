@@ -128,6 +128,13 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
   );
   log("info", "replies.generated", { comment_id, kind, source: reply.source, reason: reply.reason, text: reply.text });
 
+  // Gemma couldn't reply and no stock reply fits this comment's mood.
+  if (!reply.text) {
+    await setReplyStatus(env.DB, comment_id, "skipped", now);
+    log("info", "replies.skipped_no_fitting_fallback", { comment_id, reason: reply.reason });
+    return msg.ack();
+  }
+
   // Last guard: never post text that fails the validator (e.g. every
   // template for this kind was used in the last 20 replies).
   const check = validateReply(reply.text, recent, kind);

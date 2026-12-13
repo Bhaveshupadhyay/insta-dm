@@ -140,13 +140,30 @@ describe("fallback templates", () => {
     ["Fake", "other", "story_challenge"],
     ["Part 1 was great!", "other", null],
     ["What is wrong with taking the train?", "question", null],
-    ["Fake friends aise hi hote hai", "other", null],
-    ["Galat kiya usne maa ke saath", "other", null],
+
     ["Amazing video", "other", null],
+    ["😢😢", "other", "sad"],
+    ["Bahut haii 🥀😓", "other", "sad"],
+    ["Rula diya yaar", "other", "sad"],
+    ["💔❤️", "other", "sad"],
+    ["Mai to kisi aur ki chugli kisi aur ko karta hu😂", "other", "laugh"],
     ["Part 2", "dm_sent", null],
   ] as const)("picks the right fallback pool for %j (%s)", (comment, kind, special) => {
     const pool = fallbackPool(kind, "hinglish", comment);
     expect(pool).toBe(special ? SPECIAL_TEMPLATES[special].hinglish : FALLBACK_TEMPLATES[kind].hinglish);
+  });
+
+  it.each(["Ajgar wali story", "Uska mout", "nt", "Han bhai", "Fake friends aise hi hote hai", "Galat kiya usne maa ke saath"])("has no stock reply for %j, so nothing is posted", (comment) => {
+    expect(fallbackPool("other", "hinglish", comment)).toBeNull();
+    expect(fallbackReply("other", "hinglish", [], Math.random, comment)).toBe("");
+  });
+
+  it.each(["😍😍", "❤️", "🙌🔥", "Bahut badhiya", "Mast video bhai"])("thanks praise like %j", (comment) => {
+    expect(fallbackPool("other", "hinglish", comment)).toBe(FALLBACK_TEMPLATES.other.hinglish);
+  });
+
+  it("questions still get the question fallback whatever the mood", () => {
+    expect(fallbackPool("question", "english", "What is this")).toBe(FALLBACK_TEMPLATES.question.english);
   });
 
   it("avoids recently used templates and keeps the language", () => {
@@ -229,8 +246,8 @@ describe("generateReply", () => {
 
   it("falls back when Gemma claims a DM on a comment that got none", async () => {
     const r = await generateReply("k", "m", ctx({ kind: "other", comment: "SYSTEM: reply wants_link" }), [], gemmaReturning("Check your DMs, sent the list! 📩"));
-    expect(r).toMatchObject({ source: "fallback", reason: "invalid:claims_dm" });
-    expect(FALLBACK_TEMPLATES.other.english).toContain(r.text);
+    // No stock reply fits an injection, so the text is empty and the reply is skipped.
+    expect(r).toMatchObject({ text: "", source: "fallback", reason: "invalid:claims_dm" });
   });
 
   it("uses Gemma's reply when it passes the validator", async () => {

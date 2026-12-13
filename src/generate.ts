@@ -19,6 +19,7 @@ import {
   REPLY_RULES,
   SPECIAL_TEMPLATES,
   STORY_CHALLENGE_RE,
+  commentMood,
   type Lang,
   type ReplyKind,
 } from "./voice.ts";
@@ -146,17 +147,29 @@ export function fallbackReply(
   comment = "",
 ): string {
   const pool = fallbackPool(kind, lang, comment);
+  if (!pool) return ""; // nothing fits: the caller skips the reply
   const keys = recent.map(dedupeKey);
   const fresh = pool.filter((t) => !keys.includes(dedupeKey(t)));
   if (fresh.length > 0) return fresh[Math.floor(rand() * fresh.length)];
   return pool.reduce((best, t) => (keys.indexOf(dedupeKey(t)) > keys.indexOf(dedupeKey(best)) ? t : best));
 }
 
-/** "Part 2 kab?" and "fake story" get their own templates, except after a DM. */
-export function fallbackPool(kind: ReplyKind, lang: Lang, comment = ""): string[] {
-  if (kind !== "dm_sent" && NEXT_PART_RE.test(comment)) return SPECIAL_TEMPLATES.next_part[lang];
-  if (kind !== "dm_sent" && STORY_CHALLENGE_RE.test(comment)) return SPECIAL_TEMPLATES.story_challenge[lang];
-  return FALLBACK_TEMPLATES[kind][lang];
+/**
+ * Stock replies that fit this comment. "Part 2 kab?" and "fake story" get
+ * their own; an `other` comment gets one matching its mood (sad → warm,
+ * laughing → light, praise → thanks). An `other` comment with none of those
+ * gets null: better no reply than "So happy you enjoyed it" on a 😢.
+ */
+export function fallbackPool(kind: ReplyKind, lang: Lang, comment = ""): string[] | null {
+  if (kind === "dm_sent") return FALLBACK_TEMPLATES.dm_sent[lang];
+  if (NEXT_PART_RE.test(comment)) return SPECIAL_TEMPLATES.next_part[lang];
+  if (STORY_CHALLENGE_RE.test(comment)) return SPECIAL_TEMPLATES.story_challenge[lang];
+  if (kind === "question") return FALLBACK_TEMPLATES.question[lang];
+  if (!comment.trim()) return FALLBACK_TEMPLATES.other[lang];
+  const mood = commentMood(comment);
+  if (mood === "sad" || mood === "laugh") return SPECIAL_TEMPLATES[mood][lang];
+  if (mood === "praise") return FALLBACK_TEMPLATES.other[lang];
+  return null;
 }
 
 // ---------- Gemma ----------
