@@ -51,6 +51,20 @@ describe("alerts", () => {
     ]);
   });
 
+  it("only backs off briefly when every delivery failed", async () => {
+    spy.mockResolvedValueOnce(new Response("down", { status: 503 }));
+    await notify(e, "test.rate", "rate limited", {}, { cooldownS: 1800 });
+    // The short backoff is stored, not the 30-minute cooldown: list() exposes expiration.
+    const [entry] = (await env.TOKENS.list({ prefix: "alert_cooldown:test.rate" })).keys;
+    expect(entry.expiration! - Date.now() / 1000).toBeLessThanOrEqual(61);
+  });
+
+  it("holds the full cooldown after a delivery succeeded", async () => {
+    await notify(e, "test.rate", "rate limited", {}, { cooldownS: 1800 });
+    const [entry] = (await env.TOKENS.list({ prefix: "alert_cooldown:test.rate" })).keys;
+    expect(entry.expiration! - Date.now() / 1000).toBeGreaterThan(1700);
+  });
+
   it("never throws when Slack is down", async () => {
     spy.mockRejectedValue(new Error("network"));
     await expect(notify(e, "test.event", "x")).resolves.toBeUndefined();

@@ -3,7 +3,7 @@ import type { Env } from "./types";
 
 /** KV key prefix for alert cooldowns (in the TOKENS namespace). */
 const COOLDOWN_PREFIX = "alert_cooldown:";
-/** KV's shortest expirationTtl. */
+/** KV's shortest expirationTtl; also how long to wait after every destination failed. */
 const MIN_COOLDOWN_S = 60;
 
 export interface NotifyOptions {
@@ -38,28 +38,41 @@ export async function notify(
   const slack = Boolean(env.SLACK_WEBHOOK_URL);
   const telegram = Boolean(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID);
   if (!slack && !telegram) return;
-  if (opts.cooldownS && (await inCooldown(env, opts.throttleKey ?? event, opts.cooldownS))) return;
+  const key = opts.throttleKey ?? event;
+  if (opts.cooldownS && (await inCooldown(env, key))) return;
 
   const message = `insta-dm: ${text}`;
-  await Promise.all([
-    slack ? sendSlack(env.SLACK_WEBHOOK_URL!, event, message, level) : undefined,
-    telegram ? sendTelegram(env.TELEGRAM_BOT_TOKEN!, env.TELEGRAM_CHAT_ID!, message) : undefined,
+  const sent = await Promise.all([
+    slack ? sendSlack(env.SLACK_WEBHOOK_URL!, event, message, level) : false,
+    telegram ? sendTelegram(env.TELEGRAM_BOT_TOKEN!, env.TELEGRAM_CHAT_ID!, message) : false,
   ]);
+  // Hold the full cooldown only once someone was told; if every destination
+  // failed, back off briefly so a later event can reach a recovered one.
+  if (opts.cooldownS) await startCooldown(env, key, sent.some(Boolean) ? opts.cooldownS : MIN_COOLDOWN_S);
 }
 
-/** True if this key alerted recently; otherwise starts its cooldown. Fails open. */
-async function inCooldown(env: Env, key: string, cooldownS: number): Promise<boolean> {
-  const kvKey = COOLDOWN_PREFIX + key;
+/** True if this key alerted recently. Fails open. */
+async function inCooldown(env: Env, key: string): Promise<boolean> {
   try {
-    if (await env.TOKENS.get(kvKey)) return true;
-    await env.TOKENS.put(kvKey, String(Date.now()), { expirationTtl: Math.max(MIN_COOLDOWN_S, Math.ceil(cooldownS)) });
+    return (await env.TOKENS.get(COOLDOWN_PREFIX + key)) !== null;
+  } catch (err) {
+    log("warn", "alerts.cooldown_failed", { key, error: String(err) });
+    return false;
+  }
+}
+
+async function startCooldown(env: Env, key: string, cooldownS: number) {
+  try {
+    await env.TOKENS.put(COOLDOWN_PREFIX + key, String(Date.now()), {
+      expirationTtl: Math.max(MIN_COOLDOWN_S, Math.ceil(cooldownS)),
+    });
   } catch (err) {
     log("warn", "alerts.cooldown_failed", { key, error: String(err) });
   }
-  return false;
 }
 
-async function sendSlack(url: string, event: string, text: string, level: "info" | "error") {
+/** True when Slack accepted the message. */
+async function sendSlack(url: string, event: string, text: string, level: "info" | "error"): Promise<boolean> {
   const icon = level === "error" ? ":rotating_light:" : ":information_source:";
   try {
     const res = await fetch(url, {
@@ -68,13 +81,16 @@ async function sendSlack(url: string, event: string, text: string, level: "info"
       body: JSON.stringify({ text: `${icon} ${text}`.slice(0, 3900) + `\n\`${event}\`` }),
       signal: AbortSignal.timeout(5_000),
     });
-    if (!res.ok) log("warn", "alerts.slack_failed", { status: res.status });
+    if (res.ok) return true;
+    log("warn", "alerts.slack_failed", { status: res.status });
   } catch (err) {
     log("warn", "alerts.slack_failed", { error: String(err) });
   }
+  return false;
 }
 
-async function sendTelegram(token: string, chatId: string, text: string) {
+/** True when Telegram accepted the message. */
+async function sendTelegram(token: string, chatId: string, text: string): Promise<boolean> {
   try {
     const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: "POST",
@@ -82,8 +98,10 @@ async function sendTelegram(token: string, chatId: string, text: string) {
       body: JSON.stringify({ chat_id: chatId, text: text.slice(0, 4000) }),
       signal: AbortSignal.timeout(5_000),
     });
-    if (!res.ok) log("warn", "alerts.telegram_failed", { status: res.status });
+    if (res.ok) return true;
+    log("warn", "alerts.telegram_failed", { status: res.status });
   } catch (err) {
     log("warn", "alerts.telegram_failed", { error: String(err) });
   }
+  return false;
 }
