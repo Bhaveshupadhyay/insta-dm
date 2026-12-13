@@ -99,7 +99,7 @@ Cron jobs ([src/cron.ts](src/cron.ts)). Cron only cleans up; it never sends a DM
 | Schedule (UTC) | Job |
 |---|---|
 | `*/15 * * * *` | **Reconciler**: rows older than 6.5 days → `expired`. Rows stuck in `sending` for over 10 min → `pending`. `pending` rows with no message in flight (untouched for 16 min, longer than any retry delay) → requeued, oldest first, no more than the hourly DM budget has room for. Nothing is requeued while paused. |
-| `0 * * * *` | **Polling sweep**: for each enabled Reel, reads its comments 50 at a time, up to 10 pages, stopping at the first page with a comment already in D1, and queues any it hasn't seen from the last 6.5 days. Catches missed webhooks. |
+| `0 * * * *` (or `POST /admin/sweep` to run it now) | **Polling sweep**: for each enabled Reel, reads its comments 50 at a time, up to 10 pages, stopping at the first page with a comment already in D1, and queues any it hasn't seen from the last 6.5 days. Catches missed webhooks. |
 | `30 3 * * *` (09:00 IST) | **Token refresh** when under 15 days are left (or the expiry is unknown), saving the new token and expiry in KV. If Meta rejects the token, sending pauses. Then the **daily summary**. |
 
 - **Dead letters**: consumers on `comments-dlq` and `replies-dlq` copy each dead message into the `dead_letters` table (migration `0002`), so the summary can count them and `/admin/replay-dlq` can replay them.
