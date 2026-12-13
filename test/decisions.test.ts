@@ -35,7 +35,7 @@ describe("buildRequest", () => {
     expect(input.note).toMatch(/untrusted/);
     expect(input.request_phrases).toEqual(["guide"]);
     expect(input.note).toMatch(/alone does not make a comment a request/);
-    expect(Object.keys(req.questions)).toEqual(["q0", "q1"]);
+    expect(Object.keys(req.questions)).toEqual(["q0", "q1"]); // no like question unless asked
     expect(req.questions.q1).toEqual({
       type: "choice",
       instructions: expect.stringContaining("comments.q1"),

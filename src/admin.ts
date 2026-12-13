@@ -11,6 +11,7 @@
  */
 import { EXPIRE_AFTER_MS } from "./consumer";
 import { buildSummary } from "./cron";
+import { MAX_SCRIPT_CHARS } from "./generate";
 import { PAUSED_KEY } from "./instagram";
 import { log } from "./log";
 import { dmBudgetLeft, HOUR_MS } from "./ratelimit";
@@ -97,7 +98,7 @@ async function stats(env: Env, url: URL) {
   const hours = Math.min(24 * 30, Math.max(1, Number(url.searchParams.get("hours")) || 24));
   const now = Date.now();
   const since = now - hours * HOUR_MS;
-  const counts = async (col: "dm_status" | "reply_status") => {
+  const counts = async (col: "dm_status" | "reply_status" | "like_status") => {
     const { results } = await env.DB.prepare(
       `SELECT ${col} AS k, COUNT(*) AS n FROM comments WHERE updated_at > ? GROUP BY ${col} ORDER BY ${col}`,
     )
@@ -116,6 +117,7 @@ async function stats(env: Env, url: URL) {
     window_hours: hours,
     dm_status: await counts("dm_status"),
     reply_status: await counts("reply_status"),
+    like_status: await counts("like_status"),
     dms_last_hour: dmsLastHour?.n ?? 0,
     dm_budget_left: Math.max(0, await dmBudgetLeft(env, now)),
     dead_letters: Object.fromEntries(deadByQueue.results.map((r) => [r.queue, r.n])),
@@ -133,6 +135,9 @@ function reelOut(r: ReelRow) {
     keywords: safeParse(r.keywords, []),
     dm_template: r.dm_template,
     faq: r.faq ? safeParse(r.faq, r.faq) : null,
+    script: r.script ?? null,
+    script_source: r.script_source ?? null,
+    dm_enabled: Boolean(r.dm_template?.trim()),
     public_reply_rate: r.public_reply_rate,
     enabled: Boolean(r.enabled),
     created_at: r.created_at,
@@ -180,6 +185,15 @@ async function upsertReel(env: Env, b: Record<string, unknown>) {
   if (b.faq !== undefined) {
     faq = b.faq === null ? null : typeof b.faq === "string" ? b.faq : JSON.stringify(b.faq);
   }
+  let script: string | null | undefined;
+  if (b.script !== undefined) {
+    if (b.script !== null && typeof b.script !== "string") throw new HttpError(400, "script must be a string or null");
+    const t = typeof b.script === "string" ? b.script.trim() : "";
+    if (t.length > MAX_SCRIPT_CHARS) {
+      throw new HttpError(400, `script must be at most ${MAX_SCRIPT_CHARS} characters (got ${t.length}); send a summary instead`);
+    }
+    script = t || null;
+  }
   let rate: number | undefined;
   if (b.public_reply_rate !== undefined) {
     if (typeof b.public_reply_rate !== "number" || b.public_reply_rate < 0 || b.public_reply_rate > 1) {
@@ -199,18 +213,24 @@ async function upsertReel(env: Env, b: Record<string, unknown>) {
     keywords: keywords ?? existing!.keywords,
     dm_template: dmTemplate ?? existing!.dm_template,
     faq: faq !== undefined ? faq : (existing?.faq ?? null),
+    script: script !== undefined ? script : (existing?.script ?? null),
+    script_source: script !== undefined ? (script ? "manual" : null) : (existing?.script_source ?? null),
     public_reply_rate: rate ?? existing?.public_reply_rate ?? 1,
     enabled: b.enabled !== undefined ? (b.enabled ? 1 : 0) : (existing?.enabled ?? 1),
   };
   const saved = await env.DB.prepare(
-    `INSERT INTO reels (media_id, title, keywords, dm_template, faq, public_reply_rate, enabled, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO reels (media_id, title, keywords, dm_template, faq, script, script_source, public_reply_rate, enabled, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(media_id) DO UPDATE SET
        title = excluded.title, keywords = excluded.keywords, dm_template = excluded.dm_template,
-       faq = excluded.faq, public_reply_rate = excluded.public_reply_rate, enabled = excluded.enabled
+       faq = excluded.faq, public_reply_rate = excluded.public_reply_rate, enabled = excluded.enabled,
+       -- A request without "script" keeps whatever is in the row now, not what was read above
+       -- (discovery or another upload may have written it since).
+       script = CASE WHEN ? THEN excluded.script ELSE reels.script END,
+       script_source = CASE WHEN ? THEN excluded.script_source ELSE reels.script_source END
      RETURNING *`,
   )
-    .bind(mediaId, row.title, row.keywords, row.dm_template, row.faq, row.public_reply_rate, row.enabled, Date.now())
+    .bind(mediaId, row.title, row.keywords, row.dm_template, row.faq, row.script, row.script_source, row.public_reply_rate, row.enabled, Date.now(), script !== undefined ? 1 : 0, script !== undefined ? 1 : 0)
     .first<ReelRow>();
   resetReelCache();
   log("info", "admin.reel_saved", { media_id: mediaId, created: !existing });

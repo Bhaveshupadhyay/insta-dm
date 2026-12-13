@@ -154,6 +154,28 @@ export async function listComments(
   return { result: res.result, comments: data.data ?? [], next: data.paging?.next ?? null };
 }
 
+export interface IgMedia {
+  id: string;
+  caption?: string;
+  media_product_type?: string;
+  media_type?: string;
+  media_url?: string;
+  permalink?: string;
+  timestamp?: string;
+}
+
+/**
+ * The account's latest posts, newest first.
+ * GET /{ig_user_id}/media?fields=id,caption,media_product_type,media_type,media_url,permalink,timestamp
+ * media_url is left out for media with copyrighted audio.
+ */
+export async function listRecentMedia(env: Env, token: string, limit = 10): Promise<{ result: IgResult; media: IgMedia[] }> {
+  const fields = "id,caption,media_product_type,media_type,media_url,permalink,timestamp";
+  const url = `https://graph.instagram.com/${env.IG_API_VERSION}/${encodeURIComponent(env.IG_USER_ID)}/media?fields=${fields}&limit=${limit}`;
+  const res = await igGet(url, token);
+  return { result: res.result, media: ((res.data ?? {}) as { data?: IgMedia[] }).data ?? [] };
+}
+
 /** Parse Meta's "2026-12-12T10:00:00+0000" timestamps. */
 export function parseIgTime(ts: string | undefined): number | null {
   if (!ts) return null;
@@ -212,8 +234,22 @@ export function postCommentReply(env: Env, token: string, commentId: string, mes
   return igPost(env, token, `${encodeURIComponent(commentId)}/replies`, { message });
 }
 
+/**
+ * Like a comment from your account. Only the Instagram API with Facebook
+ * Login has this (graph.facebook.com, instagram_manage_engagement), so it
+ * takes the Facebook Login token, not the Instagram Login one.
+ * POST /{ig_user_id}/likes { comment_id } → { success: true }; liking twice is a no-op.
+ */
+export function likeComment(env: Env, fbToken: string, igUserId: string, commentId: string): Promise<IgResult> {
+  const url = `https://graph.facebook.com/${env.FB_API_VERSION ?? "v27.0"}/${encodeURIComponent(igUserId)}/likes`;
+  return postJson(url, fbToken, { comment_id: commentId });
+}
+
 async function igPost(env: Env, token: string, path: string, payload: unknown): Promise<IgResult> {
-  const url = `https://graph.instagram.com/${env.IG_API_VERSION}/${path}`;
+  return postJson(`https://graph.instagram.com/${env.IG_API_VERSION}/${path}`, token, payload);
+}
+
+async function postJson(url: string, token: string, payload: unknown): Promise<IgResult> {
   let res: Response;
   try {
     res = await fetch(url, {

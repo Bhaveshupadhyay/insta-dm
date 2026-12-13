@@ -9,6 +9,8 @@ import {
   refreshAccessToken,
   saveTokenRecord,
 } from "./instagram";
+import { discoverReels } from "./discover";
+import { renewFbTokenIfDue, requeueFailedLikes } from "./likes";
 import { log } from "./log";
 import { dmBudgetLeft, HOUR_MS } from "./ratelimit";
 import type { CommentMessage, Env } from "./types";
@@ -40,6 +42,7 @@ export async function runCron(cron: string, env: Env, now = Date.now()) {
       return sweep(env, now);
     case CRON_DAILY:
       await refreshTokenIfDue(env, now);
+      await renewFbTokenIfDue(env, now);
       return dailySummary(env, now);
     default:
       log("error", "cron.unknown", { cron });
@@ -70,6 +73,11 @@ export async function reconcile(env: Env, now: number) {
   )
     .bind(now - IN_FLIGHT_GRACE_MS - 1, now - STUCK_AFTER_MS)
     .run();
+
+  const likesRequeued = await requeueFailedLikes(env, now).catch((err) => {
+    log("error", "cron.likes_requeue_failed", { error: String(err) });
+    return 0;
+  });
 
   let requeued = 0;
   const paused = await env.TOKENS.get(PAUSED_KEY);
@@ -108,6 +116,7 @@ export async function reconcile(env: Env, now: number) {
     expired: expired.meta.changes,
     unstuck: unstuck.meta.changes,
     requeued,
+    likes_requeued: likesRequeued,
     paused: Boolean(paused),
   });
   return { expired: expired.meta.changes, unstuck: unstuck.meta.changes, requeued };
@@ -128,6 +137,13 @@ export async function sweep(env: Env, now: number) {
   if (!token) {
     log("warn", "cron.sweep_skipped", { reason: "no_access_token" });
     return { queued: 0 };
+  }
+
+  // New Reels first, so this same sweep picks up their early comments.
+  try {
+    await discoverReels(env, token, now);
+  } catch (err) {
+    log("error", "discover.failed", { error: String(err) });
   }
 
   let queued = 0;

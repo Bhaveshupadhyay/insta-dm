@@ -8,6 +8,7 @@
   // Phases 1–4: webhook -> comments-in queue -> claim -> classify (Decisions API,
   // every comment) -> private reply -> public-replies queue (delayed) -> Gemma reply.
   // Phase 5: cron reconciler, polling sweep, token refresh + daily summary, DLQs.
+  // The hourly sweep also finds new Reels and writes their script from the video.
   // Resource ids are left out on purpose: `wrangler deploy` provisions the
   // D1 database and KV namespace and writes the ids back here on first deploy.
   "d1_databases": [
@@ -47,10 +48,18 @@
   },
   "vars": {
     "DRY_RUN": "true",
+    // Public replies only for now: no link DMs until this is "true".
+    "DMS_ENABLED": "false",
+    // Off: liking needs a Facebook Page linked to the Instagram account and a
+    // Facebook Login token in KV key fb_token (see README).
+    "LIKES_ENABLED": "false",
+    "FB_API_VERSION": "v27.0",
     "DM_PER_HOUR": "600",
     // Supported for ~2 years after release; confirm the current version (plan §15.4).
     "IG_API_VERSION": "v24.0",
-    "GEMMA_MODEL": "gemma-4-26b-a4b-it"
+    "GEMMA_MODEL": "gemma-4-26b-a4b-it",
+    // Watches each new Reel once to write its script (hourly sweep).
+    "GEMINI_VIDEO_MODEL": "gemini-flash-latest"
   }
   // Secrets (wrangler secret put <NAME>):
   //   IG_APP_SECRET, WEBHOOK_VERIFY_TOKEN, IG_USER_ID

@@ -7,10 +7,21 @@ export interface Env {
 
   // vars
   DRY_RUN: string;
+  /** "true" sends link DMs; anything else means public replies only. */
+  DMS_ENABLED?: string;
+  /** "true" likes good comments. Needs the fb_token KV key (Facebook Login, linked Page). */
+  LIKES_ENABLED?: string;
+  /** Graph API version for graph.facebook.com (comment likes), e.g. v27.0 */
+  FB_API_VERSION?: string;
+  /** Optional: lets the daily cron renew the Facebook Login token in fb_token. */
+  FB_APP_ID?: string;
+  FB_APP_SECRET?: string;
   DM_PER_HOUR: string;
   IG_API_VERSION: string;
   /** gemma-4-26b-a4b-it or gemma-4-31b-it */
   GEMMA_MODEL: string;
+  /** Watches new Reels to write their script, e.g. gemini-flash-latest. */
+  GEMINI_VIDEO_MODEL: string;
 
   // secrets
   IG_APP_SECRET: string;
@@ -41,6 +52,8 @@ export interface CommentMessage {
 /** What the comments consumer puts on the public-replies queue. */
 export interface ReplyMessage {
   comment_id: string;
+  /** "like": like the comment (src/likes.ts); unset: post the public reply. */
+  action?: "like";
 }
 
 export type ReplyStatus = "pending" | "queued" | "sent" | "skipped" | "failed" | "dry_run";
@@ -63,6 +76,10 @@ export interface ReelRow {
   keywords: string;
   dm_template: string;
   faq: string | null;
+  /** What the Reel says (transcript or summary), for public replies. */
+  script: string | null;
+  /** manual | video | caption */
+  script_source: string | null;
   public_reply_rate: number;
   enabled: number;
   created_at: number;
@@ -88,3 +105,6 @@ export interface IgWebhookPayload {
 }
 
 export const isDryRun = (env: Env) => env.DRY_RUN !== "false";
+export const likesEnabled = (env: Env) => env.LIKES_ENABLED === "true";
+/** DMs are off unless DMS_ENABLED is "true": every comment gets a public reply only. */
+export const dmsEnabled = (env: Env) => env.DMS_ENABLED === "true";

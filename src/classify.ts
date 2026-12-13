@@ -17,6 +17,8 @@ export interface Classification {
   source: "decisions" | "fallback" | "manual" | "empty";
   /** True until the Decisions API (or its fallback) has labelled the comment. */
   unclear: boolean;
+  /** Probability this is a comment to like (Decisions API); unset = not asked. */
+  like?: number | null;
 }
 
 /**

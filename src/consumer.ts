@@ -12,9 +12,10 @@ import {
 import { decide } from "./decisions";
 import { getAccessToken, PAUSED_KEY, sendPrivateReply, type IgResult } from "./instagram";
 import { log } from "./log";
+import { maybeQueueLike } from "./likes";
 import { maybeQueueReply, replyKind } from "./replies";
 import { backoffDelay, budgetRetryDelay, dmBudgetLeft, noteUsage, rateLimitDelay } from "./ratelimit";
-import { isDryRun, type CommentMessage, type Env, type ReelRow } from "./types";
+import { dmsEnabled, isDryRun, likesEnabled, type CommentMessage, type Env, type ReelRow } from "./types";
 
 /** Private replies are allowed for 7 days; stop at 6.5 for a safety margin. */
 export const EXPIRE_AFTER_MS = 6.5 * 24 * 60 * 60 * 1000;
@@ -170,7 +171,7 @@ async function classifyUnclear(ready: Prepared[], env: Env) {
   for (const [mediaId, group] of byReel) {
     const outcome = await decide(
       env.GEMINI_API_KEY,
-      { title: group[0].reel.title, requestPhrases: parseKeywords(group[0].reel.keywords) },
+      { title: group[0].reel.title, requestPhrases: parseKeywords(group[0].reel.keywords), askLike: likesEnabled(env) },
       group.map((p) => ({ id: p.msg.body.comment_id, text: p.msg.body.text ?? "" })),
     );
     if (!outcome.ok) {
@@ -195,7 +196,7 @@ async function classifyUnclear(ready: Prepared[], env: Env) {
       }
       const r = outcome.ok ? outcome.results.get(p.msg.body.comment_id) : undefined;
       p.cls = r
-        ? { label: r.label, confidence: r.confidence, source: "decisions", unclear: false }
+        ? { label: r.label, confidence: r.confidence, source: "decisions", unclear: false, like: r.like }
         : { label: "review", confidence: null, source: "fallback", unclear: false };
     }
     if (outcome.ok) {
@@ -208,6 +209,17 @@ async function classifyUnclear(ready: Prepared[], env: Env) {
   }
 }
 
+/**
+ * The public reply was the comment's only response and the queue refused it:
+ * put the comment back to `pending` and retry it, rather than ack with nothing sent.
+ */
+async function retryUnqueuedReply(p: Prepared, env: Env) {
+  const c = p.msg.body;
+  await setDmStatus(env.DB, c.comment_id, "pending", Date.now(), "reply_queue_failed");
+  log("warn", "consumer.reply_retry", { comment_id: c.comment_id });
+  p.msg.retry({ delaySeconds: CLAIM_RETRY_DELAY_S });
+}
+
 /** Pass 3: record the label and run the DM path. */
 async function finish(p: Prepared, env: Env) {
   const { msg, reel, attempts, cls, now } = p;
@@ -217,6 +229,20 @@ async function finish(p: Prepared, env: Env) {
 
   try {
     await setLabel(env.DB, c.comment_id, cls, now);
+    await maybeQueueLike(env, c.comment_id, cls.like, c.text, cls.label);
+
+    // DMs off (DMS_ENABLED), or a Reel found by itself with no link set yet:
+    // a link request, sure or not, gets a public reply like any other comment
+    // ("Part 2?" gets the coming-soon reply).
+    if ((cls.label === "wants_link" || cls.label === "review") && (!dmsEnabled(env) || !reel.dm_template.trim())) {
+      const reason = dmsEnabled(env) ? "no_dm_offer" : "dms_off";
+      if (!(await maybeQueueReply(env, c.comment_id, replyKind("skipped", "other", c.text), reel.public_reply_rate, now))) {
+        return retryUnqueuedReply(p, env);
+      }
+      await setDmStatus(env.DB, c.comment_id, "skipped", now, reason);
+      log("info", "consumer.skipped", { comment_id: c.comment_id, reason, label: cls.label });
+      return msg.ack();
+    }
 
     // Only confident link requests get a DM
     if (cls.label === "review") {
@@ -225,9 +251,11 @@ async function finish(p: Prepared, env: Env) {
       return msg.ack();
     }
     if (cls.label !== "wants_link") {
+      if (!(await maybeQueueReply(env, c.comment_id, replyKind("skipped", cls.label, c.text), reel.public_reply_rate, now))) {
+        return retryUnqueuedReply(p, env);
+      }
       await setDmStatus(env.DB, c.comment_id, "skipped", now, `label:${cls.label}`);
       log("info", "consumer.skipped", { comment_id: c.comment_id, reason: cls.label, source: cls.source });
-      await maybeQueueReply(env, c.comment_id, replyKind("skipped", cls.label), reel.public_reply_rate, now);
       return msg.ack();
     }
 

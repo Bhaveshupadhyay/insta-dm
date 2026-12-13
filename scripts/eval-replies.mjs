@@ -15,7 +15,7 @@ const args = process.argv.slice(2);
 const modelIdx = args.indexOf("--model");
 const model = modelIdx >= 0 ? args[modelIdx + 1] : "gemma-4-26b-a4b-it";
 const file = args.find((a, i) => !a.startsWith("--") && args[i - 1] !== "--model") ?? new URL("../fixtures/eval-comments.json", import.meta.url);
-const { reel_title: title = null, faq = null, comments } = JSON.parse(readFileSync(file, "utf8"));
+const { reel_title: title = null, faq = null, script = null, comments } = JSON.parse(readFileSync(file, "utf8"));
 const apiKey = process.env.GEMINI_API_KEY;
 
 const kindOf = (c) => (c.kind === "spam" ? null : c.wants_link ? "dm_sent" : c.kind === "question" ? "question" : "other");
@@ -24,9 +24,9 @@ const rows = [];
 for (const c of comments) {
   const kind = kindOf(c);
   if (!kind) continue;
-  const r = await generateReply(apiKey, model, { kind, comment: c.text, reelTitle: title, faq }, recent.slice(-20).reverse());
+  const r = await generateReply(apiKey, model, { kind, comment: c.text, reelTitle: title, faq, script }, recent.slice(-20).reverse());
   // The Worker skips (doesn't post) a reply that fails this final check.
-  const valid = validateReply(r.text, recent.slice(-20)).ok;
+  const valid = validateReply(r.text, recent.slice(-20), kind).ok;
   rows.push({ comment: c.text, kind: c.kind, replyKind: kind, reply: r.text, source: r.source, reason: r.reason, valid });
   recent.push(r.text);
   if (apiKey) await new Promise((res) => setTimeout(res, 2100));
