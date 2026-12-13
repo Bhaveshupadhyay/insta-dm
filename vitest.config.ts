@@ -17,6 +17,8 @@ export default defineConfig(async () => {
             // wrangler.jsonc ships with DMs off; the DM path is still tested.
             DMS_ENABLED: "true",
             LIKES_ENABLED: "true",
+            // wrangler.jsonc ships live; tests opt into live mode case by case.
+            DRY_RUN: "true",
             // Tests are written against graph.instagram.com; facebook-host tests set it themselves.
             IG_GRAPH_HOST: "",
             FB_APP_ID: "",
