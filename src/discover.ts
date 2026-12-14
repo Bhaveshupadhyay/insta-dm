@@ -8,7 +8,13 @@
  *   - no DM (empty dm_template): nobody is DM'd until you set a link with
  *     POST /admin/reels {media_id, keywords, dm_template};
  *   - its caption as the script at once, then Gemini watches the video and
- *     replaces it. If that fails, the next runs try again for a day.
+ *     replaces it (script_source "video"). Instagram gives no media_url for
+ *     Reels with copyrighted audio: for those our yt-dlp service
+ *     (DOWNLOADER_URL) downloads the video for Gemini, and if it can't,
+ *     Supadata transcribes the Reel from its URL (script_source "transcript").
+ *     A temporary failure is tried again for a day; a final one (no speech,
+ *     no SUPADATA_API_KEY) marks the Reel "caption_only" and alerts you once
+ *     to set the script yourself.
  * A script you set yourself (script_source "manual") is never overwritten.
  *
  * The sweep that runs right after picks up comments made before the Reel was
@@ -17,8 +23,10 @@
 import { notify } from "./alerts";
 import { EXPIRE_AFTER_MS } from "./consumer";
 import { listRecentMedia, parseIgTime, type IgMedia } from "./instagram";
+import { downloaderOn, fetchFromDownloader } from "./downloader";
 import { log } from "./log";
 import { HOUR_MS } from "./ratelimit";
+import { supadataScript } from "./supadata";
 import { captionScript, downloadVideo, transcribeVideo } from "./transcribe";
 import type { Env, ReelRow } from "./types";
 import { resetReelCache } from "./webhook";
@@ -92,35 +100,101 @@ export async function discoverReels(
   if (out.added.length) resetReelCache();
 
   // 2. Write the script from the video, for Reels that only have their caption.
-  if (!env.GEMINI_API_KEY) return out;
-  const due = reels.filter((m) => {
+  //    With media_url: Gemini watches the video. Without (copyrighted audio):
+  //    see scriptWithoutMediaUrl.
+  //    A Reel with a video needs Gemini; one without goes to the downloader or
+  //    Supadata, or gives up at once when neither is set up.
+  const due: IgMedia[] = [];
+  for (const m of reels) {
     const r = known.get(m.id)!;
-    return r.script_source === "caption" && r.created_at > now - VIDEO_RETRY_MS;
-  });
+    if (r.script_source !== "caption") continue;
+    if (r.created_at > now - VIDEO_RETRY_MS) {
+      if (!m.media_url || env.GEMINI_API_KEY) due.push(m);
+    } else if (!m.media_url) {
+      // tried for a day without luck (e.g. the downloader kept failing): stop, and tell you once
+      await giveUp(env, m, "retried_for_a_day");
+    }
+  }
   let attempts = 0;
   for (const m of due) {
-    // A Reel with no downloadable video (e.g. licensed music) keeps its
-    // caption script and doesn't use up one of this run's attempts.
-    if (!m.media_url) {
-      out.failed.push({ media_id: m.id, error: "no_media_url" });
-      continue;
+    // A Reel with nothing to fetch (no video, no way to get one) fails at once
+    // and doesn't use up one of this run's attempts.
+    const fetches = Boolean(m.media_url) || Boolean(m.permalink && ((downloaderOn(env) && env.GEMINI_API_KEY) || env.SUPADATA_API_KEY));
+    if (fetches && attempts++ >= TRANSCRIBE_PER_RUN) break;
+    let res: ScriptResult;
+    if (m.media_url && env.GEMINI_API_KEY) {
+      const video = await downloadVideo(m.media_url, fetchImpl);
+      const r = video.ok ? await transcribeVideo(env.GEMINI_API_KEY, env.GEMINI_VIDEO_MODEL, video, m.caption ?? null, fetchImpl) : video;
+      res = r.ok ? { ...r, source: "video" } : { ...r, final: false };
+    } else {
+      res = await scriptWithoutMediaUrl(env, m, known.get(m.id)!.created_at, now, fetchImpl);
     }
-    if (attempts++ >= TRANSCRIBE_PER_RUN) break;
-    const video = await downloadVideo(m.media_url, fetchImpl);
-    const res = video.ok
-      ? await transcribeVideo(env.GEMINI_API_KEY, env.GEMINI_VIDEO_MODEL, video, m.caption ?? null, fetchImpl)
-      : video;
     if (!res.ok) {
       out.failed.push({ media_id: m.id, error: res.error });
+      if (res.final) await giveUp(env, m, res.error);
       continue;
     }
     // Only replace a caption script: you may have set one yourself meanwhile.
-    const saved = await env.DB.prepare("UPDATE reels SET script = ?, script_source = 'video' WHERE media_id = ? AND script_source = 'caption'")
-      .bind(res.script, m.id)
+    const saved = await env.DB.prepare("UPDATE reels SET script = ?, script_source = ? WHERE media_id = ? AND script_source = 'caption'")
+      .bind(res.script, res.source, m.id)
       .run();
     if (saved.meta.changes > 0) out.transcribed.push(m.id);
   }
 
   log("info", "discover.done", { ...out, failed: out.failed.length ? out.failed : undefined });
   return out;
+}
+
+type ScriptResult = { ok: true; script: string; source: string } | { ok: false; error: string; final: boolean };
+
+/**
+ * A Reel Instagram gives no media_url for. First our downloader fetches the
+ * video for Gemini. If it can't, Supadata transcribes the spoken words. While
+ * the downloader's failure is temporary (server down, cookies expired) the
+ * Reel waits for it, for half the retry window, before settling for Supadata.
+ */
+async function scriptWithoutMediaUrl(env: Env, m: IgMedia, createdAt: number, now: number, fetchImpl: typeof fetch): Promise<ScriptResult> {
+  const caption = m.caption ?? null;
+  let downloaderFailure: { error: string; final: boolean } | null = null;
+
+  if (downloaderOn(env) && env.GEMINI_API_KEY && m.permalink) {
+    const video = await fetchFromDownloader(env, m.permalink, fetchImpl);
+    if (video.ok) {
+      const r = await transcribeVideo(env.GEMINI_API_KEY, env.GEMINI_VIDEO_MODEL, video, caption, fetchImpl);
+      return r.ok ? { ...r, source: "video" } : { ...r, final: false };
+    }
+    if (video.error === "login_required") {
+      await notify(
+        env,
+        "downloader.login_required",
+        "The video downloader needs a fresh Instagram login: export the spare account's cookies to secrets/cookies.txt on the VPS.",
+        { media_id: m.id },
+        { level: "error", cooldownS: 24 * 60 * 60 },
+      );
+    }
+    downloaderFailure = { error: `downloader_${video.error}`, final: !video.retryable };
+    if (video.retryable && createdAt > now - VIDEO_RETRY_MS / 2) return { ok: false, ...downloaderFailure };
+  }
+
+  if (env.SUPADATA_API_KEY && m.permalink) {
+    const r = await supadataScript(env.SUPADATA_API_KEY, m.permalink, caption, fetchImpl);
+    return r.ok ? { ...r, source: "transcript" } : r;
+  }
+  if (downloaderFailure) return { ok: false, ...downloaderFailure };
+  return { ok: false, error: env.SUPADATA_API_KEY ? "no_media_url_or_permalink" : "no_media_url", final: true };
+}
+
+/** Stop trying a Reel's video: keep its caption script and tell the owner once. */
+async function giveUp(env: Env, m: IgMedia, error: string) {
+  const { meta } = await env.DB.prepare("UPDATE reels SET script_source = 'caption_only' WHERE media_id = ? AND script_source = 'caption'")
+    .bind(m.id)
+    .run();
+  if (!meta.changes) return;
+  await notify(
+    env,
+    "discover.script_unavailable",
+    `Couldn't get the script of ${m.permalink ?? m.id} (${error}); replies use its caption. Set it yourself: node scripts/push-script.mjs <script.md> ${m.id}`,
+    { media_id: m.id, error },
+    "info",
+  );
 }

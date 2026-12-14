@@ -2,6 +2,8 @@ import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sweep } from "../src/cron";
 import { discoverReels, titleFrom, VIDEO_RETRY_MS } from "../src/discover";
+import { fetchFromDownloader } from "../src/downloader";
+import { supadataScript } from "../src/supadata";
 import { captionScript, downloadVideo, MAX_VIDEO_BYTES, transcribeVideo } from "../src/transcribe";
 import type { CommentMessage, Env, ReelRow } from "../src/types";
 import { resetDb } from "./helpers";
@@ -105,11 +107,64 @@ describe("discoverReels", () => {
     expect((await discoverReels(gem(), "tok", now + VIDEO_RETRY_MS + HOUR)).transcribed).toEqual([]);
   });
 
-  it("says so when Instagram gives no media_url (copyrighted audio)", async () => {
+  it("without media_url (copyrighted audio) and no Supadata key, keeps the caption and alerts once", async () => {
     fakeWorld([reel("r-1", { media_url: undefined })]);
+    const notify = vi.spyOn(console, "log");
     expect((await discoverReels(gem(), "tok", Date.now())).failed).toEqual([{ media_id: "r-1", error: "no_media_url" }]);
-    expect((await reelRow("r-1"))!.script_source).toBe("caption");
+    expect((await reelRow("r-1"))!.script_source).toBe("caption_only");
+    expect(notify.mock.calls.filter((c) => String(c[0]).includes("discover.script_unavailable"))).toHaveLength(1);
+    // not tried again
+    expect(await discoverReels(gem(), "tok", Date.now() + HOUR)).toEqual({ added: [], transcribed: [], failed: [] });
   });
+
+  it("without media_url, transcribes the Reel from its URL with Supadata", async () => {
+    const { spy } = fakeWorld([reel("r-1", { media_url: undefined })]);
+    const base = spy.getMockImplementation()!;
+    let asked = "";
+    spy.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.startsWith("https://api.supadata.ai/v1/transcript?")) {
+        asked = url;
+        expect(new Headers(init?.headers).get("x-api-key")).toBe("sd-key");
+        return Response.json({ content: "40 dost bulaye, aaya ek bhi nahi", lang: "hi" });
+      }
+      return base(input, init);
+    });
+    const out = await discoverReels(gem({ SUPADATA_API_KEY: "sd-key" }), "tok", Date.now());
+    expect(out.transcribed).toEqual(["r-1"]);
+    expect(new URL(asked).searchParams.get("url")).toBe("https://www.instagram.com/reel/r-1/");
+    expect(await reelRow("r-1")).toMatchObject({
+      script: "Voiceover: 40 dost bulaye, aaya ek bhi nahi\n\nCaption: Caption of r-1\n\nUs dost ko tag karo",
+      script_source: "transcript",
+    });
+  });
+
+  it("works with only a Supadata key, and leaves Reels with a video to Gemini", async () => {
+    const { spy } = fakeWorld([reel("r-vid"), reel("r-music", { media_url: undefined })]);
+    const base = spy.getMockImplementation()!;
+    spy.mockImplementation(async (input, init) =>
+      String(input).startsWith("https://api.supadata.ai/") ? Response.json({ content: "hello" }) : base(input, init),
+    );
+    const out = await discoverReels({ ...env, SUPADATA_API_KEY: "sd-key" } as Env, "tok", Date.now());
+    expect(out.transcribed).toEqual(["r-music"]);
+    expect((await reelRow("r-vid"))!.script_source).toBe("caption");
+  });
+
+  it("tries Supadata again next run after a temporary failure, but not after a final one", async () => {
+    const { spy } = fakeWorld([reel("r-busy", { media_url: undefined }), reel("r-mute", { media_url: undefined })]);
+    const base = spy.getMockImplementation()!;
+    spy.mockImplementation(async (input, init) => {
+      const url = decodeURIComponent(String(input));
+      if (url.includes("api.supadata.ai") && url.includes("r-busy")) return new Response("{}", { status: 429 });
+      if (url.includes("api.supadata.ai") && url.includes("r-mute")) return Response.json({ error: "transcript-unavailable" }, { status: 206 });
+      return base(input, init);
+    });
+    const out = await discoverReels(gem({ SUPADATA_API_KEY: "sd-key" }), "tok", Date.now());
+    expect(out.failed.map((f) => f.media_id)).toEqual(["r-busy", "r-mute"]);
+    expect((await reelRow("r-busy"))!.script_source).toBe("caption");
+    expect((await reelRow("r-mute"))!.script_source).toBe("caption_only");
+  });
+
 
   it("only adds Reels without a Gemini key", async () => {
     const { spy } = fakeWorld([reel("r-1")]);
@@ -140,6 +195,160 @@ describe("discoverReels", () => {
     const out = await p;
     expect(out.transcribed).toEqual(["r-c"]);
     expect(out.failed.map((f) => f.media_id).sort()).toEqual(["r-a", "r-b"]);
+  });
+});
+
+const DL = "https://dl.example";
+const dlEnv = (over: Partial<Env> = {}) => gem({ DOWNLOADER_URL: `${DL}/`, DOWNLOADER_TOKEN: "dl-token", ...over });
+
+/** fakeWorld plus the downloader (`answer` per Reel URL) and Supadata. */
+function withDownloader(media: unknown[], answer: (reelUrl: string) => Response) {
+  const world = fakeWorld(media);
+  const base = world.spy.getMockImplementation()!;
+  const asked: Array<{ url: string; headers: Headers }> = [];
+  const supadata: string[] = [];
+  world.spy.mockImplementation(async (input, init) => {
+    const url = String(input);
+    if (url === `${DL}/v1/fetch`) {
+      const reelUrl = JSON.parse(String(init?.body)).url as string;
+      asked.push({ url: reelUrl, headers: new Headers(init?.headers) });
+      return answer(reelUrl);
+    }
+    if (url.startsWith("https://api.supadata.ai/")) return supadata.push(url), Response.json({ content: "sirf awaaz" });
+    return base(input, init);
+  });
+  return { ...world, asked, supadata };
+}
+const mp4 = () => new Response(new Uint8Array(500), { headers: { "content-type": "video/mp4", "content-length": "500" } });
+const dlError = (status: number, error: string, retryable: boolean) => Response.json({ error, retryable, detail: "" }, { status });
+
+describe("discoverReels with the downloader", () => {
+  it("downloads a Reel without media_url and lets Gemini watch it", async () => {
+    const { asked, supadata, deleted } = withDownloader([reel("r-1", { media_url: undefined })], mp4);
+    const p = discoverReels(dlEnv({ SUPADATA_API_KEY: "sd-key", DOWNLOADER_ACCESS_ID: "id", DOWNLOADER_ACCESS_SECRET: "sec" }), "tok", Date.now());
+    await vi.runAllTimersAsync();
+    expect((await p).transcribed).toEqual(["r-1"]);
+    expect(asked).toHaveLength(1);
+    expect(asked[0].url).toBe("https://www.instagram.com/reel/r-1/");
+    expect(asked[0].headers.get("authorization")).toBe("Bearer dl-token");
+    expect(asked[0].headers.get("cf-access-client-id")).toBe("id");
+    expect(asked[0].headers.get("cf-access-client-secret")).toBe("sec");
+    expect(supadata).toEqual([]);
+    expect(deleted).toEqual(["files/abc"]);
+    expect((await reelRow("r-1"))!).toMatchObject({ script_source: "video" });
+  });
+
+  it("falls back to Supadata at once when the downloader says the Reel is gone", async () => {
+    const { supadata } = withDownloader([reel("r-1", { media_url: undefined })], () => dlError(404, "not_found", false));
+    expect((await discoverReels(dlEnv({ SUPADATA_API_KEY: "sd-key" }), "tok", Date.now())).transcribed).toEqual(["r-1"]);
+    expect(supadata).toHaveLength(1);
+    expect((await reelRow("r-1"))!.script_source).toBe("transcript");
+  });
+
+  it("waits for a downloader that is down, then settles for Supadata after 12 hours", async () => {
+    const now = Date.now();
+    const { asked, supadata } = withDownloader([reel("r-1", { media_url: undefined })], () => new Response("<html>502</html>", { status: 502 }));
+    const first = await discoverReels(dlEnv({ SUPADATA_API_KEY: "sd-key" }), "tok", now);
+    expect(first.failed).toEqual([{ media_id: "r-1", error: "downloader_http_502" }]);
+    expect(supadata).toEqual([]);
+    expect((await reelRow("r-1"))!.script_source).toBe("caption");
+
+    const later = await discoverReels(dlEnv({ SUPADATA_API_KEY: "sd-key" }), "tok", now + VIDEO_RETRY_MS / 2 + HOUR);
+    expect(later.transcribed).toEqual(["r-1"]);
+    expect(asked).toHaveLength(2);
+    expect(supadata).toHaveLength(1);
+  });
+
+  it("without Supadata, keeps retrying a temporary failure and gives up on a final one", async () => {
+    withDownloader([reel("r-busy", { media_url: undefined }), reel("r-big", { media_url: undefined })], (u) =>
+      u.includes("r-busy") ? dlError(429, "rate_limited", true) : dlError(413, "too_large", false),
+    );
+    const out = await discoverReels(dlEnv(), "tok", Date.now());
+    expect(out.failed).toEqual([
+      { media_id: "r-busy", error: "downloader_rate_limited" },
+      { media_id: "r-big", error: "downloader_too_large" },
+    ]);
+    expect((await reelRow("r-busy"))!.script_source).toBe("caption");
+    expect((await reelRow("r-big"))!.script_source).toBe("caption_only");
+  });
+
+  it("gives up after a day of temporary failures, and tells you once", async () => {
+    const now = Date.now();
+    withDownloader([reel("r-1", { media_url: undefined })], () => dlError(503, "busy", true));
+    await discoverReels(dlEnv(), "tok", now);
+    expect((await reelRow("r-1"))!.script_source).toBe("caption");
+    const logs = vi.spyOn(console, "log");
+    const late = await discoverReels(dlEnv(), "tok", now + VIDEO_RETRY_MS + HOUR);
+    expect(late.failed).toEqual([]);
+    expect((await reelRow("r-1"))!.script_source).toBe("caption_only");
+    await discoverReels(dlEnv(), "tok", now + VIDEO_RETRY_MS + 2 * HOUR);
+    expect(logs.mock.calls.filter((c) => String(c[0]).includes("discover.script_unavailable"))).toHaveLength(1);
+  });
+
+  it("without any provider key, a Reel without media_url still ends as caption_only", async () => {
+    fakeWorld([reel("r-1", { media_url: undefined })]);
+    await discoverReels(env, "tok", Date.now());
+    expect((await reelRow("r-1"))!.script_source).toBe("caption_only");
+  });
+
+  it("alerts when the downloader needs a fresh login", async () => {
+    withDownloader([reel("r-1", { media_url: undefined })], () => dlError(503, "login_required", true));
+    const logs = vi.spyOn(console, "error");
+    await discoverReels(dlEnv(), "tok", Date.now());
+    expect(logs.mock.calls.filter((c) => String(c[0]).includes("downloader.login_required"))).toHaveLength(1);
+  });
+
+  it("isn't used without a Gemini key, or for Reels that have a media_url", async () => {
+    const { asked } = withDownloader([reel("r-vid"), reel("r-music", { media_url: undefined })], mp4);
+    const p = discoverReels(dlEnv(), "tok", Date.now());
+    await vi.runAllTimersAsync();
+    expect((await p).transcribed).toEqual(["r-vid", "r-music"]);
+    expect(asked.map((a) => a.url)).toEqual(["https://www.instagram.com/reel/r-music/"]);
+    await resetDb();
+    await discoverReels(dlEnv({ GEMINI_API_KEY: undefined, SUPADATA_API_KEY: "sd-key" }), "tok", Date.now());
+    expect(asked).toHaveLength(1);
+  });
+});
+
+describe("fetchFromDownloader", () => {
+  const e = { DOWNLOADER_URL: DL, DOWNLOADER_TOKEN: "t" } as Env;
+  const call = (res: Response | Error) =>
+    fetchFromDownloader(e, "https://www.instagram.com/reel/x/", async () => {
+      if (res instanceof Error) throw res;
+      return res;
+    });
+
+  it("returns the video", async () => {
+    expect(await call(mp4())).toMatchObject({ ok: true, mime: "video/mp4" });
+  });
+
+  it("treats a JSON null error body like no body", async () => {
+    expect(await call(new Response("null", { status: 502, headers: { "content-type": "application/json" } }))).toEqual({ ok: false, error: "http_502", retryable: true });
+  });
+
+  it("still classifies the answer when its body can't be cancelled", async () => {
+    const broken = (type: string, length: string) => {
+      const body = new ReadableStream({ start: (c) => c.error(new Error("body failed")) });
+      return new Response(body, { headers: { "content-type": type, "content-length": length } });
+    };
+    expect(await call(broken("text/html", "5"))).toEqual({ ok: false, error: "not_video:text/html", retryable: true });
+    expect(await call(broken("video/mp4", String(MAX_VIDEO_BYTES + 1)))).toMatchObject({ ok: false, retryable: false });
+  });
+
+  it("refuses an answer that isn't a video, like Cloudflare Access's login page", async () => {
+    expect(await call(new Response("<html>", { headers: { "content-type": "text/html" } }))).toEqual({ ok: false, error: "not_video:text/html", retryable: true });
+  });
+
+  it("refuses a video too big for the Worker", async () => {
+    const big = new Response("x", { headers: { "content-type": "video/mp4", "content-length": String(MAX_VIDEO_BYTES + 1) } });
+    expect(await call(big)).toMatchObject({ ok: false, retryable: false });
+  });
+
+  it("reads the error code, and guesses from the status without one", async () => {
+    expect(await call(dlError(404, "not_found", false))).toEqual({ ok: false, error: "not_found", retryable: false });
+    expect(await call(new Response("bad gateway", { status: 502 }))).toEqual({ ok: false, error: "http_502", retryable: true });
+    expect(await call(new Response("no", { status: 403 }))).toEqual({ ok: false, error: "http_403", retryable: false });
+    expect(await call(new Error("boom"))).toMatchObject({ ok: false, retryable: true });
   });
 });
 
@@ -206,5 +415,41 @@ describe("transcribe", () => {
     const r = await transcribeVideo("k", "m", { bytes: new ArrayBuffer(10), mime: "video/mp4" }, null, fetch, noSleep);
     expect(r.ok).toBe(false);
     expect(deleted).toEqual(["files/abc"]);
+  });
+});
+
+describe("supadataScript", () => {
+  it("waits for a 202 job and joins chunked content", async () => {
+    const calls: string[] = [];
+    let polls = 0;
+    const f = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.includes("/transcript?")) return Response.json({ jobId: "job 1" }, { status: 202 });
+      return Response.json(++polls < 2 ? { status: "active" } : { status: "completed", content: [{ text: "ek" }, { text: " do " }] });
+    }) as typeof fetch;
+    const res = await supadataScript("k", "https://www.instagram.com/reel/x/", null, f, noSleep);
+    expect(res).toEqual({ ok: true, script: "Voiceover: ek do" });
+    expect(calls.at(-1)).toBe("https://api.supadata.ai/v1/transcript/job%201");
+  });
+
+  it("treats a failed job, 404 and empty speech as final, and 5xx or network errors as temporary", async () => {
+    const run = (r: () => Response | Promise<Response>) =>
+      supadataScript("k", "u", null, (async (input: RequestInfo | URL) =>
+        String(input).includes("/transcript?") ? r() : Response.json({ status: "failed", error: { message: "x" } })) as typeof fetch, noSleep);
+    expect(await run(() => Response.json({ jobId: "j" }, { status: 202 }))).toMatchObject({ ok: false, final: true });
+    expect(await run(() => new Response("{}", { status: 404 }))).toMatchObject({ ok: false, final: true });
+    expect(await run(() => Response.json({ content: "  " }))).toMatchObject({ ok: false, error: "supadata_no_speech", final: true });
+    expect(await run(() => new Response("{}", { status: 503 }))).toMatchObject({ ok: false, final: false });
+    expect(await run(() => Promise.reject(new TypeError("network")))).toMatchObject({ ok: false, final: false });
+  });
+
+  it("never starts a second paid job: a poll that fails or times out after a job is accepted is final", async () => {
+    const accepted = (poll: () => Response | Promise<Response>) =>
+      supadataScript("k", "u", null, (async (input: RequestInfo | URL) =>
+        String(input).includes("/transcript?") ? Response.json({ jobId: "j" }, { status: 202 }) : poll()) as typeof fetch, noSleep);
+    expect(await accepted(() => new Response("{}", { status: 503 }))).toMatchObject({ ok: false, error: "supadata_poll_503", final: true });
+    expect(await accepted(() => Promise.reject(new TypeError("network")))).toMatchObject({ ok: false, final: true });
+    expect(await accepted(() => Response.json({ status: "active" }))).toMatchObject({ ok: false, error: "supadata_job_timeout", final: true });
   });
 });

@@ -31,6 +31,15 @@ export interface Env {
   IG_USER_ID: string;
   /** Decides every DM. Without it, comments go to `review` and nobody is DM'd. */
   GEMINI_API_KEY?: string;
+  /** Optional: transcribes Reels Instagram gives no media_url for (copyrighted audio). */
+  SUPADATA_API_KEY?: string;
+  /** Optional: our yt-dlp service (video-downloader repo), e.g. https://dl.example.com. Downloads
+   *  Reels Instagram gives no media_url for, so Gemini can watch them. Needs DOWNLOADER_TOKEN. */
+  DOWNLOADER_URL?: string;
+  DOWNLOADER_TOKEN?: string;
+  /** Optional: Cloudflare Access service token in front of the downloader. */
+  DOWNLOADER_ACCESS_ID?: string;
+  DOWNLOADER_ACCESS_SECRET?: string;
   /** Optional: alerts and the daily summary go to this Slack incoming webhook. */
   SLACK_WEBHOOK_URL?: string;
   /** Optional: alerts and the daily summary go to this Telegram chat. */
@@ -80,7 +89,7 @@ export interface ReelRow {
   faq: string | null;
   /** What the Reel says (transcript or summary), for public replies. */
   script: string | null;
-  /** manual | video | caption */
+  /** manual | video | transcript | caption | caption_only */
   script_source: string | null;
   public_reply_rate: number;
   enabled: number;

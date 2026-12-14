@@ -69,6 +69,12 @@
   //   IG_APP_SECRET, WEBHOOK_VERIFY_TOKEN, IG_USER_ID
   //   GEMINI_API_KEY (required to DM: without it every comment goes to review,
   //   nobody is DM'd, and public replies use the fallback templates)
+  //   SUPADATA_API_KEY (optional: transcribes Reels with copyrighted audio, which
+  //   Instagram gives no media_url for; without it they keep their caption script)
+  //   DOWNLOADER_URL, DOWNLOADER_TOKEN (optional: our yt-dlp service, repo
+  //   video-downloader, downloads those Reels so Gemini can watch them; Supadata
+  //   is the fallback). DOWNLOADER_ACCESS_ID, DOWNLOADER_ACCESS_SECRET (optional:
+  //   Cloudflare Access service token in front of it)
   //   SLACK_WEBHOOK_URL (optional: alerts + daily summary to a Slack channel)
   //   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (optional: alerts + daily summary)
   //   ADMIN_TOKEN (bearer token for /admin/*; long and random)

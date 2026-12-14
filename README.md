@@ -109,6 +109,9 @@ Cron jobs ([src/cron.ts](src/cron.ts)). Cron only cleans up; it never sends a DM
 - A comment retried after a crash now reuses its own one-DM-per-user reservation, so it is no longer marked `duplicate_user`. `DM_PER_HOUR = "0"` now stops DMs (it used to fall back to 600).
 
 ```bash
+npx wrangler secret put SUPADATA_API_KEY     # optional: scripts of Reels with copyrighted audio
+npx wrangler secret put DOWNLOADER_URL       # optional: https://dl.<your-domain> (video-downloader repo)
+npx wrangler secret put DOWNLOADER_TOKEN     # optional: same value as the downloader's .env
 npx wrangler secret put SLACK_WEBHOOK_URL    # optional
 npx wrangler secret put TELEGRAM_BOT_TOKEN   # optional
 npx wrangler secret put TELEGRAM_CHAT_ID     # optional
@@ -142,7 +145,7 @@ Without `fb_token` comments are still judged, but marked `skipped`. A token Meta
 Instagram sends no webhook for a new post, so the hourly sweep looks first ([src/discover.ts](src/discover.ts)):
 
 1. It lists your latest posts and adds any Reel from the last 6.5 days that isn't in `reels` yet: **public replies on, no DMs** (no link is known yet), and the caption as its script.
-2. Gemini (`GEMINI_VIDEO_MODEL`, default `gemini-flash-latest`) watches the video through the Files API and writes the real script: the voiceover word for word, on-screen text, the story and its lesson ([src/transcribe.ts](src/transcribe.ts)). That takes about a minute; two Reels per run at most. If it fails, the next runs try again for a day. Instagram leaves out `media_url` for Reels with copyrighted audio; those keep the caption script unless you set one.
+2. Gemini (`GEMINI_VIDEO_MODEL`, default `gemini-flash-latest`) watches the video through the Files API and writes the real script: the voiceover word for word, on-screen text, the story and its lesson ([src/transcribe.ts](src/transcribe.ts)). That takes about a minute; two Reels per run at most. If it fails, the next runs try again for a day. Instagram leaves out `media_url` for Reels with copyrighted audio. For those, our own yt-dlp service on the VPS (the separate `video-downloader` repo; `DOWNLOADER_URL`, `DOWNLOADER_TOKEN`) downloads the Reel from its URL and Gemini watches it as above ([src/downloader.ts](src/downloader.ts)). If the downloader says the Reel is gone or too big, or it has been failing for 12 hours (server down, cookies expired: you get a `downloader.login_required` alert, at most once a day), [Supadata](https://supadata.ai) transcribes the Reel from its public URL (`SUPADATA_API_KEY`; spoken words only, saved as `Voiceover:` plus the caption, `script_source` `transcript`; 1 credit if the Reel has captions, else 2 credits per minute) ([src/supadata.ts](src/supadata.ts)). Once Supadata accepts a job it's paid for, so a poll that fails after that is final too. If there's no speech, the Reel is private, a day of tries got nothing, or neither the downloader nor `SUPADATA_API_KEY` is set, the Reel is marked `caption_only`, keeps its caption script, and you get one alert to push its script yourself.
 3. The same sweep then reads comments the Reel got before it was known.
 4. You get an alert (Telegram, if set up). To DM a link on that Reel, set it: `POST /admin/reels {"media_id": "...", "keywords": [...], "dm_template": "..."}`. Until then a link request gets a public reply like any other comment, and "Part 2 kab?" gets "working on it, coming soon".
 
