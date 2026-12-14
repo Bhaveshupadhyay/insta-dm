@@ -1,7 +1,7 @@
 import { createExecutionContext, createMessageBatch, env, getQueueResult } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
-import { isTagOnly, maybeQueueReply, replyDelaySeconds, replyKind } from "../src/replies";
+import { isTagOnly, maybeQueueReply, mentionsOthers, replyDelaySeconds, replyKind } from "../src/replies";
 import type { CommentMessage, Env, ReplyMessage } from "../src/types";
 import { FALLBACK_TEMPLATES, SPECIAL_TEMPLATES } from "../src/voice";
 import { addReel, commentRow, gemEnv, resetDb, stubFetch } from "./helpers";
@@ -98,9 +98,32 @@ describe("replyKind", () => {
     expect(replyKind("sent", "wants_link", text)).toBeNull();
   });
 
-  it.each(["@rahul_22 dekh", "email me at x", "nice", "#1 story", "❤️", undefined])("still replies to %j", (text) => {
+  it.each(["email me at x", "nice", "#1 story", "❤️", undefined])("still replies to %j", (text) => {
     expect(isTagOnly(text)).toBe(false);
-    expect(replyKind("skipped", "other", text)).toBe("other");
+    expect(replyKind("skipped", "other", text, "justmoodbites")).toBe("other");
+  });
+
+  it.each([
+    "@simra_masood1 phir kb ?😂😂",
+    "@rahul_22 dekh",
+    "Mere paas Mera Bhai jaisa dost hai @sajjad_badshah_75 love you jaanii 🫂☝🏻",
+    "@ella_berry_meows_ happy birthday bhai",
+    "@justmoodbites @friend.01 dekh",
+    "Part 2 kab? @Friend.",
+  ])("gives no reply to a comment that tags someone else: %j", (text) => {
+    expect(mentionsOthers(text, "justmoodbites")).toBe(true);
+    expect(replyKind("skipped", "other", text, "justmoodbites")).toBeNull();
+    expect(replyKind("skipped", "question", text, "justmoodbites")).toBeNull();
+    expect(replyKind("sent", "wants_link", text, "justmoodbites")).toBeNull();
+  });
+
+  it.each(["@justmoodbites 😢😢😢😢😢", "@JustMoodBites part 2 kab?", "Bhai @justmoodbites. mast story"])("still replies when the tag is our own account: %j", (text) => {
+    expect(mentionsOthers(text, "justmoodbites")).toBe(false);
+    expect(replyKind("skipped", "other", text, "justmoodbites")).toBe("other");
+  });
+
+  it("gives no reply to a comment that only tags our own account", () => {
+    expect(replyKind("skipped", "other", "@justmoodbites", "justmoodbites")).toBeNull();
   });
 });
 

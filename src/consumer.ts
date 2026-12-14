@@ -236,7 +236,7 @@ async function finish(p: Prepared, env: Env) {
     // ("Part 2?" gets the coming-soon reply).
     if ((cls.label === "wants_link" || cls.label === "review") && (!dmsEnabled(env) || !reel.dm_template.trim())) {
       const reason = dmsEnabled(env) ? "no_dm_offer" : "dms_off";
-      if (!(await maybeQueueReply(env, c.comment_id, replyKind("skipped", "other", c.text), reel.public_reply_rate, now))) {
+      if (!(await maybeQueueReply(env, c.comment_id, replyKind("skipped", "other", c.text, env.IG_USERNAME), reel.public_reply_rate, now))) {
         return retryUnqueuedReply(p, env);
       }
       await setDmStatus(env.DB, c.comment_id, "skipped", now, reason);
@@ -251,7 +251,7 @@ async function finish(p: Prepared, env: Env) {
       return msg.ack();
     }
     if (cls.label !== "wants_link") {
-      if (!(await maybeQueueReply(env, c.comment_id, replyKind("skipped", cls.label, c.text), reel.public_reply_rate, now))) {
+      if (!(await maybeQueueReply(env, c.comment_id, replyKind("skipped", cls.label, c.text, env.IG_USERNAME), reel.public_reply_rate, now))) {
         return retryUnqueuedReply(p, env);
       }
       await setDmStatus(env.DB, c.comment_id, "skipped", now, `label:${cls.label}`);

@@ -22,6 +22,8 @@ export interface Env {
   IG_API_VERSION: string;
   /** gemma-4-26b-a4b-it or gemma-4-31b-it */
   GEMMA_MODEL: string;
+  /** Our Instagram username, without @: comments tagging it still get a reply. */
+  IG_USERNAME?: string;
   /**
    * Comma-separated model ids tried in order when GEMMA_MODEL is overloaded
    * or times out, e.g. "gemini-3.5-flash-lite,gemini-3.1-flash-lite".
