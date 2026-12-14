@@ -11,6 +11,7 @@
  */
 import { EXPIRE_AFTER_MS } from "./consumer";
 import { buildSummary } from "./cron";
+import { MAX_SCRIPT_CHARS } from "./generate";
 import { PAUSED_KEY } from "./instagram";
 import { log } from "./log";
 import { dmBudgetLeft, HOUR_MS } from "./ratelimit";
@@ -133,6 +134,9 @@ function reelOut(r: ReelRow) {
     keywords: safeParse(r.keywords, []),
     dm_template: r.dm_template,
     faq: r.faq ? safeParse(r.faq, r.faq) : null,
+    script: r.script ?? null,
+    script_source: r.script_source ?? null,
+    dm_enabled: Boolean(r.dm_template?.trim()),
     public_reply_rate: r.public_reply_rate,
     enabled: Boolean(r.enabled),
     created_at: r.created_at,
@@ -180,6 +184,15 @@ async function upsertReel(env: Env, b: Record<string, unknown>) {
   if (b.faq !== undefined) {
     faq = b.faq === null ? null : typeof b.faq === "string" ? b.faq : JSON.stringify(b.faq);
   }
+  let script: string | null | undefined;
+  if (b.script !== undefined) {
+    if (b.script !== null && typeof b.script !== "string") throw new HttpError(400, "script must be a string or null");
+    const t = typeof b.script === "string" ? b.script.trim() : "";
+    if (t.length > MAX_SCRIPT_CHARS) {
+      throw new HttpError(400, `script must be at most ${MAX_SCRIPT_CHARS} characters (got ${t.length}); send a summary instead`);
+    }
+    script = t || null;
+  }
   let rate: number | undefined;
   if (b.public_reply_rate !== undefined) {
     if (typeof b.public_reply_rate !== "number" || b.public_reply_rate < 0 || b.public_reply_rate > 1) {
@@ -199,18 +212,20 @@ async function upsertReel(env: Env, b: Record<string, unknown>) {
     keywords: keywords ?? existing!.keywords,
     dm_template: dmTemplate ?? existing!.dm_template,
     faq: faq !== undefined ? faq : (existing?.faq ?? null),
+    script: script !== undefined ? script : (existing?.script ?? null),
+    script_source: script !== undefined ? (script ? "manual" : null) : (existing?.script_source ?? null),
     public_reply_rate: rate ?? existing?.public_reply_rate ?? 1,
     enabled: b.enabled !== undefined ? (b.enabled ? 1 : 0) : (existing?.enabled ?? 1),
   };
   const saved = await env.DB.prepare(
-    `INSERT INTO reels (media_id, title, keywords, dm_template, faq, public_reply_rate, enabled, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO reels (media_id, title, keywords, dm_template, faq, script, script_source, public_reply_rate, enabled, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(media_id) DO UPDATE SET
        title = excluded.title, keywords = excluded.keywords, dm_template = excluded.dm_template,
-       faq = excluded.faq, public_reply_rate = excluded.public_reply_rate, enabled = excluded.enabled
+       faq = excluded.faq, script = excluded.script, script_source = excluded.script_source, public_reply_rate = excluded.public_reply_rate, enabled = excluded.enabled
      RETURNING *`,
   )
-    .bind(mediaId, row.title, row.keywords, row.dm_template, row.faq, row.public_reply_rate, row.enabled, Date.now())
+    .bind(mediaId, row.title, row.keywords, row.dm_template, row.faq, row.script, row.script_source, row.public_reply_rate, row.enabled, Date.now())
     .first<ReelRow>();
   resetReelCache();
   log("info", "admin.reel_saved", { media_id: mediaId, created: !existing });

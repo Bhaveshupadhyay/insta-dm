@@ -14,12 +14,16 @@ export default defineConfig(async () => {
             WEBHOOK_VERIFY_TOKEN: "test-verify-token",
             IG_USER_ID: "17840000000000000",
             ADMIN_TOKEN: "test-admin-token",
+            // wrangler.jsonc ships with DMs off; the DM path is still tested.
+            DMS_ENABLED: "true",
             // .dev.vars may hold real keys for `wrangler dev` and the eval
-            // scripts; tests must never call Gemini or Telegram for real.
+            // scripts; tests must never call Gemini, Telegram or Slack for real.
             // Tests that need a key set it themselves and mock fetch.
             GEMINI_API_KEY: "",
+            SUPADATA_API_KEY: "",
             TELEGRAM_BOT_TOKEN: "",
             TELEGRAM_CHAT_ID: "",
+            SLACK_WEBHOOK_URL: "",
           },
         },
       }),

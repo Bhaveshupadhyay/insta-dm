@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyIgError, parseUsagePct } from "../src/instagram";
+import { classifyIgError, graphHost, isRefreshableIgToken, parseUsagePct } from "../src/instagram";
 
 describe("classifyIgError", () => {
   it.each([
@@ -33,5 +33,15 @@ describe("parseUsagePct", () => {
   });
   it("returns undefined without headers", () => {
     expect(parseUsagePct(new Headers())).toBeUndefined();
+  });
+});
+
+describe("graphHost", () => {
+  it("sends Unified/Facebook-login tokens to graph.facebook.com and Instagram-login ones to graph.instagram.com", () => {
+    expect(graphHost("EAAfxyz")).toBe("https://graph.facebook.com");
+    expect(graphHost("IGAAxyz")).toBe("https://graph.instagram.com");
+    expect(graphHost(null)).toBe("https://graph.instagram.com");
+    expect(isRefreshableIgToken("EAAfxyz")).toBe(false);
+    expect(isRefreshableIgToken("IGAAxyz")).toBe(true);
   });
 });

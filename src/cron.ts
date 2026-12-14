@@ -8,7 +8,9 @@ import {
   PAUSED_KEY,
   refreshAccessToken,
   saveTokenRecord,
+  isRefreshableIgToken,
 } from "./instagram";
+import { discoverReels } from "./discover";
 import { log } from "./log";
 import { dmBudgetLeft, HOUR_MS } from "./ratelimit";
 import type { CommentMessage, Env } from "./types";
@@ -130,6 +132,13 @@ export async function sweep(env: Env, now: number) {
     return { queued: 0 };
   }
 
+  // New Reels first, so this same sweep picks up their early comments.
+  try {
+    await discoverReels(env, token, now);
+  } catch (err) {
+    log("error", "discover.failed", { error: String(err) });
+  }
+
   let queued = 0;
   for (const mediaId of await enabledReelIds(env.DB)) {
     let cursor: string | null = mediaId;
@@ -188,6 +197,12 @@ export async function refreshTokenIfDue(env: Env, now: number) {
     return { refreshed: false };
   }
   if (rec.expires_at && rec.expires_at - now > REFRESH_WHEN_DAYS_LEFT * DAY) {
+    return { refreshed: false };
+  }
+  // A Unified-login / Facebook-login token ("EAA…"): ig_refresh_token rejects it,
+  // which would pause sending. Meta issues these long-lived; replace it by hand.
+  if (!isRefreshableIgToken(rec.access_token)) {
+    log("info", "cron.token_refresh_skipped", { reason: "facebook_token" });
     return { refreshed: false };
   }
   const res = await refreshAccessToken(rec.access_token);

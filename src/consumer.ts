@@ -14,13 +14,15 @@ import { getAccessToken, PAUSED_KEY, sendPrivateReply, type IgResult } from "./i
 import { log } from "./log";
 import { maybeQueueReply, replyKind } from "./replies";
 import { backoffDelay, budgetRetryDelay, dmBudgetLeft, noteUsage, rateLimitDelay } from "./ratelimit";
-import { isDryRun, type CommentMessage, type Env, type ReelRow } from "./types";
+import { dmsEnabled, isDryRun, type CommentMessage, type Env, type ReelRow } from "./types";
 
 /** Private replies are allowed for 7 days; stop at 6.5 for a safety margin. */
 export const EXPIRE_AFTER_MS = 6.5 * 24 * 60 * 60 * 1000;
 
 const CLAIM_RETRY_DELAY_S = 30;
 const PAUSED_RETRY_DELAY_S = 900;
+/** Repeated alerts of one kind (rate limits, API failures) reach Slack/Telegram at most once per this. */
+const ALERT_COOLDOWN_S = 30 * 60;
 
 /**
  * A comment whose Decisions call failed for a temporary reason (429, 5xx,
@@ -173,6 +175,15 @@ async function classifyUnclear(ready: Prepared[], env: Env) {
     );
     if (!outcome.ok) {
       log("warn", "decisions.failed", { media_id: mediaId, comments: group.length, status: outcome.status, error: outcome.error });
+      await notify(
+        env,
+        outcome.status === 429 ? "decisions.rate_limited" : "decisions.failed",
+        outcome.status === 429
+          ? `Gemini Decisions API is rate limiting (429). Comments are being retried, then sent to review.`
+          : `Gemini Decisions API failed (${outcome.status ?? "network error"}): ${outcome.error.slice(0, 300)}`,
+        { media_id: mediaId, comments: group.length, status: outcome.status },
+        { cooldownS: ALERT_COOLDOWN_S },
+      );
     }
     const retryIn =
       !outcome.ok && isTransientDecisionsError(outcome.status) ? decisionsRetryDelay(outcome.error) : undefined;
@@ -207,6 +218,17 @@ async function finish(p: Prepared, env: Env) {
   try {
     await setLabel(env.DB, c.comment_id, cls, now);
 
+    // DMs off (DMS_ENABLED), or a Reel found by itself with no link set yet:
+    // a link request, sure or not, gets a public reply like any other comment
+    // ("Part 2?" gets the coming-soon reply).
+    if ((cls.label === "wants_link" || cls.label === "review") && (!dmsEnabled(env) || !reel.dm_template.trim())) {
+      const reason = dmsEnabled(env) ? "no_dm_offer" : "dms_off";
+      await setDmStatus(env.DB, c.comment_id, "skipped", now, reason);
+      log("info", "consumer.skipped", { comment_id: c.comment_id, reason, label: cls.label });
+      await maybeQueueReply(env, c.comment_id, replyKind("skipped", "other", c.text), reel.public_reply_rate, now);
+      return msg.ack();
+    }
+
     // Only confident link requests get a DM
     if (cls.label === "review") {
       await setDmStatus(env.DB, c.comment_id, "review", now);
@@ -216,7 +238,7 @@ async function finish(p: Prepared, env: Env) {
     if (cls.label !== "wants_link") {
       await setDmStatus(env.DB, c.comment_id, "skipped", now, `label:${cls.label}`);
       log("info", "consumer.skipped", { comment_id: c.comment_id, reason: cls.label, source: cls.source });
-      await maybeQueueReply(env, c.comment_id, replyKind("skipped", cls.label), reel.public_reply_rate, now);
+      await maybeQueueReply(env, c.comment_id, replyKind("skipped", cls.label, c.text), reel.public_reply_rate, now);
       return msg.ack();
     }
 
@@ -301,6 +323,15 @@ async function finish(p: Prepared, env: Env) {
         await release(`${res.outcome}:${res.code ?? res.status}`);
         const delay = rateLimitDelay();
         log("warn", "consumer.ig_rate_limited", { ...fields, retry_in_s: delay });
+        await notify(
+          env,
+          `consumer.ig_${res.outcome}`,
+          res.outcome === "spam_blocked"
+            ? `Instagram flagged a DM as spam (code ${res.code ?? res.status}). DMs are backing off and retrying.`
+            : `Instagram is rate limiting DMs (code ${res.code ?? res.status}). Retrying in about ${Math.round(delay / 60)} min.`,
+          fields,
+          { cooldownS: ALERT_COOLDOWN_S },
+        );
         return msg.retry({ delaySeconds: delay });
       }
       case "transient": {

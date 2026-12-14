@@ -7,10 +7,14 @@ export interface Env {
 
   // vars
   DRY_RUN: string;
+  /** "true" sends link DMs; anything else means public replies only. */
+  DMS_ENABLED?: string;
   DM_PER_HOUR: string;
   IG_API_VERSION: string;
   /** gemma-4-26b-a4b-it or gemma-4-31b-it */
   GEMMA_MODEL: string;
+  /** Watches new Reels to write their script, e.g. gemini-flash-latest. */
+  GEMINI_VIDEO_MODEL: string;
 
   // secrets
   IG_APP_SECRET: string;
@@ -18,6 +22,17 @@ export interface Env {
   IG_USER_ID: string;
   /** Decides every DM. Without it, comments go to `review` and nobody is DM'd. */
   GEMINI_API_KEY?: string;
+  /** Optional: transcribes Reels Instagram gives no media_url for (copyrighted audio). */
+  SUPADATA_API_KEY?: string;
+  /** Optional: our yt-dlp service (video-downloader repo), e.g. https://dl.example.com. Downloads
+   *  Reels Instagram gives no media_url for, so Gemini can watch them. Needs DOWNLOADER_TOKEN. */
+  DOWNLOADER_URL?: string;
+  DOWNLOADER_TOKEN?: string;
+  /** Optional: Cloudflare Access service token in front of the downloader. */
+  DOWNLOADER_ACCESS_ID?: string;
+  DOWNLOADER_ACCESS_SECRET?: string;
+  /** Optional: alerts and the daily summary go to this Slack incoming webhook. */
+  SLACK_WEBHOOK_URL?: string;
   /** Optional: alerts and the daily summary go to this Telegram chat. */
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_CHAT_ID?: string;
@@ -61,6 +76,10 @@ export interface ReelRow {
   keywords: string;
   dm_template: string;
   faq: string | null;
+  /** What the Reel says (transcript or summary), for public replies. */
+  script: string | null;
+  /** manual | video | transcript | caption | caption_only */
+  script_source: string | null;
   public_reply_rate: number;
   enabled: number;
   created_at: number;
@@ -86,3 +105,5 @@ export interface IgWebhookPayload {
 }
 
 export const isDryRun = (env: Env) => env.DRY_RUN !== "false";
+/** DMs are off unless DMS_ENABLED is "true": every comment gets a public reply only. */
+export const dmsEnabled = (env: Env) => env.DMS_ENABLED === "true";

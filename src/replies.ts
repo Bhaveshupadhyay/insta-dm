@@ -18,14 +18,24 @@ interface ReplyRow {
   reply_status: string;
   title: string | null;
   faq: string | null;
+  script: string | null;
 }
 
-/** Which kind of reply a comment gets; null = none. */
-export function replyKind(dmStatus: string, label: string | null): ReplyKind | null {
+/** Only @mentions (plus emoji or punctuation): someone tagging a friend. */
+export function isTagOnly(text: string | null | undefined): boolean {
+  if (!text || !/@[\w.]+/.test(text)) return false;
+  return !/[\p{L}\p{N}]/u.test(text.replace(/@[\w.]+/g, ""));
+}
+
+/** Which kind of reply a comment gets; null = none. Tag-only comments get none. */
+export function replyKind(dmStatus: string, label: string | null, text?: string | null): ReplyKind | null {
+  if (isTagOnly(text)) return null;
   if (dmStatus === "sent" || dmStatus === "dry_run") return "dm_sent";
   if (dmStatus !== "skipped") return null; // review, duplicate_user, failed, expired, pending…
   if (label === "question") return "question";
   if (label === "other") return "other";
+  // a request on a Reel with no DM offer, or while DMs are off
+  if (label === "wants_link" || label === "review") return "other";
   return null; // spam, reel disabled
 }
 
@@ -76,7 +86,7 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
 
   // 1. Re-read the row; only `queued` replies go out.
   const row = await env.DB.prepare(
-    `SELECT c.comment_id, c.media_id, c.text, c.label, c.dm_status, c.reply_status, r.title, r.faq
+    `SELECT c.comment_id, c.media_id, c.text, c.label, c.dm_status, c.reply_status, r.title, r.faq, r.script
      FROM comments c JOIN reels r ON r.media_id = c.media_id
      WHERE c.comment_id = ?`,
   )
@@ -86,7 +96,7 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
     log("info", "replies.not_queued", { comment_id, reply_status: row?.reply_status ?? null });
     return msg.ack();
   }
-  const kind = replyKind(row.dm_status, row.label);
+  const kind = replyKind(row.dm_status, row.label, row.text);
   if (!kind) {
     await setReplyStatus(env.DB, comment_id, "skipped", now);
     return msg.ack();
@@ -102,14 +112,14 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
   const reply = await generateReply(
     env.GEMINI_API_KEY,
     env.GEMMA_MODEL,
-    { kind, comment: row.text ?? "", reelTitle: row.title, faq: row.faq },
+    { kind, comment: row.text ?? "", reelTitle: row.title, faq: row.faq, script: row.script },
     recent,
   );
   log("info", "replies.generated", { comment_id, kind, source: reply.source, reason: reply.reason, text: reply.text });
 
   // Last guard: never post text that fails the validator (e.g. every
   // template for this kind was used in the last 20 replies).
-  const check = validateReply(reply.text, recent);
+  const check = validateReply(reply.text, recent, kind);
   if (!check.ok) {
     await setReplyStatus(env.DB, comment_id, "skipped", now);
     log("warn", "replies.skipped_invalid", { comment_id, reason: check.reason });
@@ -144,6 +154,7 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
     }
     case "rate_limited":
       log("warn", "replies.rate_limited", fields);
+      await notify(env, "replies.rate_limited", `Instagram is rate limiting public replies (code ${res.code ?? res.status}). Retrying in ${Math.round(SLOW_DOWN_DELAY_S / 60)} min.`, fields, { cooldownS: 30 * 60 });
       return msg.retry({ delaySeconds: SLOW_DOWN_DELAY_S });
     case "transient":
       log("warn", "replies.transient", { ...fields, message: res.message });

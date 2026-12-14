@@ -112,6 +112,21 @@ export async function saveTokenRecord(env: Env, rec: TokenRecord): Promise<void>
 }
 
 /**
+ * Which Graph API host a token belongs to. Instagram Login tokens ("IGAA…")
+ * only work on graph.instagram.com; tokens from Meta's Unified login and
+ * Facebook Login ("EAA…") only on graph.facebook.com, which answers
+ * "Cannot parse access token" on the other host.
+ */
+export function graphHost(token: string | null): string {
+  return token?.startsWith("EAA") ? "https://graph.facebook.com" : "https://graph.instagram.com";
+}
+
+/** True for tokens that ig_refresh_token can refresh (Instagram Login ones). */
+export function isRefreshableIgToken(token: string): boolean {
+  return !token.startsWith("EAA");
+}
+
+/**
  * Refresh a long-lived token (valid 60 days; must be at least 24 h old).
  * GET https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token&access_token=…
  */
@@ -148,10 +163,32 @@ export async function listComments(
 ): Promise<{ result: IgResult; comments: IgComment[]; next: string | null }> {
   const url = mediaIdOrNextUrl.startsWith("https://")
     ? mediaIdOrNextUrl
-    : `https://graph.instagram.com/${env.IG_API_VERSION}/${encodeURIComponent(mediaIdOrNextUrl)}/comments?fields=id,text,username,from,timestamp&limit=50`;
+    : `${graphHost(token)}/${env.IG_API_VERSION}/${encodeURIComponent(mediaIdOrNextUrl)}/comments?fields=id,text,username,from,timestamp&limit=50`;
   const res = await igGet(url, token);
   const data = (res.data ?? {}) as { data?: IgComment[]; paging?: { next?: string } };
   return { result: res.result, comments: data.data ?? [], next: data.paging?.next ?? null };
+}
+
+export interface IgMedia {
+  id: string;
+  caption?: string;
+  media_product_type?: string;
+  media_type?: string;
+  media_url?: string;
+  permalink?: string;
+  timestamp?: string;
+}
+
+/**
+ * The account's latest posts, newest first.
+ * GET /{ig_user_id}/media?fields=id,caption,media_product_type,media_type,media_url,permalink,timestamp
+ * media_url is left out for media with copyrighted audio.
+ */
+export async function listRecentMedia(env: Env, token: string, limit = 10): Promise<{ result: IgResult; media: IgMedia[] }> {
+  const fields = "id,caption,media_product_type,media_type,media_url,permalink,timestamp";
+  const url = `${graphHost(token)}/${env.IG_API_VERSION}/${encodeURIComponent(env.IG_USER_ID)}/media?fields=${fields}&limit=${limit}`;
+  const res = await igGet(url, token);
+  return { result: res.result, media: ((res.data ?? {}) as { data?: IgMedia[] }).data ?? [] };
 }
 
 /** Parse Meta's "2026-12-12T10:00:00+0000" timestamps. */
@@ -213,7 +250,7 @@ export function postCommentReply(env: Env, token: string, commentId: string, mes
 }
 
 async function igPost(env: Env, token: string, path: string, payload: unknown): Promise<IgResult> {
-  const url = `https://graph.instagram.com/${env.IG_API_VERSION}/${path}`;
+  const url = `${graphHost(token)}/${env.IG_API_VERSION}/${path}`;
   let res: Response;
   try {
     res = await fetch(url, {

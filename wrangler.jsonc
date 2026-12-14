@@ -8,6 +8,7 @@
   // Phases 1–4: webhook -> comments-in queue -> claim -> classify (Decisions API,
   // every comment) -> private reply -> public-replies queue (delayed) -> Gemma reply.
   // Phase 5: cron reconciler, polling sweep, token refresh + daily summary, DLQs.
+  // The hourly sweep also finds new Reels and writes their script from the video.
   // Resource ids are left out on purpose: `wrangler deploy` provisions the
   // D1 database and KV namespace and writes the ids back here on first deploy.
   "d1_databases": [
@@ -47,15 +48,26 @@
   },
   "vars": {
     "DRY_RUN": "true",
+    // Public replies only for now: no link DMs until this is "true".
+    "DMS_ENABLED": "false",
     "DM_PER_HOUR": "600",
     // Supported for ~2 years after release; confirm the current version (plan §15.4).
     "IG_API_VERSION": "v24.0",
-    "GEMMA_MODEL": "gemma-4-26b-a4b-it"
+    "GEMMA_MODEL": "gemma-4-26b-a4b-it",
+    // Watches each new Reel once to write its script (hourly sweep).
+    "GEMINI_VIDEO_MODEL": "gemini-flash-latest"
   }
   // Secrets (wrangler secret put <NAME>):
   //   IG_APP_SECRET, WEBHOOK_VERIFY_TOKEN, IG_USER_ID
   //   GEMINI_API_KEY (required to DM: without it every comment goes to review,
   //   nobody is DM'd, and public replies use the fallback templates)
+  //   SUPADATA_API_KEY (optional: transcribes Reels with copyrighted audio, which
+  //   Instagram gives no media_url for; without it they keep their caption script)
+  //   DOWNLOADER_URL, DOWNLOADER_TOKEN (optional: our yt-dlp service, repo
+  //   video-downloader, downloads those Reels so Gemini can watch them; Supadata
+  //   is the fallback). DOWNLOADER_ACCESS_ID, DOWNLOADER_ACCESS_SECRET (optional:
+  //   Cloudflare Access service token in front of it)
+  //   SLACK_WEBHOOK_URL (optional: alerts + daily summary to a Slack channel)
   //   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (optional: alerts + daily summary)
   //   ADMIN_TOKEN (bearer token for /admin/*; long and random)
 }

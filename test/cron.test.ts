@@ -214,7 +214,8 @@ describe("polling sweep", () => {
     expect((await sweep(e, Date.now())).queued).toBe(3);
     expect(queued.map((m) => m.comment_id)).toEqual(["n1", "n2", "n3"]);
     expect(queued[0]).toMatchObject({ media_id: "reel-1", user_id: "u-n1", username: "user_n1" });
-    expect(String(spy.mock.calls[0][0])).toBe(
+    // call 0 lists your new Reels (discovery); call 1 is the first comments page
+    expect(String(spy.mock.calls[1][0])).toBe(
       `https://graph.instagram.com/${env.IG_API_VERSION}/reel-1/comments?fields=id,text,username,from,timestamp&limit=50`,
     );
   });
@@ -225,11 +226,11 @@ describe("polling sweep", () => {
     );
     const { e } = capturingEnv();
     await sweep(e, Date.now());
-    expect(spy).toHaveBeenCalledTimes(10);
+    expect(spy.mock.calls.filter(([u]) => !String(u).includes("/media?fields="))).toHaveLength(10);
   });
 
   it("pauses on an auth error", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(igJson({ error: { code: 190, message: "expired" } }, 401));
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => igJson({ error: { code: 190, message: "expired" } }, 401));
     const { e, queued } = capturingEnv();
     await sweep(e, Date.now());
     expect(queued).toEqual([]);
@@ -237,9 +238,10 @@ describe("polling sweep", () => {
   });
 
   it("runs from the hourly cron trigger", async () => {
-    const spy = vi.spyOn(globalThis, "fetch").mockResolvedValue(igJson({ data: [] }));
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => igJson({ data: [] }));
     await worker.scheduled(createScheduledController({ cron: CRON_SWEEP, scheduledTime: Date.now() }), env, createExecutionContext());
-    expect(spy).toHaveBeenCalledTimes(1);
+    expect(callsTo(spy, "/media?fields=")).toHaveLength(1);
+    expect(callsTo(spy, "/comments")).toHaveLength(1);
   });
 });
 
@@ -249,6 +251,14 @@ describe("token refresh", () => {
     const spy = vi.spyOn(globalThis, "fetch");
     expect((await refreshTokenIfDue(env, Date.now())).refreshed).toBe(false);
     expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("never refreshes a Unified-login (EAA) token, so it can't pause sending", async () => {
+    await env.TOKENS.put("ig_token", JSON.stringify({ access_token: "EAAfabc" }));
+    const spy = vi.spyOn(globalThis, "fetch");
+    expect((await refreshTokenIfDue(env, Date.now())).refreshed).toBe(false);
+    expect(spy).not.toHaveBeenCalled();
+    expect(await env.TOKENS.get("paused")).toBeNull();
   });
 
   it.each([

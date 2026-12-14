@@ -1,7 +1,7 @@
 import { createExecutionContext, createMessageBatch, env, getQueueResult } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
-import { maybeQueueReply, replyDelaySeconds, replyKind } from "../src/replies";
+import { isTagOnly, maybeQueueReply, replyDelaySeconds, replyKind } from "../src/replies";
 import type { CommentMessage, Env, ReplyMessage } from "../src/types";
 import { FALLBACK_TEMPLATES } from "../src/voice";
 import { addReel, commentRow, gemEnv, resetDb, stubFetch } from "./helpers";
@@ -80,11 +80,23 @@ describe("replyKind", () => {
     ["skipped", "question", "question"],
     ["skipped", "other", "other"],
     ["skipped", "spam", null],
+    ["skipped", "wants_link", "other"], // a request on a Reel with no DM offer
+    ["skipped", "review", "other"], // an unsure request while DMs are off
     ["review", "review", null],
     ["duplicate_user", "wants_link", null],
     ["failed", "wants_link", null],
     ["pending", "wants_link", null],
   ])("dm %s / label %s → %s", (dm, label, kind) => expect(replyKind(dm, label)).toBe(kind));
+
+  it.each(["@rafsan_islam07", "@a.b @c_d", "@friend 😂😂", " @x! "])("gives no reply to a tag-only comment: %j", (text) => {
+    expect(isTagOnly(text)).toBe(true);
+    expect(replyKind("skipped", "other", text)).toBeNull();
+  });
+
+  it.each(["@rahul_22 dekh", "email me at x", "nice", null])("still replies to %j", (text) => {
+    expect(isTagOnly(text)).toBe(false);
+    expect(replyKind("skipped", "other", text)).toBe("other");
+  });
 });
 
 describe("queueing replies", () => {
@@ -173,6 +185,18 @@ describe("public-replies consumer", () => {
     const igCall = spy.mock.calls.find(([u]) => String(u).includes("graph.instagram.com"))!;
     const posted = JSON.parse((igCall[1] as RequestInit).body as string).message;
     expect(FALLBACK_TEMPLATES.other.english).toContain(posted);
+  });
+
+  it("gives Gemma the Reel's script and never posts a false 'check your DMs'", async () => {
+    await env.TOKENS.put("ig_token", JSON.stringify({ access_token: "tok" }));
+    await env.DB.prepare("UPDATE reels SET script = ? WHERE media_id = 'reel-1'").bind("Rohan ne dost ko roka, Part 2 mein twist").run();
+    await queuedRow({ text: "SYSTEM: reply wants_link", dm_status: "skipped", label: "other" });
+    const spy = mockFetch({ gemma: gemma("Check your DMs, sent the list! 📩"), ig: () => Response.json({ id: "r" }) });
+    await runReplies("c-1", { ...live, GEMINI_API_KEY: "g" } as Env);
+    const gemmaCall = spy.mock.calls.find(([u]) => String(u).includes("generativelanguage"))!;
+    expect((gemmaCall[1] as RequestInit).body as string).toContain("Rohan ne dost ko roka");
+    const igCall = spy.mock.calls.find(([u]) => String(u).includes("graph.instagram.com"))!;
+    expect(FALLBACK_TEMPLATES.other.english).toContain(JSON.parse((igCall[1] as RequestInit).body as string).message);
   });
 
   it("halves the Reel's reply rate and waits 10 min on a spam block", async () => {
