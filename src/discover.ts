@@ -23,7 +23,7 @@
 import { notify } from "./alerts";
 import { EXPIRE_AFTER_MS } from "./consumer";
 import { listRecentMedia, parseIgTime, type IgMedia } from "./instagram";
-import { downloaderOn, fetchFromDownloader } from "./downloader";
+import { downloaderOn, fetchFromDownloader, isSetupError } from "./downloader";
 import { log } from "./log";
 import { HOUR_MS } from "./ratelimit";
 import { supadataScript } from "./supadata";
@@ -163,7 +163,19 @@ async function scriptWithoutMediaUrl(env: Env, m: IgMedia, createdAt: number, no
       const r = await transcribeVideo(env.GEMINI_API_KEY, env.GEMINI_VIDEO_MODEL, video, caption, fetchImpl);
       return r.ok ? { ...r, source: "video" } : { ...r, final: false };
     }
-    if (video.error === "login_required") {
+    // A setup error is ours to fix, not the Reel's: wait for the fix, like a temporary failure.
+    const setup = isSetupError(video.error);
+    const retryable = video.retryable || setup;
+    log("warn", "discover.downloader_failed", { media_id: m.id, error: video.error, retryable, setup });
+    if (setup) {
+      await notify(
+        env,
+        "downloader.misconfigured",
+        `The video downloader refused the Worker (${video.error}): check DOWNLOADER_URL and DOWNLOADER_TOKEN (the same value as DOWNLOADER_TOKEN in the VPS's .env). Reels without a video wait for it for 12 hours, then fall back to Supadata.`,
+        { media_id: m.id, error: video.error },
+        { level: "error", cooldownS: 24 * 60 * 60 },
+      );
+    } else if (video.error === "login_required") {
       await notify(
         env,
         "downloader.login_required",
@@ -172,8 +184,8 @@ async function scriptWithoutMediaUrl(env: Env, m: IgMedia, createdAt: number, no
         { level: "error", cooldownS: 24 * 60 * 60 },
       );
     }
-    downloaderFailure = { error: `downloader_${video.error}`, final: !video.retryable };
-    if (video.retryable && createdAt > now - VIDEO_RETRY_MS / 2) return { ok: false, ...downloaderFailure };
+    downloaderFailure = { error: `downloader_${video.error}`, final: !retryable };
+    if (retryable && createdAt > now - VIDEO_RETRY_MS / 2) return { ok: false, ...downloaderFailure };
   }
 
   if (env.SUPADATA_API_KEY && m.permalink) {
