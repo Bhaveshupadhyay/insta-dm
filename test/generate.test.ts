@@ -152,11 +152,17 @@ describe("fallback templates", () => {
     ["Rula diya yaar", "other", "sad"],
     ["💔❤️", "other", "sad"],
     ["Mery pass Aysa koi nhi ha🥹", "other", "sad"],
+    ["Aarav is me 🥹😭", "other", "sad"],
     ["Mai to kisi aur ki chugli kisi aur ko karta hu😂", "other", "laugh"],
     ["Part 2", "dm_sent", null],
   ] as const)("picks the right fallback pool for %j (%s)", (comment, kind, special) => {
     const pool = fallbackPool(kind, "hinglish", comment);
     expect(pool).toBe(special ? SPECIAL_TEMPLATES[special].hinglish : FALLBACK_TEMPLATES[kind].hinglish);
+  });
+
+  it("keeps 🥹 with praise as praise, not sad", () => {
+    expect(fallbackPool("other", "english", "I'm so happy for you 🥹❤️")).toBe(FALLBACK_TEMPLATES.other.english);
+    expect(fallbackPool("other", "hinglish", "Bahut accha laga 🥹")).toBe(FALLBACK_TEMPLATES.other.hinglish);
   });
 
   it.each(["Ajgar wali story", "Uska mout", "nt", "Han bhai", "Fake friends aise hi hote hai", "Galat kiya usne maa ke saath"])("has no stock reply for %j, so nothing is posted", (comment) => {
@@ -316,6 +322,33 @@ describe("generateReply", () => {
     const f = gemmaReturning("Sure! www.scam.example");
     const r = await generateReply("k", "m", ctx({ kind: "other", comment: "😢" }), [], f, ["backup"]);
     expect(r).toMatchObject({ source: "fallback", reason: "invalid:link" });
+    expect(r.transient).toBeUndefined();
+    expect(f).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats a body that times out after a 200 as transient and asks the next backup", async () => {
+    let n = 0;
+    const f = vi.fn(async () => {
+      n++;
+      if (n === 1) return new Response("high demand", { status: 503 });
+      if (n === 2) {
+        const body = new ReadableStream({
+          start(c) {
+            c.error(new DOMException("timed out", "TimeoutError"));
+          },
+        });
+        return new Response(body, { status: 200 });
+      }
+      return Response.json({ candidates: [{ content: { parts: [{ text: "Har kisi ka ek aisa dost hota hai" }] } }] });
+    }) as unknown as typeof fetch;
+    const r = await generateReply("k", "m", ctx({ kind: "other", comment: "That one friend" }), [], f, ["b1", "b2"]);
+    expect(r).toEqual({ text: "Har kisi ka ek aisa dost hota hai", source: "gemma" });
+  });
+
+  it("keeps a complete but malformed body final (bad_json)", async () => {
+    const f = vi.fn(async () => new Response("{not json", { status: 200 })) as unknown as typeof fetch;
+    const r = await generateReply("k", "m", ctx({ kind: "other", comment: "😢" }), [], f, ["backup"]);
+    expect(r).toMatchObject({ source: "fallback", reason: "m: bad_json" });
     expect(r.transient).toBeUndefined();
     expect(f).toHaveBeenCalledTimes(1);
   });

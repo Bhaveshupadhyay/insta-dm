@@ -297,12 +297,22 @@ export async function callGemma(
     const transient = res.status === 429 || res.status >= 500;
     return { ok: false, error: `${res.status} ${body.slice(0, 200)}`, transient };
   }
+  // Reading the body can still time out or drop after a 200: that passes,
+  // like a timeout before the headers. Only a complete, malformed body is final.
+  let raw: string;
   try {
-    const text = extractText((await res.json()) as GemmaResponse);
-    return text ? { ok: true, text } : { ok: false, error: "empty_output", transient: false };
+    raw = await res.text();
+  } catch (err) {
+    return { ok: false, error: `network: ${String(err)}`, transient: true };
+  }
+  let body: GemmaResponse;
+  try {
+    body = JSON.parse(raw) as GemmaResponse;
   } catch {
     return { ok: false, error: "bad_json", transient: false };
   }
+  const text = extractText(body);
+  return text ? { ok: true, text } : { ok: false, error: "empty_output", transient: false };
 }
 
 /**

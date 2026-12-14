@@ -155,26 +155,32 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
     log("warn", "replies.model_unavailable_retry", { comment_id, attempts: msg.attempts, delay_s: delaySeconds, reason: reply.reason });
     return msg.retry({ delaySeconds });
   }
+  // Last guard: never post text that fails the validator (e.g. every
+  // template for this kind was used in the last 20 replies).
+  const check = reply.text ? validateReply(reply.text, recent, kind) : null;
+
   if (reply.transient) {
+    const outcome = !check
+      ? "no stock reply fits, so it was skipped"
+      : check.ok
+        ? "posting a stock reply"
+        : `the stock reply was rejected (${check.reason}), so it was skipped`;
     await notify(
       env,
       "replies.model_unavailable",
-      `Gemini models stayed unavailable for a public reply after ${msg.attempts} tries; ${reply.text ? "posting a stock reply" : "no stock reply fits, so it was skipped"}.`,
+      `Gemini models stayed unavailable for a public reply after ${msg.attempts} tries; ${outcome}.`,
       { comment_id, reason: reply.reason },
       { cooldownS: 60 * 60 },
     );
   }
 
   // Gemma couldn't reply and no stock reply fits this comment's mood.
-  if (!reply.text) {
+  if (!reply.text || !check) {
     await setReplyStatus(env.DB, comment_id, "skipped", now);
     log("warn", "replies.skipped_no_fitting_fallback", { comment_id, reason: reply.reason });
     return msg.ack();
   }
 
-  // Last guard: never post text that fails the validator (e.g. every
-  // template for this kind was used in the last 20 replies).
-  const check = validateReply(reply.text, recent, kind);
   if (!check.ok) {
     await setReplyStatus(env.DB, comment_id, "skipped", now);
     log("warn", "replies.skipped_invalid", { comment_id, reason: check.reason });

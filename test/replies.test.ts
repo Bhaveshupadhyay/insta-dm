@@ -311,4 +311,26 @@ describe("final guard", () => {
     expect(spy).not.toHaveBeenCalled();
     expect((await commentRow("c-1"))!.reply_status).toBe("skipped");
   });
+
+  it("says the stock reply was skipped, not posted, when models are down and it would be a repeat", async () => {
+    await env.TOKENS.put("ig_token", JSON.stringify({ access_token: "tok" }));
+    const pool = SPECIAL_TEMPLATES.sad.english;
+    await env.DB.batch(
+      pool.map((t, i) =>
+        env.DB.prepare(
+          `INSERT INTO comments (comment_id, media_id, user_id, commented_at, reply_status, reply_text, updated_at)
+           VALUES (?, 'reel-1', ?, 0, 'sent', ?, ?)`,
+        ).bind(`old-${i}`, `u${i}`, t, Date.now() - 1000 + i),
+      ),
+    );
+    await queuedRow({ text: "😢😢", dm_status: "skipped", label: "other" });
+    const spy = mockFetch({ gemma: () => new Response("high demand", { status: 503 }) });
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect((await runReplies("c-1", { ...live, GEMINI_API_KEY: "g" } as Env, 3)).acked).toBe(true);
+    const alert = errors.mock.calls.map(([l]) => String(l)).find((l) => l.includes("replies.model_unavailable"))!;
+    expect(alert).toContain("the stock reply was rejected (repeat), so it was skipped");
+    expect(alert).not.toContain("posting a stock reply");
+    expect(spy.mock.calls.some(([u]) => String(u).includes("graph."))).toBe(false);
+    expect((await commentRow("c-1"))!.reply_status).toBe("skipped");
+  });
 });
