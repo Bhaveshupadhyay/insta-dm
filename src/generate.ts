@@ -26,7 +26,11 @@ import {
 
 export type { Lang, ReplyKind };
 
-const GEMMA_TIMEOUT_MS = 6_000;
+/**
+ * Gemma often takes 6–8 s when the API is busy and then succeeds, so the
+ * limit is generous; the replies queue has no user waiting on it.
+ */
+const GEMMA_TIMEOUT_MS = 12_000;
 export const MAX_REPLY_CHARS = 120;
 /**
  * Longest Reel script the prompt carries. Gemma 4's context (~262K tokens) is
@@ -50,6 +54,11 @@ export interface ReplyResult {
   source: "gemma" | "fallback";
   /** Why the fallback was used, if it was. */
   reason?: string;
+  /**
+   * Every model failed for a reason that passes (overloaded, rate limited,
+   * timeout), so trying again later may get a real reply.
+   */
+  transient?: boolean;
 }
 
 // ---------- language ----------
@@ -190,6 +199,11 @@ const KIND_GOAL: Record<ReplyKind, string> = {
     "Thank them briefly, or react naturally to what they said (the SCRIPT below says what the Reel is about). You have not sent them anything: never say you sent something or tell them to check their DMs.",
 };
 
+/** REPLY_BACKUP_MODELS: comma-separated model ids, tried in order. */
+export function parseModelList(value: string | undefined): string[] {
+  return (value ?? "").split(",").map((m) => m.trim()).filter(Boolean);
+}
+
 /** The script, trimmed to MAX_SCRIPT_CHARS at a word boundary. */
 export function scriptForPrompt(script: string | null | undefined): string | null {
   const s = script?.trim();
@@ -264,7 +278,7 @@ export async function callGemma(
   model: string,
   ctx: ReplyContext,
   fetchImpl: typeof fetch = fetch,
-): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
+): Promise<{ ok: true; text: string } | { ok: false; error: string; transient: boolean }> {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
   let res: Response;
   try {
@@ -275,23 +289,32 @@ export async function callGemma(
       signal: AbortSignal.timeout(GEMMA_TIMEOUT_MS),
     });
   } catch (err) {
-    return { ok: false, error: `network: ${String(err)}` };
+    return { ok: false, error: `network: ${String(err)}`, transient: true };
   }
   if (!res.ok) {
     const body = await res.text().catch(() => "");
-    return { ok: false, error: `${res.status} ${body.slice(0, 200)}` };
+    // 503 "high demand", 429 quota, 5xx: the same request may work later.
+    const transient = res.status === 429 || res.status >= 500;
+    return { ok: false, error: `${res.status} ${body.slice(0, 200)}`, transient };
   }
   try {
     const text = extractText((await res.json()) as GemmaResponse);
-    return text ? { ok: true, text } : { ok: false, error: "empty_output" };
+    return text ? { ok: true, text } : { ok: false, error: "empty_output", transient: false };
   } catch {
-    return { ok: false, error: "bad_json" };
+    return { ok: false, error: "bad_json", transient: false };
   }
 }
 
 /**
  * Gemma → validator → fallback template. Never throws. Without an API key,
  * always uses a template.
+ *
+ * When `model` fails for a passing reason (503 "high demand", 429, timeout),
+ * each of `backupModels` is tried once, in order, until one answers. A model that answers with text the validator
+ * rejects is not retried elsewhere: the template is used. If every model
+ * failed for a passing reason, the result is marked `transient` so the
+ * caller can try again later instead of settling for the template (or, when
+ * none fits, no reply at all).
  */
 export async function generateReply(
   apiKey: string | undefined,
@@ -299,15 +322,24 @@ export async function generateReply(
   ctx: ReplyContext,
   recent: string[],
   fetchImpl: typeof fetch = fetch,
+  backupModels: string[] = [],
 ): Promise<ReplyResult> {
   const lang = detectLang(ctx.comment);
   const fallback = () => fallbackReply(ctx.kind, lang, recent, Math.random, ctx.comment);
   if (!apiKey) return { text: fallback(), source: "fallback", reason: "no_api_key" };
 
-  const out = await callGemma(apiKey, model, ctx, fetchImpl);
-  if (!out.ok) return { text: fallback(), source: "fallback", reason: out.error };
-
-  const v = validateReply(out.text, recent, ctx.kind);
-  if (!v.ok) return { text: fallback(), source: "fallback", reason: `invalid:${v.reason}` };
-  return { text: out.text, source: "gemma" };
+  const models = [...new Set([model, ...backupModels.filter(Boolean)])];
+  const errors: string[] = [];
+  for (const m of models) {
+    const out = await callGemma(apiKey, m, ctx, fetchImpl);
+    if (!out.ok) {
+      errors.push(models.length > 1 ? `${m}: ${out.error}` : out.error);
+      if (out.transient) continue;
+      return { text: fallback(), source: "fallback", reason: errors.join(" | ") };
+    }
+    const v = validateReply(out.text, recent, ctx.kind);
+    if (!v.ok) return { text: fallback(), source: "fallback", reason: `invalid:${v.reason}` };
+    return { text: out.text, source: "gemma" };
+  }
+  return { text: fallback(), source: "fallback", reason: errors.join(" | "), transient: true };
 }

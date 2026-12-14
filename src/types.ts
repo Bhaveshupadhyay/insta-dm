@@ -22,6 +22,11 @@ export interface Env {
   IG_API_VERSION: string;
   /** gemma-4-26b-a4b-it or gemma-4-31b-it */
   GEMMA_MODEL: string;
+  /**
+   * Comma-separated model ids tried in order when GEMMA_MODEL is overloaded
+   * or times out, e.g. "gemini-3.5-flash-lite,gemini-3.1-flash-lite".
+   */
+  REPLY_BACKUP_MODELS?: string;
   /** Watches new Reels to write their script, e.g. gemini-flash-latest. */
   GEMINI_VIDEO_MODEL: string;
 
