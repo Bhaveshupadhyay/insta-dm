@@ -2,7 +2,7 @@ import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sweep } from "../src/cron";
 import { discoverReels, titleFrom, VIDEO_RETRY_MS } from "../src/discover";
-import { fetchFromDownloader } from "../src/downloader";
+import { fetchFromDownloader, isSetupError } from "../src/downloader";
 import { supadataScript } from "../src/supadata";
 import { captionScript, downloadVideo, MAX_VIDEO_BYTES, transcribeVideo } from "../src/transcribe";
 import type { CommentMessage, Env, ReelRow } from "../src/types";
@@ -293,6 +293,32 @@ describe("discoverReels with the downloader", () => {
     expect((await reelRow("r-1"))!.script_source).toBe("caption_only");
   });
 
+  it("treats a wrong URL or token as a setup error: logs it, alerts, and waits instead of using Supadata", async () => {
+    for (const [answer, code] of [
+      [() => dlError(401, "unauthorized", false), "unauthorized"],
+      [() => new Response("<html>not found</html>", { status: 404 }), "http_404"],
+    ] as const) {
+      await resetDb();
+      vi.restoreAllMocks();
+      const { supadata } = withDownloader([reel("r-1", { media_url: undefined })], answer);
+      const warn = vi.spyOn(console, "warn");
+      const error = vi.spyOn(console, "error");
+      const out = await discoverReels(dlEnv({ SUPADATA_API_KEY: "sd-key" }), "tok", Date.now());
+      expect(out.failed).toEqual([{ media_id: "r-1", error: `downloader_${code}` }]);
+      expect(supadata).toEqual([]);
+      expect((await reelRow("r-1"))!.script_source).toBe("caption");
+      expect(warn.mock.calls.filter((c) => String(c[0]).includes("discover.downloader_failed") && String(c[0]).includes('"setup":true'))).toHaveLength(1);
+      expect(error.mock.calls.filter((c) => String(c[0]).includes("downloader.misconfigured"))).toHaveLength(1);
+    }
+  });
+
+  it("logs a downloader failure even when Supadata takes over", async () => {
+    withDownloader([reel("r-1", { media_url: undefined })], () => dlError(404, "not_found", false));
+    const warn = vi.spyOn(console, "warn");
+    expect((await discoverReels(dlEnv({ SUPADATA_API_KEY: "sd-key" }), "tok", Date.now())).transcribed).toEqual(["r-1"]);
+    expect(warn.mock.calls.filter((c) => String(c[0]).includes("discover.downloader_failed") && String(c[0]).includes("not_found"))).toHaveLength(1);
+  });
+
   it("alerts when the downloader needs a fresh login", async () => {
     withDownloader([reel("r-1", { media_url: undefined })], () => dlError(503, "login_required", true));
     const logs = vi.spyOn(console, "error");
@@ -319,6 +345,11 @@ describe("fetchFromDownloader", () => {
       if (res instanceof Error) throw res;
       return res;
     });
+
+  it("knows a setup error from a Reel's own failure", () => {
+    for (const e of ["unauthorized", "bad_request", "http_401", "http_403", "http_404", "http_405", "not_video:text/html"]) expect(isSetupError(e)).toBe(true);
+    for (const e of ["not_found", "too_large", "login_required", "http_502", "http_429", "busy", "timeout"]) expect(isSetupError(e)).toBe(false);
+  });
 
   it("returns the video", async () => {
     expect(await call(mp4())).toMatchObject({ ok: true, mime: "video/mp4" });

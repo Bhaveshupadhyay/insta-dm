@@ -19,6 +19,21 @@ export type DownloaderResult =
   /** `retryable`: the same request may work later (server down, cookies expired, rate-limited). */
   | { ok: false; error: string; retryable: boolean };
 
+/**
+ * The Worker's own settings are wrong (DOWNLOADER_URL, DOWNLOADER_TOKEN or the
+ * Access token), not the Reel: a wrong token gets "unauthorized", a wrong host
+ * or path gets a plain 404/405, and Cloudflare Access answers with its login
+ * page. Retrying won't help and neither will Supadata: you have to fix it.
+ */
+export function isSetupError(error: string): boolean {
+  return (
+    error === "unauthorized" ||
+    error === "bad_request" ||
+    /^http_(401|403|404|405)$/.test(error) ||
+    error.startsWith("not_video:")
+  );
+}
+
 export function downloaderOn(env: Env): boolean {
   return Boolean(env.DOWNLOADER_URL && env.DOWNLOADER_TOKEN);
 }
