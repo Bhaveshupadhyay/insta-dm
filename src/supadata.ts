@@ -10,7 +10,9 @@
  *                                   charged, so any failure from here on is final.
  *     206 transcript-unavailable    no speech: final
  *     403 / 404                     private, restricted or gone: final
- *     429 / 5xx / network           temporary: the next run tries again
+ *     429                           rate limit: wait 5/15/30 s and ask again; out of
+ *                                   credits (body has upgradeUrl): the next run
+ *     5xx / network                 temporary: the next run tries again
  *
  * Costs 1 credit for existing captions, else 2 credits per minute of video.
  */
@@ -21,6 +23,8 @@ const API = "https://api.supadata.ai/v1";
 const REQUEST_TIMEOUT_MS = 120_000;
 const POLL_EVERY_MS = 2_000;
 const POLL_MAX = 60; // ~2 min more
+/** Waits before asking again after a 429 rate limit (not out of credits). */
+const RATE_LIMIT_RETRIES = [5_000, 15_000, 30_000];
 
 /** `final`: asking again won't help (no speech, private, deleted). */
 export type SupadataResult = { ok: true; script: string } | { ok: false; error: string; final: boolean };
@@ -52,10 +56,21 @@ export async function supadataScript(
   // so a later run doesn't start (and pay for) another job for the same Reel.
   let jobAccepted = false;
   try {
-    const res = await fetchImpl(`${API}/transcript?url=${encodeURIComponent(reelUrl)}&text=true`, {
-      headers,
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
+    // The plan's request rate is low: a second Reel asked right after the first
+    // gets 429. Wait and ask again a few times before leaving it to the next run.
+    let res: Response;
+    for (let attempt = 0; ; attempt++) {
+      res = await fetchImpl(`${API}/transcript?url=${encodeURIComponent(reelUrl)}&text=true`, {
+        headers,
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      if (res.status !== 429 || attempt >= RATE_LIMIT_RETRIES.length) break;
+      const text = await res.text().catch(() => "");
+      // out of monthly credits (body has upgradeUrl): waiting won't help
+      if (text.includes("upgradeUrl")) return { ok: false, error: "supadata_out_of_credits", final: false };
+      const after = Number(res.headers.get("retry-after"));
+      await sleep(after > 0 ? Math.min(after * 1000, 60_000) : RATE_LIMIT_RETRIES[attempt]);
+    }
     if (res.status !== 200 && res.status !== 202) {
       const detail = (await res.text().catch(() => "")).slice(0, 200);
       return { ok: false, error: `supadata_${res.status} ${detail}`.trim(), final: FINAL_STATUS.has(res.status) };

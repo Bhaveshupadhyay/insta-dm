@@ -159,7 +159,9 @@ describe("discoverReels", () => {
       if (url.includes("api.supadata.ai") && url.includes("r-mute")) return Response.json({ error: "transcript-unavailable" }, { status: 206 });
       return base(input, init);
     });
-    const out = await discoverReels(gem({ SUPADATA_API_KEY: "sd-key" }), "tok", Date.now());
+    const p = discoverReels(gem({ SUPADATA_API_KEY: "sd-key" }), "tok", Date.now());
+    await vi.runAllTimersAsync(); // the 429 waits
+    const out = await p;
     expect(out.failed.map((f) => f.media_id)).toEqual(["r-busy", "r-mute"]);
     expect((await reelRow("r-busy"))!.script_source).toBe("caption");
     expect((await reelRow("r-mute"))!.script_source).toBe("caption_only");
@@ -419,6 +421,20 @@ describe("transcribe", () => {
 });
 
 describe("supadataScript", () => {
+  it("waits and asks again after a rate-limit 429", async () => {
+    let calls = 0;
+    const waits: number[] = [];
+    const f = (async () =>
+      ++calls < 3 ? Response.json({ error: "limit-exceeded" }, { status: 429 }) : Response.json({ content: "ek do" })) as typeof fetch;
+    expect(await supadataScript("k", "u", null, f, async (ms) => void waits.push(ms))).toEqual({ ok: true, script: "Voiceover: ek do" });
+    expect(waits).toEqual([5_000, 15_000]);
+  });
+
+  it("doesn't wait when out of credits", async () => {
+    const f = (async () => Response.json({ error: "limit-exceeded", upgradeUrl: "https://supadata.ai/pricing" }, { status: 429 })) as typeof fetch;
+    expect(await supadataScript("k", "u", null, f, noSleep)).toEqual({ ok: false, error: "supadata_out_of_credits", final: false });
+  });
+
   it("waits for a 202 job and joins chunked content", async () => {
     const calls: string[] = [];
     let polls = 0;
