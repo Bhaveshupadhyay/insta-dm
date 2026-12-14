@@ -8,9 +8,9 @@ import { addReel, commentRow, gemEnv, resetDb, stubFetch } from "./helpers";
 
 const live = { ...env, DRY_RUN: "false" } as Env;
 
-async function runReplies(commentId: string, e: Env = env) {
+async function runReplies(commentId: string, e: Env = env, attempts = 1) {
   const batch = createMessageBatch<ReplyMessage>("public-replies", [
-    { id: "r1", timestamp: Date.now(), attempts: 1, body: { comment_id: commentId } },
+    { id: "r1", timestamp: Date.now(), attempts, body: { comment_id: commentId } },
   ]);
   let delay: number | undefined;
   const m = batch.messages[0];
@@ -201,6 +201,44 @@ describe("public-replies consumer", () => {
     expect([...SPECIAL_TEMPLATES.sad.english, ...SPECIAL_TEMPLATES.sad.hinglish]).toContain(posted);
   });
 
+  it("asks the backup models in order when Gemma is overloaded", async () => {
+    await env.TOKENS.put("ig_token", JSON.stringify({ access_token: "tok" }));
+    await queuedRow({ text: "That one friend", dm_status: "skipped", label: "other" });
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("gemma-4") || url.includes("gemini-3.5-flash-lite")) return new Response('{"error":{"code":503,"message":"high demand"}}', { status: 503 });
+      if (url.includes("gemini-3.1-flash-lite")) return gemma("Har kisi ka ek aisa dost hota hai")();
+      if (url.includes("graph.instagram.com")) return Response.json({ id: "r" });
+      throw new Error(`unexpected fetch ${url}`);
+    });
+    await runReplies("c-1", { ...live, GEMINI_API_KEY: "g", REPLY_BACKUP_MODELS: "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-flash-lite-latest" } as Env);
+    expect(spy.mock.calls.filter(([u]) => String(u).includes("generativelanguage")).map(([u]) => String(u).match(/models\/([^:]+)/)![1])).toEqual([
+      "gemma-4-26b-a4b-it",
+      "gemini-3.5-flash-lite",
+      "gemini-3.1-flash-lite",
+    ]);
+    const igCall = spy.mock.calls.find(([u]) => String(u).includes("graph.instagram.com"))!;
+    expect(JSON.parse((igCall[1] as RequestInit).body as string).message).toBe("Har kisi ka ek aisa dost hota hai");
+    expect((await commentRow("c-1"))!.reply_status).toBe("sent");
+  });
+
+  it("retries in a few minutes, not skips, when every model is overloaded", async () => {
+    await queuedRow({ text: "That one friend", dm_status: "skipped", label: "other" });
+    mockFetch({ gemma: () => new Response("high demand", { status: 503 }) });
+    const r = await runReplies("c-1", { ...live, GEMINI_API_KEY: "g", REPLY_BACKUP_MODELS: "gemini-3.5-flash-lite,gemini-3.1-flash-lite" } as Env);
+    expect(r.retried).toBe(true);
+    expect(r.delay).toBeGreaterThanOrEqual(120);
+    expect((await commentRow("c-1"))!.reply_status).toBe("queued");
+  });
+
+  it("after the retries, settles for no reply when no stock reply fits", async () => {
+    await queuedRow({ text: "That one friend", dm_status: "skipped", label: "other" });
+    mockFetch({ gemma: () => new Response("high demand", { status: 503 }) });
+    const r = await runReplies("c-1", { ...live, GEMINI_API_KEY: "g" } as Env, 3);
+    expect(r).toMatchObject({ acked: true, retried: false });
+    expect((await commentRow("c-1"))!.reply_status).toBe("skipped");
+  });
+
   it("gives Gemma the Reel's script and never posts a false 'check your DMs'", async () => {
     await env.TOKENS.put("ig_token", JSON.stringify({ access_token: "tok" }));
     await env.DB.prepare("UPDATE reels SET script = ? WHERE media_id = 'reel-1'").bind("Rohan ne dost ko roka, Part 2 mein twist").run();
@@ -271,6 +309,28 @@ describe("final guard", () => {
     const spy = vi.spyOn(globalThis, "fetch");
     expect((await runReplies("c-1", live)).acked).toBe(true);
     expect(spy).not.toHaveBeenCalled();
+    expect((await commentRow("c-1"))!.reply_status).toBe("skipped");
+  });
+
+  it("says the stock reply was skipped, not posted, when models are down and it would be a repeat", async () => {
+    await env.TOKENS.put("ig_token", JSON.stringify({ access_token: "tok" }));
+    const pool = SPECIAL_TEMPLATES.sad.english;
+    await env.DB.batch(
+      pool.map((t, i) =>
+        env.DB.prepare(
+          `INSERT INTO comments (comment_id, media_id, user_id, commented_at, reply_status, reply_text, updated_at)
+           VALUES (?, 'reel-1', ?, 0, 'sent', ?, ?)`,
+        ).bind(`old-${i}`, `u${i}`, t, Date.now() - 1000 + i),
+      ),
+    );
+    await queuedRow({ text: "😢😢", dm_status: "skipped", label: "other" });
+    const spy = mockFetch({ gemma: () => new Response("high demand", { status: 503 }) });
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect((await runReplies("c-1", { ...live, GEMINI_API_KEY: "g" } as Env, 3)).acked).toBe(true);
+    const alert = errors.mock.calls.map(([l]) => String(l)).find((l) => l.includes("replies.model_unavailable"))!;
+    expect(alert).toContain("the stock reply was rejected (repeat), so it was skipped");
+    expect(alert).not.toContain("posting a stock reply");
+    expect(spy.mock.calls.some(([u]) => String(u).includes("graph."))).toBe(false);
     expect((await commentRow("c-1"))!.reply_status).toBe("skipped");
   });
 });

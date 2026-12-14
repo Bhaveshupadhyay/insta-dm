@@ -1,7 +1,7 @@
 import { notify } from "./alerts";
 import { processLike } from "./likes";
 import { lowerReplyRate, recentReplies, setReplyStatus } from "./db";
-import { generateReply, validateReply, type ReplyKind } from "./generate";
+import { generateReply, parseModelList, validateReply, type ReplyKind } from "./generate";
 import { getAccessToken, PAUSED_KEY, postCommentReply } from "./instagram";
 import { log } from "./log";
 import { backoffDelay, noteUsage } from "./ratelimit";
@@ -9,6 +9,18 @@ import { isDryRun, type Env, type ReplyMessage } from "./types";
 
 const SLOW_DOWN_DELAY_S = 600;
 const PAUSED_RETRY_DELAY_S = 900;
+/**
+ * While every model is overloaded, a reply waits and tries again this many
+ * times (delivery attempts 1 and 2 retry) before it settles for a stock
+ * template, or no reply when none fits. Must stay under the queue's
+ * max_retries (3), or the message ends in the DLQ instead.
+ */
+const MODEL_RETRY_ATTEMPTS = 2;
+
+/** 2–3 min, then 4–5 min: Gemini's "high demand" spikes usually pass in minutes. */
+export function modelRetryDelay(attempts: number, rand: () => number = Math.random): number {
+  return 120 * attempts + Math.floor(rand() * 60);
+}
 
 interface ReplyRow {
   comment_id: string;
@@ -131,19 +143,44 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
     env.GEMMA_MODEL,
     { kind, comment: row.text ?? "", reelTitle: row.title, faq: row.faq, script: row.script },
     recent,
+    fetch,
+    parseModelList(env.REPLY_BACKUP_MODELS),
   );
-  log("info", "replies.generated", { comment_id, kind, source: reply.source, reason: reply.reason, text: reply.text });
+  log("info", "replies.generated", { comment_id, kind, source: reply.source, reason: reply.reason, text: reply.text, attempts: msg.attempts });
+
+  // Every model was overloaded or timed out: try again in a few minutes
+  // rather than settle for a template, or for no reply when none fits.
+  if (reply.transient && msg.attempts <= MODEL_RETRY_ATTEMPTS) {
+    const delaySeconds = modelRetryDelay(msg.attempts);
+    log("warn", "replies.model_unavailable_retry", { comment_id, attempts: msg.attempts, delay_s: delaySeconds, reason: reply.reason });
+    return msg.retry({ delaySeconds });
+  }
+  // Last guard: never post text that fails the validator (e.g. every
+  // template for this kind was used in the last 20 replies).
+  const check = reply.text ? validateReply(reply.text, recent, kind) : null;
+
+  if (reply.transient) {
+    const outcome = !check
+      ? "no stock reply fits, so it was skipped"
+      : check.ok
+        ? "posting a stock reply"
+        : `the stock reply was rejected (${check.reason}), so it was skipped`;
+    await notify(
+      env,
+      "replies.model_unavailable",
+      `Gemini models stayed unavailable for a public reply after ${msg.attempts} tries; ${outcome}.`,
+      { comment_id, reason: reply.reason },
+      { cooldownS: 60 * 60 },
+    );
+  }
 
   // Gemma couldn't reply and no stock reply fits this comment's mood.
-  if (!reply.text) {
+  if (!reply.text || !check) {
     await setReplyStatus(env.DB, comment_id, "skipped", now);
-    log("info", "replies.skipped_no_fitting_fallback", { comment_id, reason: reply.reason });
+    log("warn", "replies.skipped_no_fitting_fallback", { comment_id, reason: reply.reason });
     return msg.ack();
   }
 
-  // Last guard: never post text that fails the validator (e.g. every
-  // template for this kind was used in the last 20 replies).
-  const check = validateReply(reply.text, recent, kind);
   if (!check.ok) {
     await setReplyStatus(env.DB, comment_id, "skipped", now);
     log("warn", "replies.skipped_invalid", { comment_id, reason: check.reason });

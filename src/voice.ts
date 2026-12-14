@@ -73,10 +73,17 @@ export const PRAISE_RE =
 
 /** Which stock replies fit this comment; null = none fits, so post nothing. */
 export type Mood = "sad" | "laugh" | "praise" | null;
+/**
+ * 🥹 is held-back tears: sad ("koi nhi hai 🥹") or moved ("so happy for you 🥹❤️").
+ * It counts as sad only when nothing in the comment says laugh or praise.
+ */
+const MOVED_RE = /🥹/u;
+
 export function commentMood(comment: string): Mood {
   if (SAD_RE.test(comment)) return "sad";
   if (LAUGH_RE.test(comment)) return "laugh";
   if (PRAISE_RE.test(comment)) return "praise";
+  if (MOVED_RE.test(comment)) return "sad";
   return null;
 }
 

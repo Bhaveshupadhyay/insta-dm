@@ -5,6 +5,7 @@ import {
   extractText,
   fallbackReply,
   fallbackPool,
+  parseModelList,
   generateReply,
   MAX_REPLY_CHARS,
   MAX_SCRIPT_CHARS,
@@ -150,11 +151,18 @@ describe("fallback templates", () => {
     ["Bahut haii 🥀😓", "other", "sad"],
     ["Rula diya yaar", "other", "sad"],
     ["💔❤️", "other", "sad"],
+    ["Mery pass Aysa koi nhi ha🥹", "other", "sad"],
+    ["Aarav is me 🥹😭", "other", "sad"],
     ["Mai to kisi aur ki chugli kisi aur ko karta hu😂", "other", "laugh"],
     ["Part 2", "dm_sent", null],
   ] as const)("picks the right fallback pool for %j (%s)", (comment, kind, special) => {
     const pool = fallbackPool(kind, "hinglish", comment);
     expect(pool).toBe(special ? SPECIAL_TEMPLATES[special].hinglish : FALLBACK_TEMPLATES[kind].hinglish);
+  });
+
+  it("keeps 🥹 with praise as praise, not sad", () => {
+    expect(fallbackPool("other", "english", "I'm so happy for you 🥹❤️")).toBe(FALLBACK_TEMPLATES.other.english);
+    expect(fallbackPool("other", "hinglish", "Bahut accha laga 🥹")).toBe(FALLBACK_TEMPLATES.other.hinglish);
   });
 
   it.each(["Ajgar wali story", "Uska mout", "nt", "Han bhai", "Fake friends aise hi hote hai", "Galat kiya usne maa ke saath"])("has no stock reply for %j, so nothing is posted", (comment) => {
@@ -276,6 +284,79 @@ describe("generateReply", () => {
       throw new DOMException("timed out", "TimeoutError");
     }) as unknown as typeof fetch);
     expect(r).toMatchObject({ source: "fallback", reason: expect.stringContaining("network") });
+  });
+
+  it("tries the backup models in order, once each, until one answers", async () => {
+    const f = vi.fn(async (url: string) =>
+      url.includes("/b2:")
+        ? Response.json({ candidates: [{ content: { parts: [{ text: "Har kisi ka ek aisa dost hota hai" }] } }] })
+        : new Response("high demand", { status: 503 }),
+    );
+    const r = await generateReply("k", "m", ctx({ kind: "other", comment: "That one friend" }), [], f as unknown as typeof fetch, ["b1", "b2", "b3"]);
+    expect(r).toEqual({ text: "Har kisi ka ek aisa dost hota hai", source: "gemma" });
+    expect(f.mock.calls.map(([u]) => u.match(/models\/([^:]+)/)![1])).toEqual(["m", "b1", "b2"]);
+  });
+
+  it("parses REPLY_BACKUP_MODELS", () => {
+    expect(parseModelList(" gemini-3.5-flash-lite, gemini-3.1-flash-lite,,gemini-flash-lite-latest ")).toEqual([
+      "gemini-3.5-flash-lite",
+      "gemini-3.1-flash-lite",
+      "gemini-flash-lite-latest",
+    ]);
+    expect(parseModelList(undefined)).toEqual([]);
+  });
+
+  it("marks the result transient when every model is overloaded or times out", async () => {
+    let n = 0;
+    const f = (async () => {
+      if (n++ === 0) return new Response("high demand", { status: 503 });
+      throw new DOMException("timed out", "TimeoutError");
+    }) as unknown as typeof fetch;
+    const r = await generateReply("k", "m", ctx({ kind: "other", comment: "That one friend" }), [], f, ["backup"]);
+    expect(r).toMatchObject({ text: "", source: "fallback", transient: true });
+    expect(r.reason).toContain("m: 503");
+    expect(r.reason).toContain("backup: network");
+  });
+
+  it("does not ask the backup model when Gemma's reply fails the validator", async () => {
+    const f = gemmaReturning("Sure! www.scam.example");
+    const r = await generateReply("k", "m", ctx({ kind: "other", comment: "😢" }), [], f, ["backup"]);
+    expect(r).toMatchObject({ source: "fallback", reason: "invalid:link" });
+    expect(r.transient).toBeUndefined();
+    expect(f).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats a body that times out after a 200 as transient and asks the next backup", async () => {
+    let n = 0;
+    const f = vi.fn(async () => {
+      n++;
+      if (n === 1) return new Response("high demand", { status: 503 });
+      if (n === 2) {
+        const body = new ReadableStream({
+          start(c) {
+            c.error(new DOMException("timed out", "TimeoutError"));
+          },
+        });
+        return new Response(body, { status: 200 });
+      }
+      return Response.json({ candidates: [{ content: { parts: [{ text: "Har kisi ka ek aisa dost hota hai" }] } }] });
+    }) as unknown as typeof fetch;
+    const r = await generateReply("k", "m", ctx({ kind: "other", comment: "That one friend" }), [], f, ["b1", "b2"]);
+    expect(r).toEqual({ text: "Har kisi ka ek aisa dost hota hai", source: "gemma" });
+  });
+
+  it("keeps a complete but malformed body final (bad_json)", async () => {
+    const f = vi.fn(async () => new Response("{not json", { status: 200 })) as unknown as typeof fetch;
+    const r = await generateReply("k", "m", ctx({ kind: "other", comment: "😢" }), [], f, ["backup"]);
+    expect(r).toMatchObject({ source: "fallback", reason: "m: bad_json" });
+    expect(r.transient).toBeUndefined();
+    expect(f).toHaveBeenCalledTimes(1);
+  });
+
+  it("is not transient on a 400", async () => {
+    const r = await generateReply("k", "m", ctx({ kind: "other", comment: "😢" }), [], (async () =>
+      new Response("bad", { status: 400 })) as unknown as typeof fetch, ["backup"]);
+    expect(r.transient).toBeUndefined();
   });
 
   it("uses templates when there is no API key", async () => {
