@@ -6,7 +6,8 @@
  *   GET https://api.supadata.ai/v1/transcript?url=<permalink>&text=true   (x-api-key)
  *     200 { content, lang }         done
  *     202 { jobId }                 still working: poll GET /v1/transcript/<jobId>
- *                                   until status is completed or failed
+ *                                   until status is completed or failed. The job is
+ *                                   charged, so any failure from here on is final.
  *     206 transcript-unavailable    no speech: final
  *     403 / 404                     private, restricted or gone: final
  *     429 / 5xx / network           temporary: the next run tries again
@@ -47,6 +48,9 @@ export async function supadataScript(
   sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
 ): Promise<SupadataResult> {
   const headers = { "x-api-key": apiKey };
+  // Once Supadata accepts a job it's charged. Any failure after that is final,
+  // so a later run doesn't start (and pay for) another job for the same Reel.
+  let jobAccepted = false;
   try {
     const res = await fetchImpl(`${API}/transcript?url=${encodeURIComponent(reelUrl)}&text=true`, {
       headers,
@@ -60,15 +64,15 @@ export async function supadataScript(
 
     if (res.status === 202) {
       if (!body.jobId) return { ok: false, error: "supadata_no_job_id", final: false };
+      jobAccepted = true;
       const jobUrl = `${API}/transcript/${encodeURIComponent(body.jobId)}`;
       for (let i = 0; ; i++) {
-        if (i >= POLL_MAX) return { ok: false, error: "supadata_job_timeout", final: false };
+        if (i >= POLL_MAX) return { ok: false, error: "supadata_job_timeout", final: true };
         await sleep(POLL_EVERY_MS);
         const poll = await fetchImpl(jobUrl, { headers, signal: AbortSignal.timeout(10_000) });
-        if (!poll.ok) return { ok: false, error: `supadata_poll_${poll.status}`, final: false };
+        if (!poll.ok) return { ok: false, error: `supadata_poll_${poll.status}`, final: true };
         body = (await poll.json()) as TranscriptBody;
         if (body.status === "completed") break;
-        // final: a job is charged up front, so don't start one every hour for a day
         if (body.status === "failed") return { ok: false, error: `supadata_job_failed ${JSON.stringify(body.error ?? null).slice(0, 200)}`, final: true };
       }
     }
@@ -79,6 +83,6 @@ export async function supadataScript(
     const script = scriptForPrompt(c ? `Voiceover: ${spoken}\n\nCaption: ${c}` : `Voiceover: ${spoken}`);
     return script ? { ok: true, script } : { ok: false, error: "supadata_no_speech", final: true };
   } catch (err) {
-    return { ok: false, error: `supadata: ${String(err)}`, final: false };
+    return { ok: false, error: `supadata: ${String(err)}`, final: jobAccepted };
   }
 }

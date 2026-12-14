@@ -272,6 +272,25 @@ describe("discoverReels with the downloader", () => {
     expect((await reelRow("r-big"))!.script_source).toBe("caption_only");
   });
 
+  it("gives up after a day of temporary failures, and tells you once", async () => {
+    const now = Date.now();
+    withDownloader([reel("r-1", { media_url: undefined })], () => dlError(503, "busy", true));
+    await discoverReels(dlEnv(), "tok", now);
+    expect((await reelRow("r-1"))!.script_source).toBe("caption");
+    const logs = vi.spyOn(console, "log");
+    const late = await discoverReels(dlEnv(), "tok", now + VIDEO_RETRY_MS + HOUR);
+    expect(late.failed).toEqual([]);
+    expect((await reelRow("r-1"))!.script_source).toBe("caption_only");
+    await discoverReels(dlEnv(), "tok", now + VIDEO_RETRY_MS + 2 * HOUR);
+    expect(logs.mock.calls.filter((c) => String(c[0]).includes("discover.script_unavailable"))).toHaveLength(1);
+  });
+
+  it("without any provider key, a Reel without media_url still ends as caption_only", async () => {
+    fakeWorld([reel("r-1", { media_url: undefined })]);
+    await discoverReels(env, "tok", Date.now());
+    expect((await reelRow("r-1"))!.script_source).toBe("caption_only");
+  });
+
   it("alerts when the downloader needs a fresh login", async () => {
     withDownloader([reel("r-1", { media_url: undefined })], () => dlError(503, "login_required", true));
     const logs = vi.spyOn(console, "error");
@@ -301,6 +320,19 @@ describe("fetchFromDownloader", () => {
 
   it("returns the video", async () => {
     expect(await call(mp4())).toMatchObject({ ok: true, mime: "video/mp4" });
+  });
+
+  it("treats a JSON null error body like no body", async () => {
+    expect(await call(new Response("null", { status: 502, headers: { "content-type": "application/json" } }))).toEqual({ ok: false, error: "http_502", retryable: true });
+  });
+
+  it("still classifies the answer when its body can't be cancelled", async () => {
+    const broken = (type: string, length: string) => {
+      const body = new ReadableStream({ start: (c) => c.error(new Error("body failed")) });
+      return new Response(body, { headers: { "content-type": type, "content-length": length } });
+    };
+    expect(await call(broken("text/html", "5"))).toEqual({ ok: false, error: "not_video:text/html", retryable: true });
+    expect(await call(broken("video/mp4", String(MAX_VIDEO_BYTES + 1)))).toMatchObject({ ok: false, retryable: false });
   });
 
   it("refuses an answer that isn't a video, like Cloudflare Access's login page", async () => {
@@ -410,5 +442,14 @@ describe("supadataScript", () => {
     expect(await run(() => Response.json({ content: "  " }))).toMatchObject({ ok: false, error: "supadata_no_speech", final: true });
     expect(await run(() => new Response("{}", { status: 503 }))).toMatchObject({ ok: false, final: false });
     expect(await run(() => Promise.reject(new TypeError("network")))).toMatchObject({ ok: false, final: false });
+  });
+
+  it("never starts a second paid job: a poll that fails or times out after a job is accepted is final", async () => {
+    const accepted = (poll: () => Response | Promise<Response>) =>
+      supadataScript("k", "u", null, (async (input: RequestInfo | URL) =>
+        String(input).includes("/transcript?") ? Response.json({ jobId: "j" }, { status: 202 }) : poll()) as typeof fetch, noSleep);
+    expect(await accepted(() => new Response("{}", { status: 503 }))).toMatchObject({ ok: false, error: "supadata_poll_503", final: true });
+    expect(await accepted(() => Promise.reject(new TypeError("network")))).toMatchObject({ ok: false, final: true });
+    expect(await accepted(() => Response.json({ status: "active" }))).toMatchObject({ ok: false, error: "supadata_job_timeout", final: true });
   });
 });

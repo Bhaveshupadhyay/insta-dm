@@ -102,12 +102,19 @@ export async function discoverReels(
   // 2. Write the script from the video, for Reels that only have their caption.
   //    With media_url: Gemini watches the video. Without (copyrighted audio):
   //    see scriptWithoutMediaUrl.
-  if (!env.GEMINI_API_KEY && !env.SUPADATA_API_KEY) return out;
-  const due = reels.filter((m) => {
+  //    A Reel with a video needs Gemini; one without goes to the downloader or
+  //    Supadata, or gives up at once when neither is set up.
+  const due: IgMedia[] = [];
+  for (const m of reels) {
     const r = known.get(m.id)!;
-    // a Reel with a video needs Gemini; one without goes to the downloader or Supadata (or gives up)
-    return r.script_source === "caption" && r.created_at > now - VIDEO_RETRY_MS && (!m.media_url || Boolean(env.GEMINI_API_KEY));
-  });
+    if (r.script_source !== "caption") continue;
+    if (r.created_at > now - VIDEO_RETRY_MS) {
+      if (!m.media_url || env.GEMINI_API_KEY) due.push(m);
+    } else if (!m.media_url) {
+      // tried for a day without luck (e.g. the downloader kept failing): stop, and tell you once
+      await giveUp(env, m, "retried_for_a_day");
+    }
+  }
   let attempts = 0;
   for (const m of due) {
     // A Reel with nothing to fetch (no video, no way to get one) fails at once

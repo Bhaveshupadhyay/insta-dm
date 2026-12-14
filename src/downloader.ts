@@ -46,7 +46,8 @@ export async function fetchFromDownloader(env: Env, reelUrl: string, fetchImpl: 
   }
 
   if (!res.ok) {
-    const body = (await res.json().catch(() => ({}))) as { error?: unknown; retryable?: unknown };
+    const parsed: unknown = await res.json().catch(() => null);
+    const body = (parsed && typeof parsed === "object" ? parsed : {}) as { error?: unknown; retryable?: unknown };
     const error = typeof body.error === "string" ? body.error : `http_${res.status}`;
     // Without a JSON answer (Cloudflare's own error page), trust the status.
     const retryable = typeof body.retryable === "boolean" ? body.retryable : res.status === 429 || res.status >= 500;
@@ -55,12 +56,12 @@ export async function fetchFromDownloader(env: Env, reelUrl: string, fetchImpl: 
   const type = (res.headers.get("content-type") ?? "").split(";")[0].trim();
   // Cloudflare Access answers its login page with 200 when the service token is wrong.
   if (!type.startsWith("video/")) {
-    await res.body?.cancel();
+    await cancel(res);
     return { ok: false, error: `not_video:${type || "none"}`, retryable: true };
   }
   const length = Number(res.headers.get("content-length") ?? 0);
   if (length > MAX_VIDEO_BYTES) {
-    await res.body?.cancel();
+    await cancel(res);
     return { ok: false, error: `too_large:${length}`, retryable: false };
   }
   try {
@@ -69,5 +70,14 @@ export async function fetchFromDownloader(env: Env, reelUrl: string, fetchImpl: 
     return { ok: true, bytes, mime: type };
   } catch (err) {
     return { ok: false, error: `read: ${String(err)}`, retryable: true };
+  }
+}
+
+/** Drop an unread body; a body that already broke can't be cancelled, which is fine. */
+async function cancel(res: Response): Promise<void> {
+  try {
+    await res.body?.cancel();
+  } catch {
+    // the result we return doesn't depend on it
   }
 }
