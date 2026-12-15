@@ -43,12 +43,12 @@ export async function claimComment(
   const inserted = await db
     .prepare(
       `INSERT INTO comments
-         (comment_id, media_id, user_id, username, text, commented_at,
+         (comment_id, media_id, user_id, username, text, commented_at, parent_id,
           dm_status, attempts, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'sending', 1, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'sending', 1, ?)
        ON CONFLICT(comment_id) DO NOTHING`,
     )
-    .bind(msg.comment_id, msg.media_id, msg.user_id, msg.username, msg.text, msg.ts, now)
+    .bind(msg.comment_id, msg.media_id, msg.user_id, msg.username, msg.text, msg.ts, msg.parent_id ?? null, now)
     .run();
   if (inserted.meta.changes === 1) return { attempts: 1, approved: false };
 

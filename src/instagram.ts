@@ -171,6 +171,39 @@ export async function listComments(
   return { result: res.result, comments: data.data ?? [], next: data.paging?.next ?? null };
 }
 
+const COMMENT_FIELDS = "id,text,username,from,timestamp";
+
+/** One comment. GET /{comment_id}?fields=id,text,username,from,timestamp */
+export async function getComment(env: Env, token: string, commentId: string): Promise<{ result: IgResult; comment: IgComment | null }> {
+  const res = await igGet(`${graphBase(env)}/${encodeURIComponent(commentId)}?fields=${COMMENT_FIELDS}`, token);
+  const c = res.data as IgComment | null;
+  return { result: res.result, comment: res.result.outcome === "ok" && c?.id ? c : null };
+}
+
+/**
+ * Every reply under a top-level comment, following pages up to `maxPages`.
+ * GET /{comment_id}/replies?fields=id,text,username,from,timestamp&limit=50
+ */
+export async function listReplies(
+  env: Env,
+  token: string,
+  commentId: string,
+  maxPages = 5,
+): Promise<{ result: IgResult; replies: IgComment[] }> {
+  let url: string | null = `${graphBase(env)}/${encodeURIComponent(commentId)}/replies?fields=${COMMENT_FIELDS}&limit=50`;
+  const replies: IgComment[] = [];
+  let result: IgResult = { outcome: "ok", status: 200 };
+  for (let page = 0; url && page < maxPages; page++) {
+    const res = await igGet(url, token);
+    result = res.result;
+    if (result.outcome !== "ok") return { result, replies };
+    const data = (res.data ?? {}) as { data?: IgComment[]; paging?: { next?: string } };
+    replies.push(...(data.data ?? []));
+    url = data.paging?.next ?? null;
+  }
+  return { result, replies };
+}
+
 export interface IgMedia {
   id: string;
   caption?: string;

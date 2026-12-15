@@ -31,6 +31,11 @@ export interface Env {
   REPLY_BACKUP_MODELS?: string;
   /** Watches new Reels to write their script, e.g. gemini-flash-latest. */
   GEMINI_VIDEO_MODEL: string;
+  /**
+   * Most public replies the bot posts under one top-level comment, counting
+   * its reply to the comment itself. Default 3; a Reel's max_thread_replies overrides it.
+   */
+  MAX_THREAD_REPLIES?: string;
 
   // secrets
   IG_APP_SECRET: string;
@@ -65,6 +70,8 @@ export interface CommentMessage {
   text: string | null;
   /** When the comment was made, ms since epoch. */
   ts: number;
+  /** The top-level comment this one replies to; absent for a top-level comment. */
+  parent_id?: string | null;
 }
 
 /** What the comments consumer puts on the public-replies queue. */
@@ -99,6 +106,8 @@ export interface ReelRow {
   /** manual | video | transcript | caption | caption_only */
   script_source: string | null;
   public_reply_rate: number;
+  /** Most bot replies under one top-level comment; null = MAX_THREAD_REPLIES. */
+  max_thread_replies?: number | null;
   enabled: number;
   created_at: number;
 }

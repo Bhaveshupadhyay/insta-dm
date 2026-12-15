@@ -60,8 +60,16 @@ describe("extractComments", () => {
       user_id: "1111",
       username: "fan_one",
       text: "link plz",
+      parent_id: null,
       ts: 1797050000 * 1000,
     });
+  });
+  it("keeps parent_id on a reply in a thread", () => {
+    const out = extractComments(
+      { entry: [{ time: 1, changes: [{ field: "comments", value: { id: "r1", text: "thanks!", parent_id: "c-1001", from: { id: "1111" }, media: { id: "reel-1" } } }] }] },
+      0,
+    );
+    expect(out[0]).toMatchObject({ comment_id: "r1", parent_id: "c-1001" });
   });
   it("ignores other fields and incomplete values", () => {
     const out = extractComments(
