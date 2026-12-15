@@ -46,9 +46,33 @@ export function isTagOnly(text: string | null | undefined): boolean {
 /** A comment with no text at all: a GIF or sticker. Nothing to reply to. */
 export const hasNoText = (text: string | null | undefined): boolean => text === null || (typeof text === "string" && !text.trim());
 
-/** Which kind of reply a comment gets; null = none. Tag-only comments get none. */
-export function replyKind(dmStatus: string, label: string | null, text?: string | null): ReplyKind | null {
-  if (hasNoText(text) || isTagOnly(text)) return null;
+const MENTION_RE = /@([\p{L}\p{N}_.]+)/gu;
+
+/** The comment without @mentions of our own account ("@justmoodbites 😢" → " 😢"). */
+export function withoutOwnMentions(text: string, ownUsername?: string): string {
+  const own = ownUsername?.trim().replace(/^@/, "").toLowerCase();
+  if (!own) return text;
+  return text.replace(MENTION_RE, (m, name: string) => (name.replace(/\.+$/, "").toLowerCase() === own ? "" : m));
+}
+
+/**
+ * Tags another account: "@simra phir kb? 😂", "mera bhai jaisa dost @sajjad love you".
+ * The comment is talking to that friend, not to us, so a reply from us would be
+ * answering someone else's conversation.
+ */
+export function mentionsOthers(text: string | null | undefined, ownUsername?: string): boolean {
+  if (!text) return false;
+  return /@[\p{L}\p{N}_.]+/u.test(withoutOwnMentions(text, ownUsername));
+}
+
+/**
+ * Which kind of reply a comment gets; null = none. Comments that tag someone
+ * else, tag-only comments and ones with no text get none. `ownUsername` is our
+ * account: tagging it ("@justmoodbites 😢") is talking to us and still gets a reply.
+ */
+export function replyKind(dmStatus: string, label: string | null, text?: string | null, ownUsername?: string): ReplyKind | null {
+  if (typeof text === "string") text = withoutOwnMentions(text, ownUsername);
+  if (hasNoText(text) || isTagOnly(text) || mentionsOthers(text)) return null;
   if (dmStatus === "sent" || dmStatus === "dry_run") return "dm_sent";
   if (dmStatus !== "skipped") return null; // review, duplicate_user, failed, expired, pending…
   if (label === "question") return "question";
@@ -125,7 +149,7 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
     log("info", "replies.not_queued", { comment_id, reply_status: row?.reply_status ?? null });
     return msg.ack();
   }
-  const kind = replyKind(row.dm_status, row.label, row.text);
+  const kind = replyKind(row.dm_status, row.label, row.text, env.IG_USERNAME);
   if (!kind) {
     await setReplyStatus(env.DB, comment_id, "skipped", now);
     return msg.ack();
