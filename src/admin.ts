@@ -209,14 +209,7 @@ async function upsertReel(env: Env, b: Record<string, unknown>) {
     }
     rate = b.public_reply_rate;
   }
-  let maxThread: number | null | undefined;
-  if (b.max_thread_replies !== undefined) {
-    const n = b.max_thread_replies;
-    if (n !== null && (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > MAX_THREAD_REPLIES_LIMIT)) {
-      throw new HttpError(400, `max_thread_replies must be a whole number from 1 to ${MAX_THREAD_REPLIES_LIMIT}, or null for the default`);
-    }
-    maxThread = n as number | null;
-  }
+  const maxThread = parseMaxThreadReplies(b.max_thread_replies);
   if (b.title !== undefined && b.title !== null && typeof b.title !== "string") throw new HttpError(400, "title must be a string");
   if (b.enabled !== undefined && typeof b.enabled !== "boolean") throw new HttpError(400, "enabled must be true or false");
 
@@ -232,7 +225,7 @@ async function upsertReel(env: Env, b: Record<string, unknown>) {
     script: script !== undefined ? script : (existing?.script ?? null),
     script_source: script !== undefined ? (script ? "manual" : null) : (existing?.script_source ?? null),
     public_reply_rate: rate ?? existing?.public_reply_rate ?? 1,
-    max_thread_replies: maxThread !== undefined ? maxThread : (existing?.max_thread_replies ?? null),
+    max_thread_replies: maxThread ?? null,
     enabled: b.enabled !== undefined ? (b.enabled ? 1 : 0) : (existing?.enabled ?? 1),
   };
   const saved = await env.DB.prepare(
@@ -241,18 +234,29 @@ async function upsertReel(env: Env, b: Record<string, unknown>) {
      ON CONFLICT(media_id) DO UPDATE SET
        title = excluded.title, keywords = excluded.keywords, dm_template = excluded.dm_template,
        faq = excluded.faq, public_reply_rate = excluded.public_reply_rate,
-       max_thread_replies = excluded.max_thread_replies, enabled = excluded.enabled,
+       enabled = excluded.enabled,
+       -- Like script: a request without "max_thread_replies" keeps the row's current value; null resets it.
+       max_thread_replies = CASE WHEN ? THEN excluded.max_thread_replies ELSE reels.max_thread_replies END,
        -- A request without "script" keeps whatever is in the row now, not what was read above
        -- (discovery or another upload may have written it since).
        script = CASE WHEN ? THEN excluded.script ELSE reels.script END,
        script_source = CASE WHEN ? THEN excluded.script_source ELSE reels.script_source END
      RETURNING *`,
   )
-    .bind(mediaId, row.title, row.keywords, row.dm_template, row.faq, row.script, row.script_source, row.public_reply_rate, row.max_thread_replies, row.enabled, Date.now(), script !== undefined ? 1 : 0, script !== undefined ? 1 : 0)
+    .bind(mediaId, row.title, row.keywords, row.dm_template, row.faq, row.script, row.script_source, row.public_reply_rate, row.max_thread_replies, row.enabled, Date.now(), maxThread !== undefined ? 1 : 0, script !== undefined ? 1 : 0, script !== undefined ? 1 : 0)
     .first<ReelRow>();
   resetReelCache();
   log("info", "admin.reel_saved", { media_id: mediaId, created: !existing });
   return { created: !existing, reel: reelOut(saved!) };
+}
+
+/** max_thread_replies: undefined = not sent, null = back to the default, else 1–MAX_THREAD_REPLIES_LIMIT. */
+function parseMaxThreadReplies(n: unknown): number | null | undefined {
+  if (n === undefined || n === null) return n;
+  if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > MAX_THREAD_REPLIES_LIMIT) {
+    throw new HttpError(400, `max_thread_replies must be a whole number from 1 to ${MAX_THREAD_REPLIES_LIMIT}, or null for the default`);
+  }
+  return n;
 }
 
 async function setReelEnabled(env: Env, mediaId: string, enabled: boolean) {

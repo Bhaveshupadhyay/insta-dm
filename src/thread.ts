@@ -37,12 +37,12 @@ export function threadReplyLimit(env: Env, reelLimit: number | null | undefined)
   return Number.isInteger(n) && n >= 1 ? n : DEFAULT_THREAD_REPLIES;
 }
 
-/** Public replies the bot has posted (or dry-run posted) under this top-level comment. */
+/** Public replies the bot has posted, may have posted, or dry-run posted under this top-level comment. */
 export async function botRepliesInThread(db: D1Database, rootId: string): Promise<number> {
   const row = await db
     .prepare(
       `SELECT COUNT(*) AS n FROM comments
-       WHERE (comment_id = ? OR parent_id = ?) AND reply_status IN ('sent', 'dry_run')`,
+       WHERE (comment_id = ? OR parent_id = ?) AND reply_status IN ('posting', 'sent', 'dry_run')`,
     )
     .bind(rootId, rootId)
     .first<{ n: number }>();
@@ -57,8 +57,15 @@ export interface CurrentComment {
   commented_at: number;
 }
 
+/** Written by our account: its user id, or its username. */
+function isOwn(c: IgComment, env: Env): boolean {
+  if (c.from?.id && c.from.id === env.IG_USER_ID) return true;
+  const own = env.IG_USERNAME?.toLowerCase();
+  return !!own && (c.username ?? c.from?.username)?.toLowerCase() === own;
+}
+
 function toMessage(c: IgComment, env: Env, fallbackTs: number): ThreadMessage {
-  const own = (!!c.from?.id && c.from.id === env.IG_USER_ID) || (!!env.IG_USERNAME && c.username?.toLowerCase() === env.IG_USERNAME.toLowerCase());
+  const own = isOwn(c, env);
   const name = c.username ?? c.from?.username;
   return {
     id: c.id,
@@ -69,11 +76,47 @@ function toMessage(c: IgComment, env: Env, fallbackTs: number): ThreadMessage {
   };
 }
 
+function currentAsMessage(current: CurrentComment): ThreadMessage {
+  return {
+    id: current.comment_id,
+    ts: current.commented_at,
+    author: current.username ? `@${current.username}` : "someone",
+    own: false,
+    text: current.text ?? "",
+  };
+}
+
+/**
+ * DRY_RUN replies were never posted, so Instagram doesn't list them: add the
+ * ones saved in D1, each just after the comment it answered.
+ */
+async function addDryRunReplies(db: D1Database, rootId: string, root: ThreadMessage, byId: Map<string, ThreadMessage>) {
+  const { results } = await db
+    .prepare(
+      `SELECT comment_id, reply_text, updated_at FROM comments
+       WHERE (comment_id = ? OR parent_id = ?) AND reply_status = 'dry_run' AND reply_text IS NOT NULL`,
+    )
+    .bind(rootId, rootId)
+    .all<{ comment_id: string; reply_text: string; updated_at: number }>();
+  for (const d of results) {
+    const answered = d.comment_id === rootId ? root : byId.get(d.comment_id);
+    const ts = Math.max(d.updated_at, (answered?.ts ?? 0) + 1);
+    byId.set(`dry:${d.comment_id}`, { id: `dry:${d.comment_id}`, ts, author: "You", own: true, text: d.reply_text });
+  }
+}
+
+const byTime = (a: ThreadMessage, b: ThreadMessage) => a.ts - b.ts || (a.id < b.id ? -1 : 1);
+
+/** Messages up to `cur`, oldest first, with `cur` last whatever its timestamp says. */
+function upTo(messages: Iterable<ThreadMessage>, cur: ThreadMessage): ThreadMessage[] {
+  const before = [...messages].filter((m) => m.id !== cur.id && byTime(m, cur) < 0).sort(byTime);
+  return [...before, cur];
+}
+
 /**
  * The thread up to and including `current`, oldest first, with the top-level
  * comment first. Replies posted after `current` are left out: they get their
- * own reply. In DRY_RUN the bot's replies were never posted, so the ones saved
- * in D1 are put back in after the comment they answered.
+ * own reply.
  */
 export async function fetchThread(
   env: Env,
@@ -89,36 +132,11 @@ export async function fetchThread(
   const root = toMessage(rootRes.comment, env, 0);
   const byId = new Map<string, ThreadMessage>();
   for (const r of repliesRes.replies) if (r.id !== rootId) byId.set(r.id, toMessage(r, env, current.commented_at));
-
   // Instagram may not list a brand-new reply yet.
-  if (!byId.has(current.comment_id)) {
-    byId.set(current.comment_id, {
-      id: current.comment_id,
-      ts: current.commented_at,
-      author: current.username ? `@${current.username}` : "someone",
-      own: false,
-      text: current.text ?? "",
-    });
-  }
+  if (!byId.has(current.comment_id)) byId.set(current.comment_id, currentAsMessage(current));
+  await addDryRunReplies(env.DB, rootId, root, byId);
 
-  const { results: dry } = await env.DB.prepare(
-    `SELECT comment_id, reply_text, updated_at FROM comments
-     WHERE (comment_id = ? OR parent_id = ?) AND reply_status = 'dry_run' AND reply_text IS NOT NULL`,
-  )
-    .bind(rootId, rootId)
-    .all<{ comment_id: string; reply_text: string; updated_at: number }>();
-  for (const d of dry) {
-    const answered = d.comment_id === rootId ? root : byId.get(d.comment_id);
-    const ts = Math.max(d.updated_at, (answered?.ts ?? 0) + 1);
-    byId.set(`dry:${d.comment_id}`, { id: `dry:${d.comment_id}`, ts, author: "You", own: true, text: d.reply_text });
-  }
-
-  const cur = byId.get(current.comment_id)!;
-  const messages = [...byId.values()]
-    .filter((m) => m.id === cur.id || m.ts < cur.ts || (m.ts === cur.ts && m.id < cur.id))
-    .sort((a, b) => a.ts - b.ts || (a.id < b.id ? -1 : 1));
-  // The comment we're replying to goes last, whatever its timestamp says.
-  return { ok: true, root, messages: [...messages.filter((m) => m.id !== cur.id), cur] };
+  return { ok: true, root, messages: upTo(byId.values(), byId.get(current.comment_id)!) };
 }
 
 const size = (ms: ThreadMessage[]) => ms.reduce((n, m) => n + m.text.length + m.author.length + 2, 0);

@@ -81,7 +81,8 @@ export interface ReplyMessage {
   action?: "like";
 }
 
-export type ReplyStatus = "pending" | "queued" | "sent" | "skipped" | "failed" | "dry_run";
+/** posting: the POST to Instagram may have gone out; never posted again. */
+export type ReplyStatus = "pending" | "queued" | "posting" | "sent" | "skipped" | "failed" | "dry_run";
 
 export type DmStatus =
   | "pending"

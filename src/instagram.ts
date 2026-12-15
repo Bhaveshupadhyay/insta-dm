@@ -173,32 +173,44 @@ export async function listComments(
 
 const COMMENT_FIELDS = "id,text,username,from,timestamp";
 
+/** An HTTP 200 whose body isn't what we asked for: worth trying again, never a success. */
+const unusableBody = (res: IgResult): IgResult => ({ ...res, outcome: "transient", message: "unusable response body" });
+
 /** One comment. GET /{comment_id}?fields=id,text,username,from,timestamp */
 export async function getComment(env: Env, token: string, commentId: string): Promise<{ result: IgResult; comment: IgComment | null }> {
   const res = await igGet(`${graphBase(env)}/${encodeURIComponent(commentId)}?fields=${COMMENT_FIELDS}`, token);
+  if (res.result.outcome !== "ok") return { result: res.result, comment: null };
   const c = res.data as IgComment | null;
-  return { result: res.result, comment: res.result.outcome === "ok" && c?.id ? c : null };
+  return typeof c?.id === "string" ? { result: res.result, comment: c } : { result: unusableBody(res.result), comment: null };
 }
 
+/** Most reply pages read for one thread (50 each). */
+export const MAX_REPLY_PAGES = 10;
+
 /**
- * Every reply under a top-level comment, following pages up to `maxPages`.
+ * Every reply under a top-level comment.
  * GET /{comment_id}/replies?fields=id,text,username,from,timestamp&limit=50
+ * A thread with more than `maxPages` pages is not returned in part: the
+ * result is `permanent` ("thread too long"), since a reply written from part
+ * of the conversation could answer the wrong thing.
  */
 export async function listReplies(
   env: Env,
   token: string,
   commentId: string,
-  maxPages = 5,
+  maxPages = MAX_REPLY_PAGES,
 ): Promise<{ result: IgResult; replies: IgComment[] }> {
   let url: string | null = `${graphBase(env)}/${encodeURIComponent(commentId)}/replies?fields=${COMMENT_FIELDS}&limit=50`;
   const replies: IgComment[] = [];
   let result: IgResult = { outcome: "ok", status: 200 };
-  for (let page = 0; url && page < maxPages; page++) {
+  for (let page = 0; url; page++) {
+    if (page === maxPages) return { result: { ...result, outcome: "permanent", message: "thread too long" }, replies: [] };
     const res = await igGet(url, token);
     result = res.result;
-    if (result.outcome !== "ok") return { result, replies };
-    const data = (res.data ?? {}) as { data?: IgComment[]; paging?: { next?: string } };
-    replies.push(...(data.data ?? []));
+    if (result.outcome !== "ok") return { result, replies: [] };
+    const data = res.data as { data?: unknown; paging?: { next?: string } } | null;
+    if (!data || !Array.isArray(data.data)) return { result: unusableBody(result), replies: [] };
+    replies.push(...(data.data as IgComment[]));
     url = data.paging?.next ?? null;
   }
   return { result, replies };

@@ -312,13 +312,15 @@ async function callModel(
   } catch (err) {
     return { ok: false, error: `network: ${String(err)}`, transient: true };
   }
-  let body: GemmaResponse;
+  let text: string;
   try {
-    body = JSON.parse(raw) as GemmaResponse;
+    const body: unknown = JSON.parse(raw);
+    // JSON null, an array or a bare value: not a generateContent response.
+    if (!body || typeof body !== "object" || Array.isArray(body)) return { ok: false, error: "bad_json", transient: false };
+    text = pick(body as GemmaResponse);
   } catch {
     return { ok: false, error: "bad_json", transient: false };
   }
-  const text = pick(body);
   return text ? { ok: true, text } : { ok: false, error: "empty_output", transient: false };
 }
 

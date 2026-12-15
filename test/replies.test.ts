@@ -341,6 +341,40 @@ describe("public-replies consumer", () => {
     expect(await env.TOKENS.get("paused")).toContain("replies:auth:190");
   });
 
+  it("marks the reply posting before the POST, so a retry never posts it twice", async () => {
+    await env.TOKENS.put("ig_token", JSON.stringify({ access_token: "tok" }));
+    await queuedRow();
+    let statusDuringPost: unknown;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input: RequestInfo | URL) => {
+      if (String(input).includes("generativelanguage")) return gemma("Check your DMs yaar")();
+      statusDuringPost = (await commentRow("c-1"))!.reply_status;
+      return Response.json({ id: "reply-1" }); // Instagram took it
+    });
+    // …and then saving `sent` fails.
+    await env.DB.prepare(
+      "CREATE TRIGGER no_sent BEFORE UPDATE OF reply_status ON comments WHEN NEW.reply_status = 'sent' BEGIN SELECT RAISE(ABORT, 'D1 down'); END",
+    ).run();
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await runReplies("c-1", live)).toMatchObject({ retried: true });
+    expect(statusDuringPost).toBe("posting");
+    expect(await commentRow("c-1")).toMatchObject({ reply_status: "posting", reply_text: "Check your DMs yaar" });
+    expect(errors.mock.calls.map(([l]) => String(l)).join("\n")).toContain("replies.process_failed");
+    await env.DB.prepare("DROP TRIGGER no_sent").run();
+
+    const spy = vi.spyOn(globalThis, "fetch");
+    spy.mockClear();
+    expect(await runReplies("c-1", live, 2)).toMatchObject({ acked: true, retried: false });
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("puts the reply back to queued when Instagram surely didn't post it", async () => {
+    await env.TOKENS.put("ig_token", JSON.stringify({ access_token: "tok" }));
+    await queuedRow();
+    mockFetch({ gemma: gemma("Check your DMs yaar"), ig: () => new Response("oops", { status: 500 }) });
+    expect(await runReplies("c-1", live)).toMatchObject({ retried: true });
+    expect((await commentRow("c-1"))!.reply_status).toBe("queued");
+  });
+
   it("holds replies while paused", async () => {
     await env.TOKENS.put("paused", '{"reason":"manual"}');
     await queuedRow();
@@ -433,6 +467,17 @@ describe("reply threads", () => {
     expect((await commentRow("c-1"))!.reply_status).toBe("skipped");
   });
 
+  it("counts a reply that may have been posted toward the limit", async () => {
+    await answeredRow("root", null, "Taj Exotica!");
+    await answeredRow("r-2", "root", "Around 9k a night");
+    await answeredRow("r-3", "root", "Yes, breakfast too", "posting");
+    await queuedRow({ text: "pool bhi hai?", parent_id: "root", username: "riya", dm_status: "skipped", label: "question" });
+    const spy = vi.spyOn(globalThis, "fetch");
+    expect((await runReplies("c-1", live)).acked).toBe(true);
+    expect((await commentRow("c-1"))!.reply_status).toBe("skipped");
+    expect(spy).not.toHaveBeenCalled();
+  });
+
   it("counts dry-run replies toward the limit and shows them in the thread", async () => {
     await answeredRow("root", null, "Taj Exotica, Benaulim!", "dry_run", T0 + 30_000);
     await queuedRow({ text: "is breakfast included?", parent_id: "root", username: "riya", dm_status: "skipped", label: "question", ts: T0 + 120_000 });
@@ -455,6 +500,33 @@ describe("reply threads", () => {
     mockFetch({ ig: () => Response.json({ error: { code: 100, error_subcode: 33, message: "does not exist" } }, { status: 400 }) });
     expect((await runReplies("c-1", live)).acked).toBe(true);
     expect((await commentRow("c-1"))!.reply_status).toBe("skipped");
+  });
+
+  it.each([
+    ["the top-level comment", (url: string) => (url.includes("/root?") ? new Response("<html>", { status: 200 }) : Response.json({ data: [] }))],
+    ["the reply list", (url: string) => (url.includes("/root?") ? Response.json(igComment("root", "Which hotel?", RIYA, T0)) : Response.json({ oops: true }))],
+  ])("tries again later when %s comes back as an unusable 200", async (_, ig) => {
+    await queuedRow({ text: "is breakfast included?", parent_id: "root", dm_status: "skipped", label: "question" });
+    const spy = mockFetch({ ig });
+    expect(await runReplies("c-1", live)).toMatchObject({ retried: true });
+    expect(spy.mock.calls.some(([u]) => String(u).includes("generativelanguage"))).toBe(false);
+    expect((await commentRow("c-1"))!.reply_status).toBe("queued");
+  });
+
+  it("skips rather than reply from part of a thread too long to read whole", async () => {
+    await queuedRow({ text: "is breakfast included?", parent_id: "root", dm_status: "skipped", label: "question" });
+    let pages = 0;
+    const spy = mockFetch({
+      ig: (url) => {
+        if (url.includes("/root?")) return Response.json(igComment("root", "Which hotel?", RIYA, T0));
+        pages++;
+        return Response.json({ data: [igComment(`p${pages}`, "hi", RIYA, T0 + pages)], paging: { next: `https://graph.instagram.com/v/root/replies?after=${pages}` } });
+      },
+    });
+    expect((await runReplies("c-1", live)).acked).toBe(true);
+    expect(pages).toBe(10);
+    expect((await commentRow("c-1"))!.reply_status).toBe("skipped");
+    expect(spy.mock.calls.some(([u]) => String(u).includes("generativelanguage"))).toBe(false);
   });
 
   it("summarizes a long thread once, saves it, and reuses it for the next reply", async () => {

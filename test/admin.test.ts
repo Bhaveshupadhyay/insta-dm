@@ -112,10 +112,21 @@ describe("reels", () => {
     [{ media_id: "reel-1", enabled: "yes" }, "enabled"],
     [{ media_id: "reel-1", script: 5 }, "script"],
     [{ media_id: "reel-1", script: "x".repeat(4001) }, "at most 4000"],
+    [{ media_id: "reel-1", max_thread_replies: 0 }, "max_thread_replies"],
+    [{ media_id: "reel-1", max_thread_replies: 2.5 }, "max_thread_replies"],
+    [{ media_id: "reel-1", max_thread_replies: 51 }, "max_thread_replies"],
   ])("rejects %o", async (body, msg) => {
     const r = await call("POST", "/admin/reels", body);
     expect(r.status).toBe(400);
     expect(r.data.error).toContain(msg);
+  });
+
+  it("sets max_thread_replies, keeps it when left out and resets it with null", async () => {
+    expect((await call("POST", "/admin/reels", { media_id: "reel-1", max_thread_replies: 5 })).data.reel.max_thread_replies).toBe(5);
+    expect((await call("POST", "/admin/reels", { media_id: "reel-1", title: "New title" })).data.reel.max_thread_replies).toBe(5);
+    await env.DB.prepare("UPDATE reels SET max_thread_replies = 1 WHERE media_id = 'reel-1'").run();
+    expect((await call("POST", "/admin/reels", { media_id: "reel-1", title: "Again" })).data.reel.max_thread_replies).toBe(1);
+    expect((await call("POST", "/admin/reels", { media_id: "reel-1", max_thread_replies: null })).data.reel.max_thread_replies).toBeNull();
   });
 
   it("disables and re-enables a Reel", async () => {

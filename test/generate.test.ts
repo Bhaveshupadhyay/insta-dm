@@ -279,6 +279,13 @@ describe("generateReply", () => {
     expect(r400).toMatchObject({ source: "none", transient: false });
   });
 
+  it.each(["null", "[]", "42"])("treats a 200 with body %s as a failed model and asks the backup", async (bad) => {
+    const f = vi.fn(async (url: string) =>
+      url.includes("/backup:") ? Response.json({ candidates: [{ content: { parts: [{ text: "Sending you a hug yaar" }] } }] }) : new Response(bad, { status: 200 }),
+    ) as unknown as typeof fetch;
+    expect(await generateReply("k", "m", ctx({ kind: "other", comment: "😢" }), [], f, ["backup"])).toEqual({ text: "Sending you a hug yaar", source: "gemma" });
+  });
+
   it("returns no reply when there is no API key", async () => {
     const r = await generateReply(undefined, "m", ctx({ kind: "other", comment: "amazing video" }), []);
     expect(r).toEqual({ text: "", source: "none", reason: "no_api_key", transient: false });
@@ -358,6 +365,15 @@ describe("summarizeThread", () => {
     );
     const r = await summarizeThread("k", ["m", "b"], input, f as unknown as typeof fetch);
     expect(r.ok && r.summary.length).toBe(MAX_SUMMARY_CHARS);
+  });
+
+  it("moves on to the next model when one returns JSON null, without throwing", async () => {
+    const f = vi.fn(async (url: string) =>
+      url.includes("/m:") ? new Response("null", { status: 200 }) : Response.json({ candidates: [{ content: { parts: [{ text: "Riya asked which hotel." }] } }] }),
+    );
+    expect(await summarizeThread("k", ["m", "b"], input, f as unknown as typeof fetch)).toEqual({ ok: true, summary: "Riya asked which hotel." });
+    const nullOnly = vi.fn(async () => new Response("null", { status: 200 }));
+    expect(await summarizeThread("k", ["m"], input, nullOnly as unknown as typeof fetch)).toEqual({ ok: false, error: "m: bad_json" });
   });
 
   it("fails without an API key", async () => {
