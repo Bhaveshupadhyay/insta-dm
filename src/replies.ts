@@ -1,30 +1,35 @@
 import { notify } from "./alerts";
 import { processLike } from "./likes";
 import { lowerReplyRate, recentReplies, setReplyStatus } from "./db";
-import { generateReply, parseModelList, validateReply, type ReplyKind } from "./generate";
-import { getAccessToken, PAUSED_KEY, postCommentReply } from "./instagram";
+import { generateReply, parseModelList, validateReply, type ReplyKind, type ThreadPrompt } from "./generate";
+import { getAccessToken, PAUSED_KEY, postCommentReply, type IgResult } from "./instagram";
 import { log } from "./log";
 import { backoffDelay, noteUsage } from "./ratelimit";
+import { botRepliesInThread, fetchThread, threadContext, threadReplyLimit } from "./thread";
 import { isDryRun, type Env, type ReplyMessage } from "./types";
 
 const SLOW_DOWN_DELAY_S = 600;
 const PAUSED_RETRY_DELAY_S = 900;
 /**
- * While every model is overloaded, a reply waits and tries again this many
- * times (delivery attempts 1 and 2 retry) before it settles for a stock
- * template, or no reply when none fits. Must stay under the queue's
- * max_retries (3), or the message ends in the DLQ instead.
+ * While every model is down or overloaded, a reply waits and tries again on
+ * delivery attempts 1–7 (about 3 hours in all), then is skipped: there is no
+ * stock reply to fall back on. Must stay under the queue's max_retries (10),
+ * or the message ends in the DLQ instead.
  */
-const MODEL_RETRY_ATTEMPTS = 2;
+export const MODEL_RETRY_ATTEMPTS = 7;
 
-/** 2–3 min, then 4–5 min: Gemini's "high demand" spikes usually pass in minutes. */
+/** 2, 4, 8, 16, 32 min, then hourly (plus up to a minute of jitter). */
 export function modelRetryDelay(attempts: number, rand: () => number = Math.random): number {
-  return 120 * attempts + Math.floor(rand() * 60);
+  return Math.min(3600, 120 * 2 ** Math.max(0, attempts - 1)) + Math.floor(rand() * 60);
 }
 
 interface ReplyRow {
   comment_id: string;
   media_id: string;
+  parent_id: string | null;
+  username: string | null;
+  commented_at: number;
+  max_thread_replies: number | null;
   text: string | null;
   label: string | null;
   dm_status: string;
@@ -139,13 +144,15 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
 
   // 1. Re-read the row; only `queued` replies go out.
   const row = await env.DB.prepare(
-    `SELECT c.comment_id, c.media_id, c.text, c.label, c.dm_status, c.reply_status, r.title, r.faq, r.script
+    `SELECT c.comment_id, c.media_id, c.parent_id, c.username, c.commented_at, c.text, c.label, c.dm_status, c.reply_status,
+            r.title, r.faq, r.script, r.max_thread_replies
      FROM comments c JOIN reels r ON r.media_id = c.media_id
      WHERE c.comment_id = ?`,
   )
     .bind(comment_id)
     .first<ReplyRow>();
   if (!row || row.reply_status !== "queued") {
+    // `posting` too: an earlier try may have posted it, so never post again.
     log("info", "replies.not_queued", { comment_id, reply_status: row?.reply_status ?? null });
     return msg.ack();
   }
@@ -155,103 +162,209 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
     return msg.ack();
   }
 
+  // The bot replies at most N times under one top-level comment.
+  const rootId = row.parent_id ?? row.comment_id;
+  const limit = threadReplyLimit(env, row.max_thread_replies);
+  const posted = await botRepliesInThread(env.DB, rootId);
+  if (posted >= limit) {
+    await setReplyStatus(env.DB, comment_id, "skipped", now);
+    log("info", "replies.thread_limit", { comment_id, root_comment_id: rootId, posted, limit });
+    return msg.ack();
+  }
+
   if (await env.TOKENS.get(PAUSED_KEY)) {
     log("warn", "replies.paused", { comment_id });
     return msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
   }
 
-  // 2. Write it: Gemma → validator → fallback template
-  const recent = await recentReplies(env.DB, 20);
+  const models = [env.GEMMA_MODEL, ...parseModelList(env.REPLY_BACKUP_MODELS)];
+
+  // 2. A reply in a thread: read the conversation so far. Without it there is no reply.
+  const ctx = row.parent_id ? await loadThread(msg, env, row, rootId, models, now) : { thread: null, token: null };
+  if (!ctx) return; // acked or retried
+  const { thread } = ctx;
+
+  // 3. Write it: Gemma → validator. No valid reply, no post.
+  const ownInThread = thread ? [thread.root, ...thread.messages].filter((m) => m.own).map((m) => m.text) : [];
+  const recent = [...(await recentReplies(env.DB, 20)), ...ownInThread];
   const reply = await generateReply(
     env.GEMINI_API_KEY,
     env.GEMMA_MODEL,
-    { kind, comment: row.text ?? "", reelTitle: row.title, faq: row.faq, script: row.script },
+    {
+      kind,
+      comment: row.text ?? "",
+      reelTitle: row.title,
+      faq: row.faq,
+      script: row.script,
+      thread,
+      author: row.username ? `@${row.username}` : null,
+    },
     recent,
     fetch,
-    parseModelList(env.REPLY_BACKUP_MODELS),
+    models.slice(1),
   );
-  log("info", "replies.generated", { comment_id, kind, source: reply.source, reason: reply.reason, text: reply.text, attempts: msg.attempts });
-
-  // Every model was overloaded or timed out: try again in a few minutes
-  // rather than settle for a template, or for no reply when none fits.
-  if (reply.transient && msg.attempts <= MODEL_RETRY_ATTEMPTS) {
-    const delaySeconds = modelRetryDelay(msg.attempts);
-    log("warn", "replies.model_unavailable_retry", { comment_id, attempts: msg.attempts, delay_s: delaySeconds, reason: reply.reason });
-    return msg.retry({ delaySeconds });
-  }
-  // Last guard: never post text that fails the validator (e.g. every
-  // template for this kind was used in the last 20 replies).
-  const check = reply.text ? validateReply(reply.text, recent, kind) : null;
-
-  if (reply.transient) {
-    const outcome = !check
-      ? "no stock reply fits, so it was skipped"
-      : check.ok
-        ? "posting a stock reply"
-        : `the stock reply was rejected (${check.reason}), so it was skipped`;
-    await notify(
-      env,
-      "replies.model_unavailable",
-      `Gemini models stayed unavailable for a public reply after ${msg.attempts} tries; ${outcome}.`,
-      { comment_id, reason: reply.reason },
-      { cooldownS: 60 * 60 },
-    );
-  }
-
-  // Gemma couldn't reply and no stock reply fits this comment's mood.
-  if (!reply.text || !check) {
-    await setReplyStatus(env.DB, comment_id, "skipped", now);
-    log("warn", "replies.skipped_no_fitting_fallback", { comment_id, reason: reply.reason });
-    return msg.ack();
-  }
-
-  if (!check.ok) {
-    await setReplyStatus(env.DB, comment_id, "skipped", now);
-    log("warn", "replies.skipped_invalid", { comment_id, reason: check.reason });
-    return msg.ack();
-  }
+  log("info", "replies.generated", {
+    comment_id,
+    kind,
+    source: reply.source,
+    reason: reply.source === "none" ? reply.reason : undefined,
+    text: reply.text,
+    attempts: msg.attempts,
+    thread: thread ? { root_comment_id: rootId, messages: thread.messages.length, summarized: thread.summarizedCount } : undefined,
+  });
+  if (reply.source === "none") return noReply(msg, env, comment_id, reply, now);
 
   if (isDryRun(env)) {
     await setReplyStatus(env.DB, comment_id, "dry_run", now, reply.text);
     return msg.ack();
   }
+  return postReply(msg, env, row, reply.text, ctx.token, now);
+}
 
-  // 3. Post it
+/**
+ * The thread a reply belongs to, as the prompt gets it, plus the token used
+ * to read it. Null when the message was already acked or retried.
+ */
+async function loadThread(
+  msg: Message<ReplyMessage>,
+  env: Env,
+  row: ReplyRow,
+  rootId: string,
+  models: string[],
+  now: number,
+): Promise<{ thread: ThreadPrompt; token: string } | null> {
   const token = await getAccessToken(env);
+  if (!token) {
+    log("error", "replies.no_access_token", { comment_id: row.comment_id, alert: true });
+    msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
+    return null;
+  }
+  const t = await fetchThread(env, token, rootId, row);
+  if (!t.ok) {
+    await noteUsage(env, t.result.usagePct);
+    await threadReadFailed(msg, env, row, t.result, now);
+    return null;
+  }
+  const thread = await threadContext(
+    env,
+    { rootId, mediaId: row.media_id, reelTitle: row.title, root: t.root, messages: t.messages, now },
+    fetch,
+    models,
+  );
+  return { thread, token };
+}
+
+/**
+ * No model wrote a valid reply. While every model is down or overloaded,
+ * wait and try again rather than post something that wasn't written for
+ * this comment; after that, or for any other failure, skip it.
+ */
+async function noReply(msg: Message<ReplyMessage>, env: Env, commentId: string, reply: { reason: string; transient: boolean }, now: number) {
+  if (reply.transient && msg.attempts <= MODEL_RETRY_ATTEMPTS) {
+    const delaySeconds = modelRetryDelay(msg.attempts);
+    log("warn", "replies.model_unavailable_retry", { comment_id: commentId, attempts: msg.attempts, delay_s: delaySeconds, reason: reply.reason });
+    return msg.retry({ delaySeconds });
+  }
+  await setReplyStatus(env.DB, commentId, "skipped", now);
+  log("warn", "replies.skipped_no_reply", { comment_id: commentId, reason: reply.reason, attempts: msg.attempts });
+  if (reply.reason !== "no_api_key") {
+    await notify(
+      env,
+      reply.transient ? "replies.model_unavailable" : "replies.model_failed",
+      reply.transient
+        ? `Gemini models stayed unavailable for a public reply after ${msg.attempts} tries over a few hours; it was skipped, nothing was posted.`
+        : "No model wrote a valid public reply; it was skipped, nothing was posted.",
+      { comment_id: commentId, reason: reply.reason },
+      { cooldownS: 60 * 60 },
+    );
+  }
+  return msg.ack();
+}
+
+/**
+ * Post the reply. The row moves to `posting` first, so if Instagram takes
+ * the reply but saving `sent` fails, a retry finds `posting` and doesn't
+ * post twice; `posting` also counts toward the thread limit. Outcomes where
+ * Instagram surely didn't post put it back to `queued` before retrying.
+ */
+async function postReply(msg: Message<ReplyMessage>, env: Env, row: ReplyRow, text: string, token: string | null, now: number) {
+  const { comment_id } = row;
+  token ??= await getAccessToken(env);
   if (!token) {
     log("error", "replies.no_access_token", { comment_id, alert: true });
     return msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
   }
-  const res = await postCommentReply(env, token, comment_id, reply.text);
+  const claimed = await env.DB.prepare(
+    "UPDATE comments SET reply_status = 'posting', reply_text = ?, updated_at = ? WHERE comment_id = ? AND reply_status = 'queued'",
+  )
+    .bind(text, now, comment_id)
+    .run();
+  if (claimed.meta.changes !== 1) {
+    log("info", "replies.not_queued", { comment_id });
+    return msg.ack();
+  }
+
+  const res = await postCommentReply(env, token, comment_id, text);
   await noteUsage(env, res.usagePct);
   const fields = { comment_id, outcome: res.outcome, status: res.status, code: res.code, body: res.body };
+  const retryLater = async (delaySeconds: number) => {
+    await setReplyStatus(env.DB, comment_id, "queued", now);
+    return msg.retry({ delaySeconds });
+  };
 
   switch (res.outcome) {
     case "ok":
     case "already_sent":
-      await setReplyStatus(env.DB, comment_id, "sent", now, reply.text);
+      await setReplyStatus(env.DB, comment_id, "sent", now, text);
       log("info", "replies.sent", { comment_id });
       return msg.ack();
     case "spam_blocked": {
       const rate = await lowerReplyRate(env.DB, row.media_id);
       await notify(env, "replies.spam_blocked", `Instagram flagged a public reply as spam. Reply rate for Reel ${row.media_id} lowered to ${rate}.`, { ...fields, new_public_reply_rate: rate });
-      return msg.retry({ delaySeconds: SLOW_DOWN_DELAY_S });
+      return retryLater(SLOW_DOWN_DELAY_S);
     }
     case "rate_limited":
       log("warn", "replies.rate_limited", fields);
       await notify(env, "replies.rate_limited", `Instagram is rate limiting public replies (code ${res.code ?? res.status}). Retrying in ${Math.round(SLOW_DOWN_DELAY_S / 60)} min.`, fields, { cooldownS: 30 * 60 });
-      return msg.retry({ delaySeconds: SLOW_DOWN_DELAY_S });
+      return retryLater(SLOW_DOWN_DELAY_S);
     case "transient":
       log("warn", "replies.transient", { ...fields, message: res.message });
-      return msg.retry({ delaySeconds: backoffDelay(msg.attempts) });
+      return retryLater(backoffDelay(msg.attempts));
     case "auth":
     case "permission":
       await env.TOKENS.put(PAUSED_KEY, JSON.stringify({ reason: `replies:${res.outcome}:${res.code}`, at: now }));
       await notify(env, "replies.setup_error", `Paused all sending: public reply got ${res.outcome} (${res.code}).`, fields);
-      return msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
+      return retryLater(PAUSED_RETRY_DELAY_S);
     case "permanent":
       await setReplyStatus(env.DB, comment_id, "failed", now);
       log("warn", "replies.failed", fields);
       return msg.ack();
+  }
+}
+
+/**
+ * Reading a thread failed. A deleted comment or another lasting error: skip,
+ * since a reply without the conversation could answer the wrong thing. A
+ * setup error pauses sending, as for posting. Otherwise try again later.
+ */
+async function threadReadFailed(msg: Message<ReplyMessage>, env: Env, row: ReplyRow, res: IgResult, now: number) {
+  const fields = { comment_id: row.comment_id, root_comment_id: row.parent_id, outcome: res.outcome, status: res.status, code: res.code, body: res.body };
+  switch (res.outcome) {
+    case "auth":
+    case "permission":
+      await env.TOKENS.put(PAUSED_KEY, JSON.stringify({ reason: `replies:thread:${res.outcome}:${res.code}`, at: now }));
+      await notify(env, "replies.setup_error", `Paused all sending: reading a reply thread got ${res.outcome} (${res.code}).`, fields);
+      return msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
+    case "permanent": // deleted, or too long to read whole
+      await setReplyStatus(env.DB, row.comment_id, "skipped", now);
+      log("warn", "replies.thread_unreadable", fields);
+      return msg.ack();
+    case "rate_limited":
+    case "spam_blocked":
+      log("warn", "replies.thread_rate_limited", fields);
+      return msg.retry({ delaySeconds: SLOW_DOWN_DELAY_S });
+    default:
+      log("warn", "replies.thread_transient", { ...fields, message: res.message });
+      return msg.retry({ delaySeconds: backoffDelay(msg.attempts) });
   }
 }

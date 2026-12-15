@@ -94,6 +94,7 @@ export function extractComments(payload: IgWebhookPayload, now: number): Comment
         user_id: userId,
         username: v.from?.username ?? null,
         text: v.text ?? null,
+        parent_id: v.parent_id ?? null,
         // entry.time is seconds since epoch; fall back to receive time.
         ts: typeof entry.time === "number" ? entry.time * 1000 : now,
       });
