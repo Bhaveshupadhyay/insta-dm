@@ -59,6 +59,14 @@ export interface Env {
   TELEGRAM_CHAT_ID?: string;
   /** Bearer token for /admin/*. Without it the admin API answers 503. */
   ADMIN_TOKEN?: string;
+  /**
+   * Instagram Login onboarding (/connect, src/onboarding.ts): the Makable DM app's
+   * "Instagram app ID" and "Instagram app secret", and the key that signs session
+   * cookies. Without all three, /connect says it isn't set up.
+   */
+  IG_LOGIN_APP_ID?: string;
+  IG_LOGIN_APP_SECRET?: string;
+  SESSION_SECRET?: string;
 }
 
 /** What the webhook puts on the comments-in queue. */

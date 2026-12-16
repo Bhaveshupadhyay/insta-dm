@@ -4,6 +4,7 @@ import { handleComments } from "./consumer";
 import { runCron } from "./cron";
 import { handleDeadLetters } from "./dlq";
 import { log } from "./log";
+import { handleOnboarding, isOnboardingPath } from "./onboarding";
 import { handleReplies } from "./replies";
 import type { CommentMessage, Env, ReplyMessage } from "./types";
 import { handleEvent, handleVerify } from "./webhook";
@@ -62,6 +63,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   }
   if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) return handleAdmin(request, env);
   if (url.pathname === "/health") return new Response("ok");
+  if (isOnboardingPath(url.pathname)) return handleOnboarding(request, env);
   return new Response("not found", { status: 404 });
 }
 

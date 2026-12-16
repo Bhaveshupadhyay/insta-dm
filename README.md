@@ -198,6 +198,32 @@ curl -s -X POST "$WORKER/admin/resume" -H "Authorization: Bearer $ADMIN_TOKEN"
 
 A Reel change reaches the webhook's Reel cache within 60 seconds.
 
+## Instagram Login onboarding (Makable DM)
+
+[src/onboarding.ts](src/onboarding.ts) lets any Instagram professional account connect itself to the **Makable DM** Meta app (Instagram API with Instagram login), which is what App Review needs to see.
+
+| Route | |
+|---|---|
+| `GET /connect` (and `/`) | "Continue with Instagram" page, listing what the app will do |
+| `GET /auth/instagram` | redirects to Instagram with the three `instagram_business_*` scopes and a one-time `state` (KV + cookie) |
+| `GET /auth/instagram/callback` | code → short-lived → 60-day token → `/me` profile → subscribes `comments,messages` webhooks → `accounts` row → `/account` |
+| `GET /account` | the connected account (picture, @username, type, permissions, webhook status), behind a signed 30-day session cookie |
+| `POST /account/disconnect` | unsubscribes webhooks, deletes the row and its token (same-origin only) |
+| `POST /auth/instagram/deauthorize`, `POST /auth/instagram/data-deletion` | Meta's callbacks: verify `signed_request` and delete the account |
+
+Setup:
+
+```bash
+npx wrangler d1 migrations apply insta-dm --remote   # adds the accounts table (0006)
+npx wrangler secret put IG_LOGIN_APP_ID       # Makable DM → Instagram use case → API setup with Instagram login → Instagram app ID
+npx wrangler secret put IG_LOGIN_APP_SECRET   # … Instagram app secret
+npx wrangler secret put SESSION_SECRET        # any long random string
+```
+
+In the same Meta screen, under Business login settings, set the OAuth redirect URI to `https://<worker>/auth/instagram/callback`, the deauthorize callback to `https://<worker>/auth/instagram/deauthorize` and the data deletion request URL to `https://<worker>/auth/instagram/data-deletion`. Without the three secrets `/connect` answers 503.
+
+**Not wired up yet:** connected accounts are stored, but the comment pipeline still works for one account (`IG_USER_ID`, KV `ig_token`, webhook signed with `IG_APP_SECRET`). Running Makable DM for many accounts needs the webhook to verify with `IG_LOGIN_APP_SECRET`, look up each event's account in `accounts`, and per-account Reels and token refresh.
+
 ## Develop
 
 ```bash
