@@ -29,10 +29,16 @@ export const SCOPES = [
   "instagram_business_manage_messages",
 ] as const;
 
-const SESSION_COOKIE = "mdm_session";
-const STATE_COOKIE = "mdm_state";
 const SESSION_TTL_S = 30 * 24 * 3600;
 const STATE_TTL_S = 600;
+
+interface CookieSpec {
+  name: string;
+  path: string;
+  ttl: number;
+}
+const SESSION_COOKIE: CookieSpec = { name: "mdm_session", path: "/", ttl: SESSION_TTL_S };
+const STATE_COOKIE: CookieSpec = { name: "mdm_state", path: "/auth/instagram", ttl: STATE_TTL_S };
 const STATE_KEY = (s: string) => `oauth_state:${s}`;
 const AUTHORIZE_URL = "https://www.instagram.com/oauth/authorize";
 const TOKEN_URL = "https://api.instagram.com/oauth/access_token";
@@ -58,44 +64,37 @@ export interface AccountRow {
 
 export const loginConfigured = (env: Env) => Boolean(env.IG_LOGIN_APP_ID && env.IG_LOGIN_APP_SECRET && env.SESSION_SECRET);
 
-const ONBOARDING_PATHS = new Set([
-  "/",
-  "/connect",
-  "/connect/deletion",
-  "/auth/instagram",
-  "/auth/instagram/callback",
-  "/auth/instagram/deauthorize",
-  "/auth/instagram/data-deletion",
-  "/account",
-  "/account/disconnect",
+type Handler = (request: Request, env: Env, url: URL) => Promise<Response> | Response;
+
+/** Routes that answer even before the app settings are in place. */
+const PUBLIC_ROUTES = new Map<string, Handler>([
+  ["GET /", () => redirect("/connect")],
+  ["GET /connect", connectPage],
+  ["GET /connect/deletion", (_request, _env, url) => deletionStatusPage(url)],
 ]);
+
+/** Routes that need IG_LOGIN_APP_ID, IG_LOGIN_APP_SECRET and SESSION_SECRET. */
+const LOGIN_ROUTES = new Map<string, Handler>([
+  ["GET /auth/instagram", (_request, env, url) => startLogin(env, url)],
+  ["GET /auth/instagram/callback", callback],
+  ["GET /account", accountPage],
+  ["POST /account/disconnect", disconnect],
+  ["POST /auth/instagram/deauthorize", (request, env, url) => metaCallback(request, env, url, "deauthorize")],
+  ["POST /auth/instagram/data-deletion", (request, env, url) => metaCallback(request, env, url, "data_deletion")],
+]);
+
+const ONBOARDING_PATHS = new Set([...PUBLIC_ROUTES.keys(), ...LOGIN_ROUTES.keys()].map((route) => route.split(" ")[1]));
 
 export const isOnboardingPath = (path: string) => ONBOARDING_PATHS.has(path);
 
 export async function handleOnboarding(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const route = `${request.method} ${url.pathname}`;
-  if (route === "GET /") return redirect("/connect");
-  if (route === "GET /connect") return connectPage(request, env, url);
-  if (route === "GET /connect/deletion") return deletionStatusPage(url);
+  const open = PUBLIC_ROUTES.get(route);
+  if (open) return open(request, env, url);
   if (!loginConfigured(env)) return page("Not set up", notSetUp(), 503);
-
-  switch (route) {
-    case "GET /auth/instagram":
-      return startLogin(env, url);
-    case "GET /auth/instagram/callback":
-      return callback(request, env, url);
-    case "GET /account":
-      return accountPage(request, env);
-    case "POST /account/disconnect":
-      return disconnect(request, env, url);
-    case "POST /auth/instagram/deauthorize":
-      return metaCallback(request, env, url, "deauthorize");
-    case "POST /auth/instagram/data-deletion":
-      return metaCallback(request, env, url, "data_deletion");
-    default:
-      return new Response("method not allowed", { status: 405 });
-  }
+  const handler = LOGIN_ROUTES.get(route);
+  return handler ? handler(request, env, url) : new Response("method not allowed", { status: 405 });
 }
 
 // ── OAuth ────────────────────────────────────────────────────────────────────
@@ -113,17 +112,12 @@ async function startLogin(env: Env, url: URL): Promise<Response> {
   auth.searchParams.set("response_type", "code");
   auth.searchParams.set("scope", SCOPES.join(","));
   auth.searchParams.set("state", state);
-  return redirect(auth.toString(), [cookie(STATE_COOKIE, state, STATE_TTL_S, "/auth/instagram")]);
+  return redirect(auth.toString(), [setCookie(STATE_COOKIE, state)]);
 }
 
 async function callback(request: Request, env: Env, url: URL): Promise<Response> {
-  const clearState = cookie(STATE_COOKIE, "", 0, "/auth/instagram");
-  const state = url.searchParams.get("state") ?? "";
-  const cookieState = readCookie(request, STATE_COOKIE) ?? "";
-  const known = state ? await env.TOKENS.get(STATE_KEY(state)) : null;
-  if (state) await env.TOKENS.delete(STATE_KEY(state));
-  if (!state || !known || !cookieState || !safeEqual(state, cookieState)) {
-    log("warn", "onboarding.bad_state", { has_state: Boolean(state), known: Boolean(known), has_cookie: Boolean(cookieState) });
+  const clearState = clearCookie(STATE_COOKIE);
+  if (!(await consumeState(request, env, url))) {
     return failPage("That sign-in link has expired or was opened in another browser. Please start again.", 400, [clearState]);
   }
 
@@ -135,98 +129,161 @@ async function callback(request: Request, env: Env, url: URL): Promise<Response>
   const code = (url.searchParams.get("code") ?? "").replace(/#_$/, "");
   if (!code) return failPage("Instagram didn't send a sign-in code. Please start again.", 400, [clearState]);
 
-  const result = await connectAccount(env, code, redirectUri(url));
+  const result = await connectAccount(env, { code, redirectUri: redirectUri(url) });
   if (!result.ok) return failPage(result.message, 502, [clearState]);
 
-  const session = await sessionValue(env, result.account.ig_user_id);
-  return redirect("/account", [clearState, cookie(SESSION_COOKIE, session, SESSION_TTL_S, "/")]);
+  const session = await sessionValue(env, result.account);
+  return redirect("/account", [clearState, setCookie(SESSION_COOKIE, session)]);
+}
+
+/** True when the state came back both in the URL and in our cookie, and was issued here. Each state works once. */
+async function consumeState(request: Request, env: Env, url: URL): Promise<boolean> {
+  const state = url.searchParams.get("state");
+  if (!state) {
+    log("warn", "onboarding.bad_state", { has_state: false });
+    return false;
+  }
+  const known = await env.TOKENS.get(STATE_KEY(state));
+  await env.TOKENS.delete(STATE_KEY(state));
+  const cookieState = readCookie(request, STATE_COOKIE) ?? "";
+  const ok = known !== null && safeEqual(state, cookieState);
+  if (!ok) log("warn", "onboarding.bad_state", { has_state: true, known: known !== null, has_cookie: Boolean(cookieState) });
+  return ok;
+}
+
+export interface OAuthCode {
+  code: string;
+  redirectUri: string;
 }
 
 type ConnectResult = { ok: true; account: AccountRow } | { ok: false; message: string };
 
-/** code → short-lived token → long-lived token → profile → webhook subscription → accounts row. */
-export async function connectAccount(env: Env, code: string, redirect_uri: string): Promise<ConnectResult> {
-  const tryAgain = "Something went wrong while connecting to Instagram. Please try again in a minute.";
+interface ShortToken {
+  accessToken: string;
+  appUserId: string | null;
+  permissions: string | null;
+}
 
-  // 1. Short-lived token (1 hour).
+interface LongToken {
+  accessToken: string;
+  expiresAt: number | null;
+}
+
+interface Profile {
+  igUserId: string;
+  username: string;
+  name: string | null;
+  accountType: string | null;
+  pictureUrl: string | null;
+}
+
+/** A step of connectAccount failed; message is what the owner sees. */
+class ConnectFailure extends Error {}
+
+const TRY_AGAIN = "Something went wrong while connecting to Instagram. Please try again in a minute.";
+
+/** code → short-lived token → long-lived token → profile → webhook subscription → accounts row. */
+export async function connectAccount(env: Env, oauth: OAuthCode): Promise<ConnectResult> {
+  try {
+    const short = await exchangeCode(env, oauth);
+    const long = await longLivedToken(env, short);
+    const profile = await fetchProfile(env, long);
+    const subscribed = await subscribeWebhooks(env, long, profile);
+    const account = await saveAccount(env, accountRow(short, long, profile, subscribed));
+    log("info", "onboarding.connected", { ig_user_id: account.ig_user_id, username: account.username, webhooks: subscribed });
+    return { ok: true, account };
+  } catch (e) {
+    if (e instanceof ConnectFailure) return { ok: false, message: e.message };
+    throw e;
+  }
+}
+
+/** 1. The code for a short-lived token (1 hour), which also says which permissions were granted. */
+async function exchangeCode(env: Env, oauth: OAuthCode): Promise<ShortToken> {
   const form = new URLSearchParams({
     client_id: env.IG_LOGIN_APP_ID!,
     client_secret: env.IG_LOGIN_APP_SECRET!,
     grant_type: "authorization_code",
-    redirect_uri,
-    code,
+    redirect_uri: oauth.redirectUri,
+    code: oauth.code,
   });
-  const short = await callJson(TOKEN_URL, { method: "POST", body: form });
-  // Answered either flat or as {data: [{…}]}.
-  const s = ((short.data as { data?: unknown[] })?.data?.[0] ?? short.data) as {
-    access_token?: string;
-    user_id?: string | number;
-    permissions?: string | string[];
-  } | null;
-  if (!short.ok || !s?.access_token) {
-    log("error", "onboarding.code_exchange_failed", { status: short.status, error: short.error });
-    return { ok: false, message: tryAgain };
-  }
+  const res = await callJson(TOKEN_URL, { method: "POST", body: form });
+  const s = res.ok ? unwrap<{ access_token: string; user_id: string | number; permissions: string | string[] }>(res.data) : null;
+  if (!s?.access_token) failStep("onboarding.code_exchange_failed", res);
   const permissions = Array.isArray(s.permissions) ? s.permissions.join(",") : (s.permissions ?? null);
-  const missing = permissions ? SCOPES.filter((p) => !permissions.split(",").includes(p)) : [];
-  if (missing.length) {
-    log("warn", "onboarding.missing_permissions", { missing });
-    return {
-      ok: false,
-      message: `Makable DM needs every permission it asks for to work. Please connect again and leave all of them on (missing: ${missing.join(", ")}).`,
-    };
-  }
+  requireScopes(permissions);
+  return { accessToken: s.access_token, appUserId: idString(s.user_id), permissions };
+}
 
-  // 2. Long-lived token (60 days).
-  const long = await callJson(
-    `${GRAPH}/access_token?grant_type=ig_exchange_token&client_secret=${enc(env.IG_LOGIN_APP_SECRET!)}&access_token=${enc(s.access_token)}`,
+function requireScopes(permissions: string | null): void {
+  const granted = (permissions ?? "").split(",");
+  const missing = permissions ? SCOPES.filter((scope) => !granted.includes(scope)) : [];
+  if (!missing.length) return;
+  log("warn", "onboarding.missing_permissions", { missing });
+  throw new ConnectFailure(
+    `Makable DM needs every permission it asks for to work. Please connect again and leave all of them on (missing: ${missing.join(", ")}).`,
   );
-  const l = long.data as { access_token?: string; expires_in?: number } | null;
-  if (!long.ok || !l?.access_token) {
-    log("error", "onboarding.long_lived_failed", { status: long.status, error: long.error });
-    return { ok: false, message: tryAgain };
-  }
-  const token = l.access_token;
+}
 
-  // 3. Who connected.
-  const me = await callJson(`${GRAPH}/${env.IG_API_VERSION}/me?fields=${PROFILE_FIELDS}&access_token=${enc(token)}`);
-  const p = me.data as {
-    id?: string;
-    user_id?: string | number;
-    username?: string;
-    name?: string;
-    account_type?: string;
-    profile_picture_url?: string;
-  } | null;
-  const igUserId = p?.user_id != null ? String(p.user_id) : p?.id;
-  if (!me.ok || !igUserId || !p?.username) {
-    log("error", "onboarding.profile_failed", { status: me.status, error: me.error });
-    return { ok: false, message: tryAgain };
-  }
+/** 2. The short-lived token for a long-lived one (60 days). */
+async function longLivedToken(env: Env, short: ShortToken): Promise<LongToken> {
+  const res = await callJson(
+    `${GRAPH}/access_token?grant_type=ig_exchange_token&client_secret=${enc(env.IG_LOGIN_APP_SECRET!)}&access_token=${enc(short.accessToken)}`,
+  );
+  const l = res.ok ? (res.data as { access_token?: string; expires_in?: number } | null) : null;
+  if (!l?.access_token) failStep("onboarding.long_lived_failed", res);
+  return { accessToken: l.access_token, expiresAt: l.expires_in ? Date.now() + l.expires_in * 1000 : null };
+}
 
-  // 4. Comment and message webhooks for this account. Not fatal: shown on /account.
-  const sub = await callJson(`${GRAPH}/${env.IG_API_VERSION}/me/subscribed_apps?subscribed_fields=comments,messages&access_token=${enc(token)}`, {
-    method: "POST",
-  });
-  const subscribed = sub.ok && (sub.data as { success?: boolean } | null)?.success === true;
-  if (!subscribed) log("warn", "onboarding.subscribe_failed", { ig_user_id: igUserId, status: sub.status, error: sub.error });
-
-  const now = Date.now();
-  const account: AccountRow = {
-    ig_user_id: igUserId,
-    app_user_id: s.user_id != null ? String(s.user_id) : null,
+/** 3. Who connected. */
+async function fetchProfile(env: Env, token: LongToken): Promise<Profile> {
+  const res = await callJson(`${GRAPH}/${env.IG_API_VERSION}/me?fields=${PROFILE_FIELDS}&access_token=${enc(token.accessToken)}`);
+  const p = res.ok
+    ? unwrap<{ id: string; user_id: string | number; username: string; name: string; account_type: string; profile_picture_url: string }>(res.data)
+    : null;
+  const igUserId = idString(p?.user_id) ?? p?.id;
+  if (!igUserId || !p?.username) failStep("onboarding.profile_failed", res);
+  return {
+    igUserId,
     username: p.username,
     name: p.name ?? null,
-    account_type: p.account_type ?? null,
-    profile_picture_url: p.profile_picture_url ?? null,
-    access_token: token,
-    token_expires_at: l.expires_in ? now + l.expires_in * 1000 : null,
-    permissions,
+    accountType: p.account_type ?? null,
+    pictureUrl: p.profile_picture_url ?? null,
+  };
+}
+
+/** 4. Comment and message webhooks for this account. Not fatal: shown on /account. */
+async function subscribeWebhooks(env: Env, token: LongToken, profile: Profile): Promise<boolean> {
+  const res = await callJson(
+    `${GRAPH}/${env.IG_API_VERSION}/me/subscribed_apps?subscribed_fields=comments,messages&access_token=${enc(token.accessToken)}`,
+    { method: "POST" },
+  );
+  const subscribed = res.ok && (res.data as { success?: boolean } | null)?.success === true;
+  if (!subscribed) log("warn", "onboarding.subscribe_failed", { ig_user_id: profile.igUserId, status: res.status, error: res.error });
+  return subscribed;
+}
+
+function accountRow(short: ShortToken, long: LongToken, profile: Profile, subscribed: boolean): AccountRow {
+  const now = Date.now();
+  return {
+    ig_user_id: profile.igUserId,
+    app_user_id: short.appUserId,
+    username: profile.username,
+    name: profile.name,
+    account_type: profile.accountType,
+    profile_picture_url: profile.pictureUrl,
+    access_token: long.accessToken,
+    token_expires_at: long.expiresAt,
+    permissions: short.permissions,
     webhooks_subscribed: subscribed ? 1 : 0,
     connected_at: now,
     updated_at: now,
   };
-  await env.DB.prepare(
+}
+
+/** 5. Insert, or update an account that is already connected. Connecting again keeps connected_at, and sessions with it. */
+async function saveAccount(env: Env, account: AccountRow): Promise<AccountRow> {
+  const saved = await env.DB.prepare(
     `INSERT INTO accounts (ig_user_id, app_user_id, username, name, account_type, profile_picture_url, access_token,
                            token_expires_at, permissions, webhooks_subscribed, connected_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -235,7 +292,8 @@ export async function connectAccount(env: Env, code: string, redirect_uri: strin
        account_type = excluded.account_type, profile_picture_url = excluded.profile_picture_url,
        access_token = excluded.access_token, token_expires_at = excluded.token_expires_at,
        permissions = excluded.permissions, webhooks_subscribed = excluded.webhooks_subscribed,
-       updated_at = excluded.updated_at`,
+       updated_at = excluded.updated_at
+     RETURNING connected_at`,
   )
     .bind(
       account.ig_user_id,
@@ -251,10 +309,22 @@ export async function connectAccount(env: Env, code: string, redirect_uri: strin
       account.connected_at,
       account.updated_at,
     )
-    .run();
-  log("info", "onboarding.connected", { ig_user_id: igUserId, username: p.username, webhooks: subscribed });
-  return { ok: true, account };
+    .first<{ connected_at: number }>();
+  return { ...account, connected_at: saved?.connected_at ?? account.connected_at };
 }
+
+function failStep(event: string, res: CallResult): never {
+  log("error", event, { status: res.status, error: res.error });
+  throw new ConnectFailure(TRY_AGAIN);
+}
+
+/** Instagram answers some calls flat and some as {data: [{…}]}. */
+function unwrap<T>(data: unknown): Partial<T> | null {
+  const inner = (data as { data?: unknown[] } | null)?.data?.[0];
+  return (inner ?? data) as Partial<T> | null;
+}
+
+const idString = (id: string | number | undefined) => (id != null ? String(id) : null);
 
 // ── Account ──────────────────────────────────────────────────────────────────
 
@@ -262,26 +332,33 @@ export async function getAccount(env: Env, igUserId: string): Promise<AccountRow
   return env.DB.prepare("SELECT * FROM accounts WHERE ig_user_id = ?").bind(igUserId).first<AccountRow>();
 }
 
+/** The account this request's session was made for, if that connection still exists. */
+async function sessionAccount(request: Request, env: Env): Promise<AccountRow | null> {
+  const session = await readSession(request, env);
+  if (!session) return null;
+  const account = await getAccount(env, session.igUserId);
+  // A session from before a disconnect must not open a later connection of the same account.
+  return account?.connected_at === session.connectedAt ? account : null;
+}
+
 async function accountPage(request: Request, env: Env): Promise<Response> {
-  const id = await readSession(request, env);
-  const account = id ? await getAccount(env, id) : null;
-  if (!account) return redirect("/connect", id ? [cookie(SESSION_COOKIE, "", 0, "/")] : []);
+  const account = await sessionAccount(request, env);
+  if (!account) return redirect("/connect", readCookie(request, SESSION_COOKIE) ? [clearCookie(SESSION_COOKIE)] : []);
   return page(`@${account.username}`, accountHtml(account));
 }
 
 async function disconnect(request: Request, env: Env, url: URL): Promise<Response> {
   if (!sameOrigin(request, url)) return new Response("forbidden", { status: 403 });
-  const id = await readSession(request, env);
-  if (id) {
-    const account = await getAccount(env, id);
-    if (account) {
-      // Best effort: stop the webhooks before the token is forgotten.
-      await callJson(`${GRAPH}/${env.IG_API_VERSION}/me/subscribed_apps?access_token=${enc(account.access_token)}`, { method: "DELETE" });
-      await deleteAccount(env, { igUserId: id });
-      log("info", "onboarding.disconnected", { ig_user_id: id });
-    }
-  }
-  return redirect("/connect?disconnected=1", [cookie(SESSION_COOKIE, "", 0, "/")]);
+  const account = await sessionAccount(request, env);
+  if (account) await forgetAccount(env, account);
+  return redirect("/connect?disconnected=1", [clearCookie(SESSION_COOKIE)]);
+}
+
+async function forgetAccount(env: Env, account: AccountRow): Promise<void> {
+  // Best effort: stop the webhooks before the token is forgotten.
+  await callJson(`${GRAPH}/${env.IG_API_VERSION}/me/subscribed_apps?access_token=${enc(account.access_token)}`, { method: "DELETE" });
+  await deleteAccount(env, { igUserId: account.ig_user_id });
+  log("info", "onboarding.disconnected", { ig_user_id: account.ig_user_id });
 }
 
 async function deleteAccount(env: Env, who: { igUserId?: string; appUserId?: string }): Promise<number> {
@@ -325,20 +402,31 @@ export async function parseSignedRequest(signed: string, secret: string): Promis
 
 // ── Session ──────────────────────────────────────────────────────────────────
 
-/** "<ig_user_id>.<expires, s>.<hmac>" */
-export async function sessionValue(env: Env, igUserId: string, now = Date.now()): Promise<string> {
-  const body = `${igUserId}.${Math.floor(now / 1000) + SESSION_TTL_S}`;
-  return `${body}.${toBase64Url(await hmac(env.SESSION_SECRET!, body))}`;
+export interface Session {
+  igUserId: string;
+  connectedAt: number;
 }
 
-export async function readSession(request: Request, env: Env, now = Date.now()): Promise<string | null> {
-  const raw = readCookie(request, SESSION_COOKIE);
-  if (!raw) return null;
-  const [id, exp, sig] = raw.split(".");
-  if (!id || !exp || !sig || Number(exp) * 1000 < now) return null;
-  const expected = toBase64Url(await hmac(env.SESSION_SECRET!, `${id}.${exp}`));
-  return safeEqual(sig, expected) ? id : null;
+/**
+ * "<ig_user_id>.<connected_at>.<expires, s>.<hmac>". connected_at ties the session to one connection:
+ * once the account is disconnected and connected again, older sessions no longer match the row.
+ */
+export async function sessionValue(env: Env, account: Pick<AccountRow, "ig_user_id" | "connected_at">, now = Date.now()): Promise<string> {
+  const body = `${account.ig_user_id}.${account.connected_at}.${Math.floor(now / 1000) + SESSION_TTL_S}`;
+  return `${body}.${await signSession(env, body)}`;
 }
+
+export async function readSession(request: Request, env: Env, now = Date.now()): Promise<Session | null> {
+  const raw = readCookie(request, SESSION_COOKIE) ?? "";
+  const cut = raw.lastIndexOf(".");
+  if (cut < 0 || !safeEqual(raw.slice(cut + 1), await signSession(env, raw.slice(0, cut)))) return null;
+  const [igUserId, connectedAt, expires] = raw.slice(0, cut).split(".");
+  // NaN (a malformed or older cookie) fails this too.
+  if (!(Number(expires) * 1000 >= now)) return null;
+  return { igUserId, connectedAt: Number(connectedAt) };
+}
+
+const signSession = async (env: Env, body: string) => toBase64Url(await hmac(env.SESSION_SECRET!, body));
 
 // ── Pages ────────────────────────────────────────────────────────────────────
 
@@ -488,14 +576,16 @@ function redirect(location: string, cookies: string[] = []): Response {
   return new Response(null, { status: 302, headers });
 }
 
-function cookie(name: string, value: string, maxAge: number, path: string): string {
-  return `${name}=${value}; Max-Age=${maxAge}; Path=${path}; HttpOnly; Secure; SameSite=Lax`;
+function setCookie(spec: CookieSpec, value: string, maxAge = spec.ttl): string {
+  return `${spec.name}=${value}; Max-Age=${maxAge}; Path=${spec.path}; HttpOnly; Secure; SameSite=Lax`;
 }
 
-export function readCookie(request: Request, name: string): string | null {
+const clearCookie = (spec: CookieSpec) => setCookie(spec, "", 0);
+
+function readCookie(request: Request, spec: CookieSpec): string | null {
   for (const part of (request.headers.get("cookie") ?? "").split(";")) {
     const [k, ...v] = part.trim().split("=");
-    if (k === name) return v.join("=");
+    if (k === spec.name) return v.join("=");
   }
   return null;
 }
@@ -508,19 +598,28 @@ function sameOrigin(request: Request, url: URL): boolean {
   return referer ? new URL(referer).origin === url.origin : false;
 }
 
-async function callJson(
-  url: string,
-  init?: RequestInit,
-): Promise<{ ok: boolean; status: number; data: unknown; error?: string }> {
+interface CallResult {
+  ok: boolean;
+  status: number;
+  data: unknown;
+  error?: string;
+}
+
+async function callJson(url: string, init?: RequestInit): Promise<CallResult> {
   try {
     const res = await fetch(url, { ...init, signal: AbortSignal.timeout(10_000) });
     const data = await res.json().catch(() => null);
-    const err = (data as { error?: { message?: string } | string; error_message?: string } | null) ?? null;
-    const message = typeof err?.error === "string" ? err.error : (err?.error?.message ?? err?.error_message);
-    return { ok: res.ok, status: res.status, data, error: res.ok ? undefined : message };
+    return { ok: res.ok, status: res.status, data, error: res.ok ? undefined : errorMessage(data) };
   } catch (e) {
     return { ok: false, status: 0, data: null, error: e instanceof Error ? e.message : String(e) };
   }
+}
+
+/** Graph API errors come as {error: {message}}, the token endpoint's as {error_message} or {error: "…"}. */
+function errorMessage(data: unknown): string | undefined {
+  const err = data as { error?: { message?: string } | string; error_message?: string } | null;
+  if (typeof err?.error === "string") return err.error;
+  return err?.error?.message ?? err?.error_message;
 }
 
 const enc = encodeURIComponent;

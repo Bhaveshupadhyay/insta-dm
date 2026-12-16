@@ -24,36 +24,54 @@ const cookieValue = (res: Response, name: string) =>
     ?.split(";")[0]
     .slice(name.length + 1);
 
+type Stub = { permissions?: string; subscribe?: boolean; exchangeStatus?: number; meEnvelope?: boolean };
+type IgRoute = [match: (url: string) => boolean, answer: (url: string, init: RequestInit | undefined, over: Stub) => Response];
+
+const PROFILE = {
+  user_id: IG_ID,
+  username: "makable.test",
+  name: "Makable <Test>",
+  account_type: "MEDIA_CREATOR",
+  profile_picture_url: "https://cdn.example/p.jpg",
+};
+
+function codeExchange(_url: string, init: RequestInit | undefined, over: Stub) {
+  if (over.exchangeStatus) return Response.json({ error_message: "bad code" }, { status: over.exchangeStatus });
+  const body = new URLSearchParams(init!.body as string);
+  expect(body.get("client_secret")).toBe(env.IG_LOGIN_APP_SECRET);
+  expect(body.get("redirect_uri")).toBe(`${ORIGIN}/auth/instagram/callback`);
+  expect(body.get("code")).toBe("the-code");
+  return Response.json({ data: [{ access_token: "short-token", user_id: APP_USER_ID, permissions: over.permissions ?? SCOPES.join(",") }] });
+}
+
+function longLived(url: string) {
+  expect(url).toContain("access_token=short-token");
+  return Response.json({ access_token: "long-token", token_type: "bearer", expires_in: 5_184_000 });
+}
+
+function profile(url: string, _init: RequestInit | undefined, over: Stub) {
+  expect(url).toContain("access_token=long-token");
+  return Response.json(over.meEnvelope ? { data: [PROFILE] } : PROFILE);
+}
+
+function subscribe(_url: string, _init: RequestInit | undefined, over: Stub) {
+  return over.subscribe === false ? Response.json({ error: { message: "nope" } }, { status: 400 }) : Response.json({ success: true });
+}
+
+const IG_ROUTES: IgRoute[] = [
+  [(url) => url === "https://api.instagram.com/oauth/access_token", codeExchange],
+  [(url) => url.startsWith("https://graph.instagram.com/access_token?"), longLived],
+  [(url) => url.includes("/me?fields="), profile],
+  [(url) => url.includes("/me/subscribed_apps"), subscribe],
+];
+
 /** Instagram's side of a successful login. */
-function stubInstagram(over: { permissions?: string; subscribe?: boolean; exchangeStatus?: number } = {}) {
+function stubInstagram(over: Stub = {}) {
   return vi.spyOn(globalThis, "fetch").mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input);
-    if (url === "https://api.instagram.com/oauth/access_token") {
-      if (over.exchangeStatus) return Response.json({ error_message: "bad code" }, { status: over.exchangeStatus });
-      const body = new URLSearchParams(init!.body as string);
-      expect(body.get("client_secret")).toBe(env.IG_LOGIN_APP_SECRET);
-      expect(body.get("redirect_uri")).toBe(`${ORIGIN}/auth/instagram/callback`);
-      expect(body.get("code")).toBe("the-code");
-      return Response.json({ data: [{ access_token: "short-token", user_id: APP_USER_ID, permissions: over.permissions ?? SCOPES.join(",") }] });
-    }
-    if (url.startsWith("https://graph.instagram.com/access_token?")) {
-      expect(url).toContain("access_token=short-token");
-      return Response.json({ access_token: "long-token", token_type: "bearer", expires_in: 5_184_000 });
-    }
-    if (url.includes("/me?fields=")) {
-      expect(url).toContain("access_token=long-token");
-      return Response.json({
-        user_id: IG_ID,
-        username: "makable.test",
-        name: "Makable <Test>",
-        account_type: "MEDIA_CREATOR",
-        profile_picture_url: "https://cdn.example/p.jpg",
-      });
-    }
-    if (url.includes("/me/subscribed_apps")) {
-      return over.subscribe === false ? Response.json({ error: { message: "nope" } }, { status: 400 }) : Response.json({ success: true });
-    }
-    throw new Error(`unexpected fetch ${url}`);
+    const route = IG_ROUTES.find(([match]) => match(url));
+    if (!route) throw new Error(`unexpected fetch ${url}`);
+    return route[1](url, init, over);
   });
 }
 
@@ -148,6 +166,13 @@ describe("Instagram login", () => {
     expect(html).toContain("Not on yet");
   });
 
+  it("connects when /me answers in the {data: [...]} form", async () => {
+    stubInstagram({ meEnvelope: true });
+    const res = await login();
+    expect(res.headers.get("location")).toBe("/account");
+    expect(await getAccount(env, IG_ID)).toMatchObject({ username: "makable.test", account_type: "MEDIA_CREATOR" });
+  });
+
   it("refuses a callback whose state wasn't issued here", async () => {
     const spy = stubInstagram();
     const res = await call("/auth/instagram/callback?code=the-code&state=forged", { cookie: "mdm_state=forged" });
@@ -198,9 +223,30 @@ describe("account session", () => {
   });
 
   it("expires sessions", async () => {
-    const value = await sessionValue(env, IG_ID, Date.now() - 31 * 24 * 3600_000);
+    const value = await sessionValue(env, { ig_user_id: IG_ID, connected_at: 1 }, Date.now() - 31 * 24 * 3600_000);
     const req = new Request(`${ORIGIN}/account`, { headers: { cookie: `mdm_session=${value}` } });
     expect(await readSession(req, env)).toBeNull();
+  });
+
+  it("keeps the session when the account connects again without disconnecting", async () => {
+    stubInstagram();
+    const session = cookieValue(await login(), "mdm_session")!;
+    await login();
+    expect((await call("/account", { cookie: `mdm_session=${session}` })).status).toBe(200);
+  });
+
+  it("does not let a session from before a disconnect open a later connection", async () => {
+    stubInstagram();
+    const old = cookieValue(await login(), "mdm_session")!;
+    await call("/account/disconnect", { method: "POST", cookie: `mdm_session=${old}`, headers: { origin: ORIGIN } });
+    await new Promise((r) => setTimeout(r, 5));
+    const fresh = cookieValue(await login(), "mdm_session")!;
+
+    expect((await call("/account", { cookie: `mdm_session=${old}` })).headers.get("location")).toBe("/connect");
+    const stale = await call("/account/disconnect", { method: "POST", cookie: `mdm_session=${old}`, headers: { origin: ORIGIN } });
+    expect(stale.status).toBe(302);
+    expect(await getAccount(env, IG_ID)).not.toBeNull();
+    expect((await call("/account", { cookie: `mdm_session=${fresh}` })).status).toBe(200);
   });
 
   it("disconnects: deletes the account and its token, from our own page only", async () => {
