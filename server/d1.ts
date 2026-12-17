@@ -9,49 +9,14 @@ import type pg from "pg";
 
 type Value = unknown;
 
+// One token at a time: a '…' string or "…" name ('' and "" are escapes, an
+// unclosed one runs to the end), a line comment, a block comment, or a `?`.
+const TOKENS = /'(?:[^']|'')*'?|"(?:[^"]|"")*"?|--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|\?/g;
+
 /** `?` → `$n`, leaving string literals, quoted identifiers and comments alone. */
 export function toPgPlaceholders(sql: string): string {
-  let out = "";
   let n = 0;
-  let i = 0;
-  while (i < sql.length) {
-    const end = skipLiteral(sql, i);
-    if (end > i) {
-      out += sql.slice(i, end);
-      i = end;
-    } else {
-      out += sql[i] === "?" ? `$${++n}` : sql[i];
-      i++;
-    }
-  }
-  return out;
-}
-
-/** If a quoted string or a comment starts at `i`, the index just past it; otherwise `i`. */
-function skipLiteral(sql: string, i: number): number {
-  const two = sql.slice(i, i + 2);
-  if (sql[i] === "'" || sql[i] === '"') return closing(sql, i, sql[i]);
-  if (two === "--") return untilOrEnd(sql, "\n", i, 0);
-  if (two === "/*") return untilOrEnd(sql, "*/", i + 2, 2);
-  return i;
-}
-
-/** Index of `marker` (searched from `from`) plus `extra`, or the end of the string. */
-function untilOrEnd(sql: string, marker: string, from: number, extra: number): number {
-  const at = sql.indexOf(marker, from);
-  return at === -1 ? sql.length : at + extra;
-}
-
-/** Index just past the quote that closes the one at `start` ('' and "" are escapes). */
-function closing(sql: string, start: number, q: string): number {
-  let i = start + 1;
-  while (i < sql.length) {
-    if (sql[i] === q) {
-      if (sql[i + 1] === q) i += 2;
-      else return i + 1;
-    } else i++;
-  }
-  return sql.length;
+  return sql.replace(TOKENS, (token) => (token === "?" ? `$${++n}` : token));
 }
 
 /** D1 stores booleans as 1/0 and refuses undefined; mirror that. */

@@ -27,6 +27,13 @@ describe("toPgPlaceholders", () => {
     expect(toPgPlaceholders("SELECT * FROM t WHERE a = ? AND b IN (?, ?)")).toBe("SELECT * FROM t WHERE a = $1 AND b IN ($2, $3)");
     expect(toPgPlaceholders("SELECT '?' , \"x?\" , ? -- why?\n , ? /* ? */")).toBe("SELECT '?' , \"x?\" , $1 -- why?\n , $2 /* ? */");
     expect(toPgPlaceholders("SELECT 'it''s ?', ?")).toBe("SELECT 'it''s ?', $1");
+    expect(toPgPlaceholders('SELECT "a""?", ?')).toBe('SELECT "a""?", $1');
+    expect(toPgPlaceholders("a/*x*/? '' ?")).toBe("a/*x*/$1 '' $2");
+    expect(toPgPlaceholders("SELECT 1 - ?, 2/?")).toBe("SELECT 1 - $1, 2/$2");
+    // Unclosed strings and comments run to the end.
+    expect(toPgPlaceholders("SELECT ? /* open ?")).toBe("SELECT $1 /* open ?");
+    expect(toPgPlaceholders("SELECT ?, 'open ?")).toBe("SELECT $1, 'open ?");
+    expect(toPgPlaceholders("SELECT ? -- end ?")).toBe("SELECT $1 -- end ?");
   });
 });
 
