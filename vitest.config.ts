@@ -14,8 +14,9 @@ export default defineConfig(async () => {
             WEBHOOK_VERIFY_TOKEN: "test-verify-token",
             IG_USER_ID: "17840000000000000",
             ADMIN_TOKEN: "test-admin-token",
-            IG_LOGIN_APP_ID: "test-ig-login-app",
-            IG_LOGIN_APP_SECRET: "test-ig-login-secret",
+            LOGIN_APP_ID: "test-login-app",
+            LOGIN_APP_SECRET: "test-login-secret",
+            LOGIN_CONFIG_ID: "test-login-config",
             SESSION_SECRET: "test-session-secret",
             // wrangler.jsonc ships with DMs off; the DM path is still tested.
             DMS_ENABLED: "true",

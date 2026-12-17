@@ -198,31 +198,37 @@ curl -s -X POST "$WORKER/admin/resume" -H "Authorization: Bearer $ADMIN_TOKEN"
 
 A Reel change reaches the webhook's Reel cache within 60 seconds.
 
-## Instagram Login onboarding (Makable DM)
+## Instagram onboarding (Makable DM, Unified Login)
 
-[src/onboarding.ts](src/onboarding.ts) lets any Instagram professional account connect itself to the **Makable DM** Meta app (Instagram API with Instagram login), which is what App Review needs to see.
+[src/onboarding.ts](src/onboarding.ts) lets any Instagram professional account connect itself to the **Makable DM** Meta app, which is what App Review needs to see. It uses the **Instagram API with Unified Login**: Meta no longer offers "API setup with Instagram login" to new apps. Creators log in with Instagram or Facebook (Facebook Login for Business), pick their business portfolio (Meta can create one) and the Instagram account to share. No Facebook Page is needed.
 
 | Route | |
 |---|---|
 | `GET /connect` (and `/`) | "Continue with Instagram" page, listing what the app will do |
-| `GET /auth/instagram` | redirects to Instagram with the three `instagram_business_*` scopes and a one-time `state` (KV + cookie) |
-| `GET /auth/instagram/callback` | code → short-lived → 60-day token → `/me` profile → subscribes `comments,messages` webhooks → `accounts` row → `/account` |
-| `GET /account` | the connected account (picture, @username, type, permissions, webhook status), behind a signed 30-day session cookie |
+| `GET /auth/instagram` | redirects to `facebook.com/dialog/oauth` with `config_id`, `prompt=login` and a one-time `state` (KV + cookie) |
+| `GET /auth/instagram/callback` | code → Business Integration System User Access Token (`graph.facebook.com/oauth/access_token`, Meta app secret) → `/me?fields=client_business_id` → `/me/assigned_instagram_accounts` → `POST /{ig-id}/subscribed_apps` (`comments,messages`) → one `accounts` row per shared account → `/account` for the first |
+| `GET /account` | the connected account (picture, @username, permissions, webhook status), behind a signed 30-day session cookie |
 | `POST /account/disconnect` | unsubscribes webhooks, deletes the row and its token (same-origin only) |
 | `POST /auth/instagram/deauthorize`, `POST /auth/instagram/data-deletion` | Meta's callbacks: verify `signed_request` and delete the account |
 
-Setup:
+The token belongs to the creator's business portfolio, covers every account they shared, never expires (the configuration says so), and is used on `graph.facebook.com` with the Instagram account ID in the path. It stops working if they remove the app from their portfolio; then they connect again.
+
+Meta app settings (Makable DM, app `1251014617275139`):
+
+- Instagram API → API setup with Unified login: configuration **Makable DM creator connect** (`1146801281448686`, Instagram Login Compatible): `instagram_basic`, `instagram_manage_comments`, `instagram_manage_messages`; one Instagram account, required; system-user token, never expires. Redirect URL `https://insta.makable.tech/auth/instagram/callback`.
+- Facebook Login for Business → Settings: deauthorize callback `https://insta.makable.tech/auth/instagram/deauthorize`, data deletion request URL `https://insta.makable.tech/auth/instagram/data-deletion`.
+
+`LOGIN_APP_ID` and `LOGIN_CONFIG_ID` are in `wrangler.jsonc`. Then:
 
 ```bash
-npx wrangler d1 migrations apply insta-dm --remote   # adds the accounts table (0006)
-npx wrangler secret put IG_LOGIN_APP_ID       # Makable DM → Instagram use case → API setup with Instagram login → Instagram app ID
-npx wrangler secret put IG_LOGIN_APP_SECRET   # … Instagram app secret
-npx wrangler secret put SESSION_SECRET        # any long random string
+npx wrangler d1 migrations apply insta-dm --remote   # accounts table (0006) and client_business_id (0007)
+npx wrangler secret put LOGIN_APP_SECRET   # Makable DM → App settings → Basic → App secret
+npx wrangler secret put SESSION_SECRET     # any long random string
 ```
 
-In the same Meta screen, under Business login settings, set the OAuth redirect URI to `https://<worker>/auth/instagram/callback`, the deauthorize callback to `https://<worker>/auth/instagram/deauthorize` and the data deletion request URL to `https://<worker>/auth/instagram/data-deletion`. Without the three secrets `/connect` answers 503.
+Without them `/connect` answers 503.
 
-**Not wired up yet:** connected accounts are stored, but the comment pipeline still works for one account (`IG_USER_ID`, KV `ig_token`, webhook signed with `IG_APP_SECRET`). Running Makable DM for many accounts needs the webhook to verify with `IG_LOGIN_APP_SECRET`, look up each event's account in `accounts`, and per-account Reels and token refresh.
+**Not wired up yet:** connected accounts are stored, but the comment pipeline still works for one account (`IG_USER_ID`, KV `ig_token`, webhook signed with `IG_APP_SECRET`). Running Makable DM for many accounts needs the webhook to verify with `LOGIN_APP_SECRET`, look up each event's account in `accounts`, and per-account Reels.
 
 ## Legal pages and domain
 

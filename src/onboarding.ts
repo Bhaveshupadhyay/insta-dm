@@ -1,33 +1,39 @@
 /**
- * Instagram Login onboarding for Makable DM: an Instagram professional account
- * connects itself, and its owner sees what's connected.
+ * Instagram onboarding for Makable DM, with the Instagram API with Unified Login: a
+ * creator logs in with Instagram or Facebook (Facebook Login for Business), shares an
+ * Instagram professional account from their business portfolio, and sees what's connected.
  *
  *   GET  /                                → redirect to /connect
  *   GET  /connect                         the "Continue with Instagram" page
- *   GET  /auth/instagram                  starts OAuth (state in KV + cookie)
- *   GET  /auth/instagram/callback         code → long-lived token → profile → webhooks → /account
+ *   GET  /auth/instagram                  starts the login (state in KV + cookie)
+ *   GET  /auth/instagram/callback         code → token → business + Instagram accounts → webhooks → /account
  *   GET  /account                         the connected account (needs the session cookie)
  *   POST /account/disconnect              forgets the account and its token
  *   POST /auth/instagram/deauthorize      Meta: the owner removed the app (signed_request)
  *   POST /auth/instagram/data-deletion    Meta: the owner asked for their data to be deleted
  *   GET  /connect/deletion?id=…           status page the data deletion answer points to
  *
- * Needs IG_LOGIN_APP_ID and IG_LOGIN_APP_SECRET (the Makable DM app's "Instagram app ID" and
- * "Instagram app secret", under the Instagram use case's API setup with Instagram login) and
- * SESSION_SECRET. Without them /connect says it isn't set up and nothing else answers.
+ * Needs LOGIN_APP_ID and LOGIN_APP_SECRET (the Makable DM Meta app's App ID and App secret,
+ * under App settings → Basic; not an Instagram app ID), LOGIN_CONFIG_ID (the Facebook Login
+ * for Business configuration marked "Instagram Login Compatible") and SESSION_SECRET.
+ * Without them /connect says it isn't set up and nothing else answers.
  *
- * The redirect URI is this Worker's origin + /auth/instagram/callback; it must be listed
- * under "Business login settings → OAuth redirect URIs" exactly.
+ * The redirect URL is this Worker's origin + /auth/instagram/callback; it must be saved
+ * under Instagram API → API setup with Unified login → Redirect URL exactly.
+ *
+ * The token is a Business Integration System User Access Token: it belongs to the
+ * creator's business portfolio, covers every Instagram account they shared, is used on
+ * graph.facebook.com with the Instagram account ID in the path, and (with our
+ * configuration) never expires. It stops working if they remove the app from their
+ * portfolio; then they connect again.
  */
 import { log } from "./log";
 import type { Env } from "./types";
 import { safeEqual } from "./webhook";
 
-export const SCOPES = [
-  "instagram_business_basic",
-  "instagram_business_manage_comments",
-  "instagram_business_manage_messages",
-] as const;
+/** What the login configuration asks for. The configuration enforces them; we only show them. */
+export const SCOPES = ["instagram_basic", "instagram_manage_comments", "instagram_manage_messages"] as const;
+export const WEBHOOK_FIELDS = "comments,messages";
 
 const SESSION_TTL_S = 30 * 24 * 3600;
 const STATE_TTL_S = 600;
@@ -40,16 +46,16 @@ interface CookieSpec {
 const SESSION_COOKIE: CookieSpec = { name: "mdm_session", path: "/", ttl: SESSION_TTL_S };
 const STATE_COOKIE: CookieSpec = { name: "mdm_state", path: "/auth/instagram", ttl: STATE_TTL_S };
 const STATE_KEY = (s: string) => `oauth_state:${s}`;
-const AUTHORIZE_URL = "https://www.instagram.com/oauth/authorize";
-const TOKEN_URL = "https://api.instagram.com/oauth/access_token";
-const GRAPH = "https://graph.instagram.com";
+const AUTHORIZE_URL = "https://www.facebook.com/dialog/oauth";
+const graph = (env: Env) => `https://graph.facebook.com/${env.FB_API_VERSION ?? "v27.0"}`;
 const DELETION_INFO_URL = "/data-deletion"; // src/legal.ts, same Worker
 const PRIVACY_URL = "/privacy";
-const PROFILE_FIELDS = "user_id,username,name,account_type,profile_picture_url";
 
 export interface AccountRow {
   ig_user_id: string;
+  /** The app-scoped ID of the business integration system user (/me with the token). */
   app_user_id: string | null;
+  client_business_id: string | null;
   username: string;
   name: string | null;
   account_type: string | null;
@@ -62,7 +68,8 @@ export interface AccountRow {
   updated_at: number;
 }
 
-export const loginConfigured = (env: Env) => Boolean(env.IG_LOGIN_APP_ID && env.IG_LOGIN_APP_SECRET && env.SESSION_SECRET);
+export const loginConfigured = (env: Env) =>
+  Boolean(env.LOGIN_APP_ID && env.LOGIN_APP_SECRET && env.LOGIN_CONFIG_ID && env.SESSION_SECRET);
 
 type Handler = (request: Request, env: Env, url: URL) => Promise<Response> | Response;
 
@@ -73,7 +80,7 @@ const PUBLIC_ROUTES = new Map<string, Handler>([
   ["GET /connect/deletion", (_request, _env, url) => deletionStatusPage(url)],
 ]);
 
-/** Routes that need IG_LOGIN_APP_ID, IG_LOGIN_APP_SECRET and SESSION_SECRET. */
+/** Routes that need the login settings (see loginConfigured). */
 const LOGIN_ROUTES = new Map<string, Handler>([
   ["GET /auth/instagram", (_request, env, url) => startLogin(env, url)],
   ["GET /auth/instagram/callback", callback],
@@ -97,7 +104,7 @@ export async function handleOnboarding(request: Request, env: Env): Promise<Resp
   return handler ? handler(request, env, url) : new Response("method not allowed", { status: 405 });
 }
 
-// ── OAuth ────────────────────────────────────────────────────────────────────
+// ── Login ────────────────────────────────────────────────────────────────────
 
 export const redirectUri = (url: URL) => `${url.origin}/auth/instagram/callback`;
 
@@ -105,12 +112,13 @@ async function startLogin(env: Env, url: URL): Promise<Response> {
   const state = randomToken();
   await env.TOKENS.put(STATE_KEY(state), "1", { expirationTtl: STATE_TTL_S });
   const auth = new URL(AUTHORIZE_URL);
-  auth.searchParams.set("enable_fb_login", "0");
-  auth.searchParams.set("force_authentication", "1");
-  auth.searchParams.set("client_id", env.IG_LOGIN_APP_ID!);
+  auth.searchParams.set("client_id", env.LOGIN_APP_ID!);
+  auth.searchParams.set("config_id", env.LOGIN_CONFIG_ID!);
   auth.searchParams.set("redirect_uri", redirectUri(url));
   auth.searchParams.set("response_type", "code");
-  auth.searchParams.set("scope", SCOPES.join(","));
+  auth.searchParams.set("override_default_response_type", "true");
+  // Always offer both Instagram and Facebook, instead of continuing as whoever is logged in to Facebook.
+  auth.searchParams.set("prompt", "login");
   auth.searchParams.set("state", state);
   return redirect(auth.toString(), [setCookie(STATE_COOKIE, state)]);
 }
@@ -121,7 +129,7 @@ async function callback(request: Request, env: Env, url: URL): Promise<Response>
     return failPage("That sign-in link has expired or was opened in another browser. Please start again.", 400, [clearState]);
   }
 
-  // The owner pressed "Cancel" on Instagram, or Instagram refused.
+  // The owner pressed "Cancel", or Meta refused.
   if (url.searchParams.get("error")) {
     log("info", "onboarding.denied", { error: url.searchParams.get("error"), reason: url.searchParams.get("error_reason") });
     return failPage("Instagram didn't connect, so nothing was changed. You can try again whenever you're ready.", 200, [clearState]);
@@ -156,24 +164,23 @@ export interface OAuthCode {
   redirectUri: string;
 }
 
-type ConnectResult = { ok: true; account: AccountRow } | { ok: false; message: string };
+/** The first account shared is the one this browser signs in to. */
+type ConnectResult = { ok: true; account: AccountRow; connected: number } | { ok: false; message: string };
 
-interface ShortToken {
-  accessToken: string;
-  appUserId: string | null;
-  permissions: string | null;
-}
-
-interface LongToken {
+interface Token {
   accessToken: string;
   expiresAt: number | null;
+}
+
+interface Business {
+  appUserId: string | null;
+  clientBusinessId: string | null;
 }
 
 interface Profile {
   igUserId: string;
   username: string;
   name: string | null;
-  accountType: string | null;
   pictureUrl: string | null;
 }
 
@@ -181,81 +188,74 @@ interface Profile {
 class ConnectFailure extends Error {}
 
 const TRY_AGAIN = "Something went wrong while connecting to Instagram. Please try again in a minute.";
+const NO_ACCOUNT =
+  "No Instagram account was shared with Makable DM. Please connect again and pick your Instagram professional account when asked which assets to share.";
 
-/** code → short-lived token → long-lived token → profile → webhook subscription → accounts row. */
+/** code → token → business + shared Instagram accounts → webhook subscription → one accounts row each. */
 export async function connectAccount(env: Env, oauth: OAuthCode): Promise<ConnectResult> {
   try {
-    const short = await exchangeCode(env, oauth);
-    const long = await longLivedToken(env, short);
-    const profile = await fetchProfile(env, long);
-    const subscribed = await subscribeWebhooks(env, long, profile);
-    const account = await saveAccount(env, accountRow(short, long, profile, subscribed));
-    log("info", "onboarding.connected", { ig_user_id: account.ig_user_id, username: account.username, webhooks: subscribed });
-    return { ok: true, account };
+    const token = await exchangeCode(env, oauth);
+    const business = await fetchBusiness(env, token);
+    const profiles = await fetchInstagramAccounts(env, token);
+    const accounts: AccountRow[] = [];
+    for (const profile of profiles) {
+      const subscribed = await subscribeWebhooks(env, token, profile);
+      accounts.push(await saveAccount(env, accountRow(token, business, profile, subscribed)));
+    }
+    log("info", "onboarding.connected", {
+      ig_user_ids: accounts.map((a) => a.ig_user_id),
+      client_business_id: business.clientBusinessId,
+      webhooks: accounts.map((a) => a.webhooks_subscribed),
+    });
+    return { ok: true, account: accounts[0], connected: accounts.length };
   } catch (e) {
     if (e instanceof ConnectFailure) return { ok: false, message: e.message };
     throw e;
   }
 }
 
-/** 1. The code for a short-lived token (1 hour), which also says which permissions were granted. */
-async function exchangeCode(env: Env, oauth: OAuthCode): Promise<ShortToken> {
-  const form = new URLSearchParams({
-    client_id: env.IG_LOGIN_APP_ID!,
-    client_secret: env.IG_LOGIN_APP_SECRET!,
-    grant_type: "authorization_code",
+/** 1. The code for a Business Integration System User Access Token (server to server, Meta app secret). */
+async function exchangeCode(env: Env, oauth: OAuthCode): Promise<Token> {
+  const q = new URLSearchParams({
+    client_id: env.LOGIN_APP_ID!,
+    client_secret: env.LOGIN_APP_SECRET!,
     redirect_uri: oauth.redirectUri,
     code: oauth.code,
   });
-  const res = await callJson(TOKEN_URL, { method: "POST", body: form });
-  const s = res.ok ? unwrap<{ access_token: string; user_id: string | number; permissions: string | string[] }>(res.data) : null;
-  if (!s?.access_token) failStep("onboarding.code_exchange_failed", res);
-  const permissions = Array.isArray(s.permissions) ? s.permissions.join(",") : (s.permissions ?? null);
-  requireScopes(permissions);
-  return { accessToken: s.access_token, appUserId: idString(s.user_id), permissions };
+  const res = await callJson(`${graph(env)}/oauth/access_token?${q}`);
+  const t = res.ok ? (res.data as { access_token?: string; expires_in?: number } | null) : null;
+  if (!t?.access_token) failStep("onboarding.code_exchange_failed", res);
+  // No expires_in (or 0) means the token never expires, as our configuration asks.
+  return { accessToken: t.access_token, expiresAt: t.expires_in ? Date.now() + t.expires_in * 1000 : null };
 }
 
-function requireScopes(permissions: string | null): void {
-  const granted = (permissions ?? "").split(",");
-  const missing = permissions ? SCOPES.filter((scope) => !granted.includes(scope)) : [];
-  if (!missing.length) return;
-  log("warn", "onboarding.missing_permissions", { missing });
-  throw new ConnectFailure(
-    `Makable DM needs every permission it asks for to work. Please connect again and leave all of them on (missing: ${missing.join(", ")}).`,
-  );
+/** 2. Whose business portfolio the token belongs to: needed to manage or refresh the token later. Not fatal. */
+async function fetchBusiness(env: Env, token: Token): Promise<Business> {
+  const res = await callJson(`${graph(env)}/me?fields=client_business_id&access_token=${enc(token.accessToken)}`);
+  const me = res.ok ? (res.data as { id?: string | number; client_business_id?: string | number } | null) : null;
+  if (!me?.client_business_id) log("warn", "onboarding.business_id_missing", { status: res.status, error: res.error });
+  return { appUserId: idString(me?.id), clientBusinessId: idString(me?.client_business_id) };
 }
 
-/** 2. The short-lived token for a long-lived one (60 days). */
-async function longLivedToken(env: Env, short: ShortToken): Promise<LongToken> {
+/** 3. The Instagram accounts the creator shared, with what /account shows. */
+async function fetchInstagramAccounts(env: Env, token: Token): Promise<Profile[]> {
   const res = await callJson(
-    `${GRAPH}/access_token?grant_type=ig_exchange_token&client_secret=${enc(env.IG_LOGIN_APP_SECRET!)}&access_token=${enc(short.accessToken)}`,
+    `${graph(env)}/me/assigned_instagram_accounts?fields=id,username,name,profile_picture_url&access_token=${enc(token.accessToken)}`,
   );
-  const l = res.ok ? (res.data as { access_token?: string; expires_in?: number } | null) : null;
-  if (!l?.access_token) failStep("onboarding.long_lived_failed", res);
-  return { accessToken: l.access_token, expiresAt: l.expires_in ? Date.now() + l.expires_in * 1000 : null };
-}
-
-/** 3. Who connected. */
-async function fetchProfile(env: Env, token: LongToken): Promise<Profile> {
-  const res = await callJson(`${GRAPH}/${env.IG_API_VERSION}/me?fields=${PROFILE_FIELDS}&access_token=${enc(token.accessToken)}`);
-  const p = res.ok
-    ? unwrap<{ id: string; user_id: string | number; username: string; name: string; account_type: string; profile_picture_url: string }>(res.data)
-    : null;
-  const igUserId = idString(p?.user_id) ?? p?.id;
-  if (!igUserId || !p?.username) failStep("onboarding.profile_failed", res);
-  return {
-    igUserId,
-    username: p.username,
-    name: p.name ?? null,
-    accountType: p.account_type ?? null,
-    pictureUrl: p.profile_picture_url ?? null,
-  };
+  if (!res.ok) failStep("onboarding.accounts_failed", res);
+  type Row = { id?: string | number; username?: string; name?: string; profile_picture_url?: string };
+  const rows = ((res.data as { data?: Row[] } | null)?.data ?? []).filter((r) => r.id != null && r.username);
+  if (!rows.length) {
+    log("warn", "onboarding.no_instagram_account", {});
+    throw new ConnectFailure(NO_ACCOUNT);
+  }
+  return rows.map((r) => ({ igUserId: String(r.id), username: r.username!, name: r.name ?? null, pictureUrl: r.profile_picture_url ?? null }));
 }
 
 /** 4. Comment and message webhooks for this account. Not fatal: shown on /account. */
-async function subscribeWebhooks(env: Env, token: LongToken, profile: Profile): Promise<boolean> {
+async function subscribeWebhooks(env: Env, token: Token, profile: Profile): Promise<boolean> {
   const res = await callJson(
-    `${GRAPH}/${env.IG_API_VERSION}/me/subscribed_apps?subscribed_fields=comments,messages&access_token=${enc(token.accessToken)}`,
+    `${graph(env)}/${enc(profile.igUserId)}/subscribed_apps?subscribed_fields=${WEBHOOK_FIELDS}&access_token=${enc(token.accessToken)}`,
     { method: "POST" },
   );
   const subscribed = res.ok && (res.data as { success?: boolean } | null)?.success === true;
@@ -263,18 +263,19 @@ async function subscribeWebhooks(env: Env, token: LongToken, profile: Profile): 
   return subscribed;
 }
 
-function accountRow(short: ShortToken, long: LongToken, profile: Profile, subscribed: boolean): AccountRow {
+function accountRow(token: Token, business: Business, profile: Profile, subscribed: boolean): AccountRow {
   const now = Date.now();
   return {
     ig_user_id: profile.igUserId,
-    app_user_id: short.appUserId,
+    app_user_id: business.appUserId,
+    client_business_id: business.clientBusinessId,
     username: profile.username,
     name: profile.name,
-    account_type: profile.accountType,
+    account_type: null, // graph.facebook.com doesn't say Business or Creator
     profile_picture_url: profile.pictureUrl,
-    access_token: long.accessToken,
-    token_expires_at: long.expiresAt,
-    permissions: short.permissions,
+    access_token: token.accessToken,
+    token_expires_at: token.expiresAt,
+    permissions: SCOPES.join(","),
     webhooks_subscribed: subscribed ? 1 : 0,
     connected_at: now,
     updated_at: now,
@@ -284,11 +285,12 @@ function accountRow(short: ShortToken, long: LongToken, profile: Profile, subscr
 /** 5. Insert, or update an account that is already connected. Connecting again keeps connected_at, and sessions with it. */
 async function saveAccount(env: Env, account: AccountRow): Promise<AccountRow> {
   const saved = await env.DB.prepare(
-    `INSERT INTO accounts (ig_user_id, app_user_id, username, name, account_type, profile_picture_url, access_token,
-                           token_expires_at, permissions, webhooks_subscribed, connected_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO accounts (ig_user_id, app_user_id, client_business_id, username, name, account_type, profile_picture_url,
+                           access_token, token_expires_at, permissions, webhooks_subscribed, connected_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(ig_user_id) DO UPDATE SET
-       app_user_id = excluded.app_user_id, username = excluded.username, name = excluded.name,
+       app_user_id = excluded.app_user_id, client_business_id = excluded.client_business_id,
+       username = excluded.username, name = excluded.name,
        account_type = excluded.account_type, profile_picture_url = excluded.profile_picture_url,
        access_token = excluded.access_token, token_expires_at = excluded.token_expires_at,
        permissions = excluded.permissions, webhooks_subscribed = excluded.webhooks_subscribed,
@@ -298,6 +300,7 @@ async function saveAccount(env: Env, account: AccountRow): Promise<AccountRow> {
     .bind(
       account.ig_user_id,
       account.app_user_id,
+      account.client_business_id,
       account.username,
       account.name,
       account.account_type,
@@ -318,13 +321,7 @@ function failStep(event: string, res: CallResult): never {
   throw new ConnectFailure(TRY_AGAIN);
 }
 
-/** Instagram answers some calls flat and some as {data: [{…}]}. */
-function unwrap<T>(data: unknown): Partial<T> | null {
-  const inner = (data as { data?: unknown[] } | null)?.data?.[0];
-  return (inner ?? data) as Partial<T> | null;
-}
-
-const idString = (id: string | number | undefined) => (id != null ? String(id) : null);
+const idString = (id: string | number | undefined | null) => (id != null ? String(id) : null);
 
 // ── Account ──────────────────────────────────────────────────────────────────
 
@@ -356,7 +353,7 @@ async function disconnect(request: Request, env: Env, url: URL): Promise<Respons
 
 async function forgetAccount(env: Env, account: AccountRow): Promise<void> {
   // Best effort: stop the webhooks before the token is forgotten.
-  await callJson(`${GRAPH}/${env.IG_API_VERSION}/me/subscribed_apps?access_token=${enc(account.access_token)}`, { method: "DELETE" });
+  await callJson(`${graph(env)}/${enc(account.ig_user_id)}/subscribed_apps?access_token=${enc(account.access_token)}`, { method: "DELETE" });
   await deleteAccount(env, { igUserId: account.ig_user_id });
   log("info", "onboarding.disconnected", { ig_user_id: account.ig_user_id });
 }
@@ -373,12 +370,14 @@ async function deleteAccount(env: Env, who: { igUserId?: string; appUserId?: str
 async function metaCallback(request: Request, env: Env, url: URL, kind: "deauthorize" | "data_deletion"): Promise<Response> {
   const form = await request.formData().catch(() => null);
   const signed = form?.get("signed_request");
-  const payload = typeof signed === "string" ? await parseSignedRequest(signed, env.IG_LOGIN_APP_SECRET!) : null;
+  const payload = typeof signed === "string" ? await parseSignedRequest(signed, env.LOGIN_APP_SECRET!) : null;
   const userId = payload?.user_id != null ? String(payload.user_id) : "";
   if (!userId) {
     log("warn", `onboarding.${kind}_bad_request`, {});
     return Response.json({ error: "invalid signed_request" }, { status: 400 });
   }
+  // user_id is the app-scoped ID Meta knows the connection by; we match it against /me's id from the
+  // token (app_user_id) and, in case Meta sends it, an Instagram account ID.
   const deleted = await deleteAccount(env, { appUserId: userId });
   log("info", `onboarding.${kind}`, { user_id: userId, deleted });
   if (kind === "deauthorize") return Response.json({ success: true });
@@ -449,7 +448,8 @@ async function connectPage(request: Request, env: Env, url: URL): Promise<Respon
         <li><strong>Read and reply to comments</strong> on your own posts and Reels.</li>
         <li><strong>Send one private reply</strong> to people who comment asking for your link. We never message anyone else, never send promotions, and never read your inbox.</li>
       </ul>
-      <p class="small">You need an Instagram professional account (Business or Creator). You can disconnect at any time.</p>
+      <p class="small">You need an Instagram professional account (Business or Creator). You can log in with Instagram or Facebook;
+      Meta then asks which business portfolio and Instagram account to share (it can create a portfolio for you). You can disconnect at any time.</p>
       <a class="button" href="/auth/instagram">Continue with Instagram</a>
       ${signedIn ? `<p class="small"><a href="/account">Already connected? See your account</a></p>` : ""}
     </div>`,
@@ -459,7 +459,7 @@ async function connectPage(request: Request, env: Env, url: URL): Promise<Respon
 function accountHtml(a: AccountRow): string {
   const granted = (a.permissions ?? "").split(",").filter(Boolean);
   const type = a.account_type === "MEDIA_CREATOR" ? "Creator account" : a.account_type === "BUSINESS" ? "Business account" : "Professional account";
-  const expires = a.token_expires_at ? new Date(a.token_expires_at).toUTCString().slice(5, 16) : null;
+  const expires = a.token_expires_at ? new Date(a.token_expires_at).toUTCString().slice(5, 16) : "Never (until you disconnect or remove the app)";
   return `
     <p class="notice ok">Your Instagram account is connected.</p>
     <div class="card profile">
@@ -479,7 +479,7 @@ function accountHtml(a: AccountRow): string {
       <dl>
         <dt>Connected</dt><dd>${esc(new Date(a.connected_at).toUTCString().slice(5, 22))} UTC</dd>
         <dt>Comment notifications</dt><dd>${a.webhooks_subscribed ? "On" : "Not on yet: connect again to retry"}</dd>
-        ${expires ? `<dt>Access expires</dt><dd>${esc(expires)}</dd>` : ""}
+        <dt>Access expires</dt><dd>${esc(expires)}</dd>
         <dt>Permissions</dt><dd>${granted.length ? granted.map((p) => `<code>${esc(p)}</code>`).join(" ") : "–"}</dd>
       </dl>
     </div>
@@ -506,7 +506,7 @@ function deletionStatusPage(url: URL): Response {
 
 function notSetUp(): string {
   return `<h1>Instagram sign-in isn't set up yet</h1>
-    <p>This server is missing its Instagram app settings (IG_LOGIN_APP_ID, IG_LOGIN_APP_SECRET and SESSION_SECRET).</p>`;
+    <p>This server is missing its login settings (LOGIN_APP_ID, LOGIN_APP_SECRET, LOGIN_CONFIG_ID and SESSION_SECRET).</p>`;
 }
 
 function failPage(message: string, status: number, cookies: string[] = []): Response {

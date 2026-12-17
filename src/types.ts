@@ -60,12 +60,13 @@ export interface Env {
   /** Bearer token for /admin/*. Without it the admin API answers 503. */
   ADMIN_TOKEN?: string;
   /**
-   * Instagram Login onboarding (/connect, src/onboarding.ts): the Makable DM app's
-   * "Instagram app ID" and "Instagram app secret", and the key that signs session
-   * cookies. Without all three, /connect says it isn't set up.
+   * Onboarding (/connect, src/onboarding.ts), Instagram API with Unified Login: the Makable DM
+   * Meta app's App ID and App secret, the ID of its Facebook Login for Business configuration,
+   * and the key that signs session cookies. Without all four, /connect says it isn't set up.
    */
-  IG_LOGIN_APP_ID?: string;
-  IG_LOGIN_APP_SECRET?: string;
+  LOGIN_APP_ID?: string;
+  LOGIN_APP_SECRET?: string;
+  LOGIN_CONFIG_ID?: string;
   SESSION_SECRET?: string;
 }
 
