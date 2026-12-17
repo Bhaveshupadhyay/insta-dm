@@ -209,6 +209,36 @@ TEST_PG_ADMIN_URL=postgres://postgres:devsuper@localhost:55432/postgres npm run 
 
 `SHADOW_WEBHOOK_URL` (Worker secret, optional) copies every webhook to the VPS while both run.
 
+## Instagram Login onboarding (Makable DM)
+
+[src/onboarding.ts](src/onboarding.ts) lets any Instagram professional account connect itself to the **Makable DM** Meta app (Instagram API with Instagram login), which is what App Review needs to see.
+
+| Route | |
+|---|---|
+| `GET /connect` (and `/`) | "Continue with Instagram" page, listing what the app will do |
+| `GET /auth/instagram` | redirects to Instagram with the three `instagram_business_*` scopes and a one-time `state` (KV + cookie) |
+| `GET /auth/instagram/callback` | code → short-lived → 60-day token → `/me` profile → subscribes `comments,messages` webhooks → `accounts` row → `/account` |
+| `GET /account` | the connected account (picture, @username, type, permissions, webhook status), behind a signed 30-day session cookie |
+| `POST /account/disconnect` | unsubscribes webhooks, deletes the row and its token (same-origin only) |
+| `POST /auth/instagram/deauthorize`, `POST /auth/instagram/data-deletion` | Meta's callbacks: verify `signed_request` and delete the account |
+
+Setup:
+
+```bash
+npx wrangler d1 migrations apply insta-dm --remote   # adds the accounts table (0006)
+npx wrangler secret put IG_LOGIN_APP_ID       # Makable DM → Instagram use case → API setup with Instagram login → Instagram app ID
+npx wrangler secret put IG_LOGIN_APP_SECRET   # … Instagram app secret
+npx wrangler secret put SESSION_SECRET        # any long random string
+```
+
+In the same Meta screen, under Business login settings, set the OAuth redirect URI to `https://<worker>/auth/instagram/callback`, the deauthorize callback to `https://<worker>/auth/instagram/deauthorize` and the data deletion request URL to `https://<worker>/auth/instagram/data-deletion`. Without the three secrets `/connect` answers 503.
+
+**Not wired up yet:** connected accounts are stored, but the comment pipeline still works for one account (`IG_USER_ID`, KV `ig_token`, webhook signed with `IG_APP_SECRET`). Running Makable DM for many accounts needs the webhook to verify with `IG_LOGIN_APP_SECRET`, look up each event's account in `accounts`, and per-account Reels and token refresh.
+
+## Legal pages and domain
+
+`/privacy`, `/terms` and `/data-deletion` ([src/legal.ts](src/legal.ts)) are the URLs for the Meta app's Basic settings and App Review. The Worker is reached at `https://insta.makable.tech`: the `makable.tech` zone is in a different Cloudflare account, so a small Worker there, `makable-insta-proxy` ([deploy/insta-proxy/worker.js](deploy/insta-proxy/worker.js), deployed from the dashboard), owns that domain and forwards every request here unchanged. Keep `workers_dev` on (the default while `wrangler.jsonc` has no `routes`): the proxy and the Instagram webhook use the workers.dev URL.
+
 ## Develop
 
 ```bash

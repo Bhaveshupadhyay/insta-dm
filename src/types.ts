@@ -64,6 +64,14 @@ export interface Env {
    * to run the VPS in DRY_RUN next to the Worker (phase 1). Never set it on the VPS.
    */
   SHADOW_WEBHOOK_URL?: string;
+  /**
+   * Instagram Login onboarding (/connect, src/onboarding.ts): the Makable DM app's
+   * "Instagram app ID" and "Instagram app secret", and the key that signs session
+   * cookies. Without all three, /connect says it isn't set up.
+   */
+  IG_LOGIN_APP_ID?: string;
+  IG_LOGIN_APP_SECRET?: string;
+  SESSION_SECRET?: string;
 }
 
 /** What the webhook puts on the comments-in queue. */

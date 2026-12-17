@@ -28,6 +28,9 @@ const TEST_BINDINGS: Record<string, string> = {
   WEBHOOK_VERIFY_TOKEN: "test-verify-token",
   IG_USER_ID: "17840000000000000",
   ADMIN_TOKEN: "test-admin-token",
+  IG_LOGIN_APP_ID: "test-ig-login-app",
+  IG_LOGIN_APP_SECRET: "test-ig-login-secret",
+  SESSION_SECRET: "test-session-secret",
   DMS_ENABLED: "true",
   LIKES_ENABLED: "true",
   DRY_RUN: "true",
@@ -78,7 +81,7 @@ export const env = {
 // Workers tests get fresh storage for each test (isolated storage); so do these.
 beforeEach(async () => {
   // DELETE, not TRUNCATE: insta_app has no TRUNCATE grant, on purpose.
-  for (const t of ["comments", "reels", "dm_recipients", "dead_letters", "threads", "kv"]) await pool.query(`DELETE FROM ${t}`);
+  for (const t of ["comments", "reels", "dm_recipients", "dead_letters", "threads", "kv", "accounts"]) await pool.query(`DELETE FROM ${t}`);
   await pool.query(`DELETE FROM ${BOSS_SCHEMA}.job`);
 });
 

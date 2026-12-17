@@ -18,7 +18,7 @@ if (!dir) {
   console.error("usage: import-d1.mjs <dir>");
   process.exit(2);
 }
-const TABLES = ["reels", "comments", "dm_recipients", "threads", "dead_letters"];
+const TABLES = ["reels", "comments", "dm_recipients", "threads", "dead_letters", "accounts"];
 
 const client = new pg.Client({ connectionString: process.env.MIGRATOR_DATABASE_URL ?? process.env.DATABASE_URL });
 let deadLetters = 0;
