@@ -59,6 +59,11 @@ export interface Env {
   TELEGRAM_CHAT_ID?: string;
   /** Bearer token for /admin/*. Without it the admin API answers 503. */
   ADMIN_TOKEN?: string;
+  /**
+   * Optional, Worker only: copy every webhook POST here, e.g. https://<vps>/webhook,
+   * to run the VPS in DRY_RUN next to the Worker (phase 1). Never set it on the VPS.
+   */
+  SHADOW_WEBHOOK_URL?: string;
 }
 
 /** What the webhook puts on the comments-in queue. */

@@ -11,6 +11,9 @@ import { handleEvent, handleVerify } from "./webhook";
 export default {
   async fetch(request, env, ctx): Promise<Response> {
     try {
+      if (env.SHADOW_WEBHOOK_URL && request.method === "POST" && new URL(request.url).pathname === "/webhook") {
+        ctx.waitUntil(forwardToShadow(request.clone(), env.SHADOW_WEBHOOK_URL));
+      }
       return await route(request, env);
     } catch (err) {
       ctx.waitUntil(crashed(env, "fetch", err, { path: new URL(request.url).pathname }));
@@ -36,6 +39,28 @@ export default {
     }
   },
 } satisfies ExportedHandler<Env, CommentMessage | ReplyMessage>;
+
+/**
+ * Shadow run (phase 1 of docs/PRODUCT_PLAN.md): send the same signed webhook,
+ * byte for byte, to the VPS, which checks the signature itself. Never delays or
+ * fails Meta's delivery here.
+ */
+async function forwardToShadow(request: Request, url: string) {
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      body: await request.arrayBuffer(),
+      headers: {
+        "content-type": request.headers.get("content-type") ?? "application/json",
+        "x-hub-signature-256": request.headers.get("x-hub-signature-256") ?? "",
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) log("warn", "shadow.forward_failed", { status: res.status });
+  } catch (err) {
+    log("warn", "shadow.forward_failed", { error: String(err) });
+  }
+}
 
 /** An exception escaped a handler: alert (at most once per 15 min per handler). */
 function crashed(env: Env, where: string, err: unknown, fields: Record<string, unknown>) {

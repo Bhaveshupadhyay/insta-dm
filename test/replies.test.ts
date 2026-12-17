@@ -350,16 +350,27 @@ describe("public-replies consumer", () => {
       statusDuringPost = (await commentRow("c-1"))!.reply_status;
       return Response.json({ id: "reply-1" }); // Instagram took it
     });
-    // …and then saving `sent` fails.
-    await env.DB.prepare(
-      "CREATE TRIGGER no_sent BEFORE UPDATE OF reply_status ON comments WHEN NEW.reply_status = 'sent' BEGIN SELECT RAISE(ABORT, 'D1 down'); END",
-    ).run();
+    // …and then saving `sent` fails. (A wrapped DB, not a trigger, so the
+    // test runs on D1 and on Postgres alike.)
+    const db = env.DB;
+    const sentFails = {
+      prepare(sql: string) {
+        const stmt = db.prepare(sql);
+        return Object.assign(Object.create(stmt), {
+          bind(...args: unknown[]) {
+            const bound = stmt.bind(...args);
+            if (!/^UPDATE comments SET reply_status = \?/.test(sql) || args[0] !== "sent") return bound;
+            return Object.assign(Object.create(bound), { run: async () => { throw new Error("D1 down"); } });
+          },
+        });
+      },
+      batch: (s: D1PreparedStatement[]) => db.batch(s),
+    } as unknown as D1Database;
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
-    expect(await runReplies("c-1", live)).toMatchObject({ retried: true });
+    expect(await runReplies("c-1", { ...live, DB: sentFails } as Env)).toMatchObject({ retried: true });
     expect(statusDuringPost).toBe("posting");
     expect(await commentRow("c-1")).toMatchObject({ reply_status: "posting", reply_text: "Check your DMs yaar" });
     expect(errors.mock.calls.map(([l]) => String(l)).join("\n")).toContain("replies.process_failed");
-    await env.DB.prepare("DROP TRIGGER no_sent").run();
 
     const spy = vi.spyOn(globalThis, "fetch");
     spy.mockClear();
