@@ -100,7 +100,7 @@ On the VPS, from `deploy/`:
 
 ```bash
 docker compose run --rm --no-deps -v "$PWD/../d1-export:/import:ro" migrate node scripts/import-d1.mjs /import
-docker compose exec -T worker node dist/main.js kv-put ig_token < ../ig_token.json
+docker compose run --rm --no-deps -T worker node dist/main.js kv-put ig_token < ../ig_token.json
 rm -r ../d1-export ../ig_token.json
 ```
 
@@ -131,31 +131,46 @@ docker compose exec -T worker node scripts/compare-shadow.mjs - <start_ms> < ~/d
 
 ## 7. Cutover
 
-Only one side may post at any moment, so the Worker stops posting before the VPS starts. Pick a quiet hour: comments that arrive between steps 1 and 5 are stored on both sides as dry runs and get no automatic reply (usually a few minutes' worth).
+Only one side may post at any moment. So both sides stop processing first, the VPS gets the Worker's final state, and only then does the VPS start. Webhooks keep arriving throughout: the Worker still accepts them (and forwards them to the VPS), and nothing that arrives in between is lost, it waits in the VPS's queue.
 
-1. **Stop the Worker posting.** Set `DRY_RUN = "true"` in `wrangler.jsonc` + `npm run deploy`. It keeps receiving webhooks and forwarding them to the VPS; queued replies and retries now end as dry runs.
-2. **Wait until nothing is mid-send on the Worker.** Repeat until it prints 0 (a reply already being posted at deploy time finishes within a minute or two):
+1. **Pause processing on both sides** (`T1` = now):
+   ```bash
+   # laptop: the Worker's consumers stop; its fetch handler still accepts and forwards webhooks
+   npx wrangler queues pause-delivery comments-in
+   npx wrangler queues pause-delivery public-replies
+   # VPS, from deploy/: the api keeps accepting webhooks, their jobs wait in Postgres
+   docker compose stop worker
+   ```
+2. **Make the Worker unable to post later:** `DRY_RUN = "true"` in `wrangler.jsonc` + `npm run deploy`.
+3. **Barrier: wait until `T1` + 15 minutes.** A queue consumer invocation can't run longer than 15 minutes (Cloudflare's wall-clock limit), and a deploy doesn't stop invocations already running, so after that nothing that started before the pause, on any version, is still sending. Then check nothing was left mid-send:
    ```bash
    npx wrangler d1 execute insta-dm --remote --command \
-     "SELECT count(*) AS n FROM comments WHERE dm_status = 'sending' OR reply_status = 'posting'"
+     "SELECT comment_id, dm_status, reply_status FROM comments WHERE dm_status = 'sending' OR reply_status = 'posting'"
    ```
-3. **Stop the VPS worker, then the final import with `--refresh`.** `docker compose stop worker` first: a shadow job that finishes after the import would otherwise overwrite an imported `sent` state with its dry-run one. The api keeps accepting webhooks; their jobs wait in Postgres. Then run step 5 with `scripts/import-d1.mjs --refresh /import`, so the VPS has the Worker's latest settings and real sent states. When the worker starts again in step 5, the waiting jobs find those comments already decided and skip them; only comments the Worker never stored are processed.
-4. **Move webhooks.** Meta app → Webhooks → Instagram: callback URL `https://ig.<your-domain>/webhook`, same verify token (Meta calls `GET /webhook` to check it). Then `npx wrangler secret delete SHADOW_WEBHOOK_URL`.
-5. **Start the VPS posting.** In `app.env` set `DRY_RUN=false` (keep `DMS_ENABLED=false`, as on the Worker now), then `docker compose up -d api worker` (this restarts the worker stopped in step 3).
-6. Watch `docker compose logs -f worker` and `curl -s localhost:8787/admin/stats -H "Authorization: Bearer $ADMIN_TOKEN"` for the first hours. Keep the Worker deployed, in `DRY_RUN`, for a week as the way back.
+   A row here was cut off mid-send (it may or may not have gone out); look at it on Instagram and settle it with the admin API before going on.
+4. **Final import with `--refresh`:** export D1 and the token as in step 5, then run `scripts/import-d1.mjs --refresh /import` (the token command there uses a one-off container, so the worker stays stopped). Every row the Worker has now carries the Worker's settings and real sent states.
+5. **Move webhooks.** Meta app → Webhooks → Instagram: callback URL `https://ig.<your-domain>/webhook`, same verify token (Meta calls `GET /webhook` to check it). Then `npx wrangler secret delete SHADOW_WEBHOOK_URL`.
+6. **Start the VPS posting.** Note the cutover time first, `date +%s000` (rollback needs it, and it must be taken before the worker starts). In `app.env` set `DRY_RUN=false` (keep `DMS_ENABLED=false`, as on the Worker now), then `docker compose up -d api worker`. The jobs that waited since step 1 run now: comments the Worker already decided are skipped, the rest are answered once.
+7. Watch `docker compose logs -f worker` and `curl -s localhost:8787/admin/stats -H "Authorization: Bearer $ADMIN_TOKEN"` for the first hours. Keep the Worker deployed for a week as the way back, **in `DRY_RUN` with both queues still paused**: its hourly sweep still finds comments, but nothing processes them, so D1 doesn't fill with dry-run rows for comments the VPS answers.
 
-**Rollback.** The Worker's duplicate guards only look at D1, which doesn't have what the VPS decided after cutover. So copy that into D1 before the Worker may post:
+**Rollback.** The Worker's duplicate guards only look at D1. So the VPS stops, everything it decided is copied into D1, and only then does the Worker process anything again:
 
-1. **Stop the VPS.** Point Meta's callback back at the Worker URL (still `DRY_RUN = "true"`), then `docker compose stop api worker`. Jobs left in Postgres stay there unprocessed.
-2. **Copy the VPS's comments, DM recipients and thread summaries into D1.** `<cutover_ms>` is when step 5 of the cutover ran (the time you noted, or 0 for everything):
+1. **Stop the VPS deciding:** `docker compose stop worker` (it finishes the batch in hand, then exits). Point Meta's callback back at the Worker URL; the Worker's queues are still paused, so new webhooks wait there. Then `docker compose stop api`.
+2. **Check nothing was left mid-send on the VPS:**
+   ```bash
+   docker compose exec -T -u postgres postgres psql -d insta -c \
+     "SELECT comment_id, dm_status, reply_status FROM comments WHERE dm_status = 'sending' OR reply_status = 'posting'"
+   ```
+   The export below writes such a DM as `failed` (never sent again automatically); a `posting` reply blocks any other reply to that comment.
+3. **Copy the VPS's comments, DM recipients and thread summaries into D1**, from the cutover time you noted in step 6 (or 0 for everything):
    ```bash
    # on the VPS, from deploy/
    docker compose run --rm --no-deps -T migrate node scripts/export-vps-to-d1.mjs <cutover_ms> > ~/vps-to-d1.sql
    # on the laptop
    scp insta@<vps>:~/vps-to-d1.sql . && npx wrangler d1 execute insta-dm --remote --file vps-to-d1.sql
    ```
-   Every comment the VPS answered is now in D1 in its final state (an existing D1 row is replaced only if the VPS's copy is newer), so neither the hourly sweep nor a retry answers it again.
-3. Set `DRY_RUN = "false"` and `npm run deploy`. Comments that reached the Worker between steps 1 and 3 were stored as dry runs and get no automatic reply, so keep that window short.
+   A VPS row replaces the D1 row when it records a real send (a DM sent or attempted, a reply sent or being posted) or is newer, so D1 ends with the VPS's final state for every comment it answered.
+4. **Let the Worker post again:** `DRY_RUN = "false"` + `npm run deploy`, then `npx wrangler queues resume-delivery comments-in` and `public-replies`. The messages that waited are processed now; a comment already in D1 is stored once and only a still-`pending` DM is retried, so nothing the VPS answered is answered again. (Messages older than the queue's retention, 4 days by default, have expired; the hourly sweep picks those comments up again.)
 
 ## Day to day
 

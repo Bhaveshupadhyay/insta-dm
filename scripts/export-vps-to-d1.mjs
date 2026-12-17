@@ -7,9 +7,13 @@
  *   node scripts/export-vps-to-d1.mjs <since_ms> > vps-to-d1.sql
  *   npx wrangler d1 execute insta-dm --remote --file vps-to-d1.sql
  *
- * comments and threads: inserted, or replace the D1 row when the VPS's copy is
- * newer (updated_at). dm_recipients: inserted unless D1 already has that person
- * for that Reel. Safe to apply twice. A summary goes to stderr.
+ * Rows written at or after <since_ms> (take it before the VPS worker starts).
+ * comments: inserted, or replace the D1 row when the VPS's row records a real
+ * send (a DM sent or attempted, a reply sent or being posted) or is newer. A DM
+ * the VPS left mid-send is written as `failed`, so the Worker's reconciler never
+ * sends it again. threads: inserted, or replace an older D1 row. dm_recipients:
+ * inserted unless D1 already has that person for that Reel. Safe to apply twice.
+ * A summary goes to stderr.
  */
 import pg from "pg";
 
@@ -23,11 +27,21 @@ const since = Number(sinceArg);
 // bigint columns hold ms timestamps: read them as numbers, as D1 stores them.
 pg.types.setTypeParser(20, (v) => Number(v));
 
+// The VPS row wins over D1's when this holds (a D1 row can be newer: a dry-run
+// Worker that processed the comment after the VPS answered it).
+const VPS_SENT = "excluded.dm_status IN ('sent', 'failed') OR excluded.reply_status IN ('sent', 'posting')";
+
 const TABLES = [
-  { name: "comments", key: ["comment_id"], newer: "updated_at", since: "updated_at" },
-  { name: "threads", key: ["root_comment_id"], newer: "updated_at", since: "updated_at" },
-  { name: "dm_recipients", key: ["media_id", "user_id"], newer: null, since: "sent_at" },
+  { name: "comments", key: ["comment_id"], wins: `${VPS_SENT} OR excluded.updated_at > comments.updated_at`, since: "updated_at" },
+  { name: "threads", key: ["root_comment_id"], wins: "excluded.updated_at > threads.updated_at", since: "updated_at" },
+  { name: "dm_recipients", key: ["media_id", "user_id"], wins: null, since: "sent_at" },
 ];
+
+/** A DM cut off mid-send may have gone out: never let the Worker send it again. */
+function settle(table, row) {
+  if (table.name !== "comments" || row.dm_status !== "sending") return row;
+  return { ...row, dm_status: "failed", last_error: "rollback:send_unknown" };
+}
 
 /** A value as an SQLite literal. */
 function literal(v) {
@@ -43,9 +57,9 @@ function upsert(table, row) {
   const cols = Object.keys(row);
   const insert = `INSERT INTO ${table.name} (${cols.join(", ")}) VALUES (${cols.map((c) => literal(row[c])).join(", ")})`;
   const target = `ON CONFLICT(${table.key.join(", ")})`;
-  if (!table.newer) return `${insert} ${target} DO NOTHING;`;
+  if (!table.wins) return `${insert} ${target} DO NOTHING;`;
   const set = cols.filter((c) => !table.key.includes(c)).map((c) => `${c} = excluded.${c}`).join(", ");
-  return `${insert} ${target} DO UPDATE SET ${set} WHERE excluded.${table.newer} > ${table.name}.${table.newer};`;
+  return `${insert} ${target} DO UPDATE SET ${set} WHERE ${table.wins};`;
 }
 
 const client = new pg.Client({ connectionString: process.env.MIGRATOR_DATABASE_URL ?? process.env.DATABASE_URL });
@@ -53,8 +67,9 @@ await client.connect();
 try {
   const out = [`-- insta-dm: VPS state since ${since} (${new Date(since).toISOString()})`];
   for (const table of TABLES) {
-    const { rows } = await client.query(`SELECT * FROM ${table.name} WHERE ${table.since} > $1 ORDER BY ${table.since}`, [since]);
-    for (const row of rows) out.push(upsert(table, row));
+    // Table and column names come from TABLES above, never from input.
+    const { rows } = await client.query(`SELECT * FROM ${table.name} WHERE ${table.since} >= $1 ORDER BY ${table.since}`, [since]);
+    for (const row of rows) out.push(upsert(table, settle(table, row)));
     console.error(`${table.name}: ${rows.length} rows`);
   }
   process.stdout.write(out.join("\n") + "\n");
