@@ -17,6 +17,6 @@ COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY server/migrations ./server/migrations
-COPY scripts/compare-shadow.mjs scripts/import-d1.mjs ./scripts/
+COPY scripts/compare-shadow.mjs scripts/import-d1.mjs scripts/export-vps-to-d1.mjs ./scripts/
 USER node
 CMD ["node", "dist/main.js", "api"]

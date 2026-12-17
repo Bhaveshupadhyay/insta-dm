@@ -9,7 +9,7 @@ import { startApi, startWorker } from "../../server/app";
 import { toPgPlaceholders } from "../../server/d1";
 import { PgKV } from "../../server/kv";
 import { BOSS_SCHEMA } from "../../server/migrate";
-import { PgMessage, QUEUES, reschedule, toBatch } from "../../server/queues";
+import { overBudget, PgMessage, QUEUES, reschedule, toBatch } from "../../server/queues";
 import { addReel } from "../helpers";
 import { boss, env, pool } from "./cloudflare-test";
 
@@ -93,6 +93,12 @@ describe("queue retries", () => {
     const job = { id: "j", name: "comments-in", data: { body: { comment_id: "c-3" }, attempts: 2 }, retryCount: 1 };
     const [msg] = toBatch("comments-in", [job as never]).messages;
     expect(msg.attempts).toBe(3);
+  });
+
+  it("allows max_retries + 1 deliveries in all before a message goes to the dead letter queue unprocessed", () => {
+    const at = (attempts: number) => new PgMessage("m", new Date(), {}, attempts);
+    expect(overBudget(comments, at(comments.maxRetries + 1))).toBe(false);
+    expect(overBudget(comments, at(comments.maxRetries + 2))).toBe(true);
   });
 
   it("sends a job that failed past pg-boss's retry limit to the dead letter queue, with its data", async () => {

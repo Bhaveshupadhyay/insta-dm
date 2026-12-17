@@ -125,18 +125,26 @@ export function outcomes<T>(batch: PgMessageBatch<T>, threw: boolean) {
   });
 }
 
+/** Move a message to the queue's dead letter queue (or drop it, logged, if it has none). */
+export async function deadLetter(boss: PgBoss, cfg: QueueConfig, msg: PgMessage) {
+  if (cfg.deadLetter) {
+    await boss.send(cfg.deadLetter, { body: msg.body, attempts: 1 } satisfies Envelope);
+    log("warn", "queue.dead_lettered", { queue: cfg.name, dlq: cfg.deadLetter, attempts: msg.attempts });
+  } else {
+    log("error", "queue.dropped", { queue: cfg.name, attempts: msg.attempts, body: msg.body });
+  }
+}
+
+/**
+ * A delivery past the budget: max_retries retries means max_retries + 1 deliveries.
+ * Our retries and pg-boss's own redeliveries (a worker that died) both count.
+ */
+export const overBudget = (cfg: QueueConfig, msg: PgMessage) => msg.attempts > cfg.maxRetries + 1;
+
 /** Re-send a retried message, or move it to the dead letter queue past max_retries. */
 export async function reschedule(boss: PgBoss, cfg: QueueConfig, msg: PgMessage, delaySeconds: number) {
   // msg.attempts deliveries so far means msg.attempts - 1 retries; this would be one more.
-  if (msg.attempts > cfg.maxRetries) {
-    if (cfg.deadLetter) {
-      await boss.send(cfg.deadLetter, { body: msg.body, attempts: 1 } satisfies Envelope);
-      log("warn", "queue.dead_lettered", { queue: cfg.name, dlq: cfg.deadLetter, attempts: msg.attempts });
-    } else {
-      log("error", "queue.dropped", { queue: cfg.name, attempts: msg.attempts, body: msg.body });
-    }
-    return;
-  }
+  if (msg.attempts > cfg.maxRetries) return deadLetter(boss, cfg, msg);
   const data: Envelope = { body: msg.body, attempts: msg.attempts + 1 };
   await boss.send(cfg.name, data, delaySeconds > 0 ? { startAfter: Math.ceil(delaySeconds) } : {});
 }
@@ -192,7 +200,11 @@ export async function startConsumers(boss: PgBoss, handle: BatchHandler): Promis
       cfg.name,
       { batchSize: cfg.batchSize, pollingIntervalSeconds: cfg.pollSeconds, localConcurrency: 1 },
       async (jobs) => {
-        const batch = toBatch(cfg.name, jobs);
+        const all = toBatch(cfg.name, jobs);
+        // Redelivered past the budget (crashes on top of retries): straight to the DLQ, not to the handler.
+        for (const m of all.messages.filter((m) => overBudget(cfg, m))) await deadLetter(boss, cfg, m);
+        const batch = new PgMessageBatch(cfg.name, all.messages.filter((m) => !overBudget(cfg, m)));
+        if (batch.messages.length === 0) return;
         let threw = false;
         try {
           await handle(batch);

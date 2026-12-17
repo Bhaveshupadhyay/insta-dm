@@ -139,22 +139,23 @@ Only one side may post at any moment, so the Worker stops posting before the VPS
    npx wrangler d1 execute insta-dm --remote --command \
      "SELECT count(*) AS n FROM comments WHERE dm_status = 'sending' OR reply_status = 'posting'"
    ```
-3. **Final import with `--refresh`** (step 5, with `scripts/import-d1.mjs --refresh /import`), so the VPS has the Worker's latest settings and real sent states.
+3. **Stop the VPS worker, then the final import with `--refresh`.** `docker compose stop worker` first: a shadow job that finishes after the import would otherwise overwrite an imported `sent` state with its dry-run one. The api keeps accepting webhooks; their jobs wait in Postgres. Then run step 5 with `scripts/import-d1.mjs --refresh /import`, so the VPS has the Worker's latest settings and real sent states. When the worker starts again in step 5, the waiting jobs find those comments already decided and skip them; only comments the Worker never stored are processed.
 4. **Move webhooks.** Meta app → Webhooks → Instagram: callback URL `https://ig.<your-domain>/webhook`, same verify token (Meta calls `GET /webhook` to check it). Then `npx wrangler secret delete SHADOW_WEBHOOK_URL`.
-5. **Start the VPS posting.** In `app.env` set `DRY_RUN=false` (keep `DMS_ENABLED=false`, as on the Worker now), then `docker compose up -d api worker`.
+5. **Start the VPS posting.** In `app.env` set `DRY_RUN=false` (keep `DMS_ENABLED=false`, as on the Worker now), then `docker compose up -d api worker` (this restarts the worker stopped in step 3).
 6. Watch `docker compose logs -f worker` and `curl -s localhost:8787/admin/stats -H "Authorization: Bearer $ADMIN_TOKEN"` for the first hours. Keep the Worker deployed, in `DRY_RUN`, for a week as the way back.
 
-**Rollback.** The Worker's duplicate guards only look at D1, which doesn't have what the VPS answered. So it must finish processing everything in `DRY_RUN` before it posts again:
+**Rollback.** The Worker's duplicate guards only look at D1, which doesn't have what the VPS decided after cutover. So copy that into D1 before the Worker may post:
 
-1. **Stop the VPS posting.** Point Meta's callback back at the Worker URL (still `DRY_RUN = "true"`), then `docker compose stop api worker`. Jobs left in Postgres stay there unprocessed.
-2. **Record what the VPS handled.** `curl -X POST https://insta-dm.<you>.workers.dev/admin/sweep -H "Authorization: Bearer $ADMIN_TOKEN"`. The sweep only queues those comments; the Worker's consumers then store them as dry runs.
-3. **Wait until the Worker has finished all of it**, delayed replies and retries included. Repeat until it prints 0, a few minutes apart, twice in a row:
+1. **Stop the VPS.** Point Meta's callback back at the Worker URL (still `DRY_RUN = "true"`), then `docker compose stop api worker`. Jobs left in Postgres stay there unprocessed.
+2. **Copy the VPS's comments, DM recipients and thread summaries into D1.** `<cutover_ms>` is when step 5 of the cutover ran (the time you noted, or 0 for everything):
    ```bash
-   npx wrangler d1 execute insta-dm --remote --command \
-     "SELECT count(*) AS n FROM comments WHERE dm_status IN ('pending', 'sending') OR reply_status IN ('queued', 'posting')"
+   # on the VPS, from deploy/
+   docker compose run --rm --no-deps -T migrate node scripts/export-vps-to-d1.mjs <cutover_ms> > ~/vps-to-d1.sql
+   # on the laptop
+   scp insta@<vps>:~/vps-to-d1.sql . && npx wrangler d1 execute insta-dm --remote --file vps-to-d1.sql
    ```
-   Anything left `pending` past ~30 minutes is a comment the Worker can't decide (no token, paused); check `/admin/stats` before going on.
-4. Set `DRY_RUN = "false"` and `npm run deploy`.
+   Every comment the VPS answered is now in D1 in its final state (an existing D1 row is replaced only if the VPS's copy is newer), so neither the hourly sweep nor a retry answers it again.
+3. Set `DRY_RUN = "false"` and `npm run deploy`. Comments that reached the Worker between steps 1 and 3 were stored as dry runs and get no automatic reply, so keep that window short.
 
 ## Day to day
 
