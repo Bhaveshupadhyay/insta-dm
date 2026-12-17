@@ -1,6 +1,7 @@
 import { handleAdmin } from "./admin";
 import { notify } from "./alerts";
 import { handleComments } from "./consumer";
+import { handleLegal } from "./legal";
 import { runCron } from "./cron";
 import { handleDeadLetters } from "./dlq";
 import { log } from "./log";
@@ -64,6 +65,10 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) return handleAdmin(request, env);
   if (url.pathname === "/health") return new Response("ok");
   if (isOnboardingPath(url.pathname)) return handleOnboarding(request, env);
+  if (request.method === "GET") {
+    const legal = handleLegal(url.pathname);
+    if (legal) return legal;
+  }
   return new Response("not found", { status: 404 });
 }
 

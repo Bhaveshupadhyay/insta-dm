@@ -43,8 +43,8 @@ const STATE_KEY = (s: string) => `oauth_state:${s}`;
 const AUTHORIZE_URL = "https://www.instagram.com/oauth/authorize";
 const TOKEN_URL = "https://api.instagram.com/oauth/access_token";
 const GRAPH = "https://graph.instagram.com";
-const DELETION_INFO_URL = "https://makable.tech/makable-dm/data-deletion";
-const PRIVACY_URL = "https://makable.tech/makable-dm/privacy";
+const DELETION_INFO_URL = "/data-deletion"; // src/legal.ts, same Worker
+const PRIVACY_URL = "/privacy";
 const PROFILE_FIELDS = "user_id,username,name,account_type,profile_picture_url";
 
 export interface AccountRow {

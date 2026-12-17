@@ -224,6 +224,10 @@ In the same Meta screen, under Business login settings, set the OAuth redirect U
 
 **Not wired up yet:** connected accounts are stored, but the comment pipeline still works for one account (`IG_USER_ID`, KV `ig_token`, webhook signed with `IG_APP_SECRET`). Running Makable DM for many accounts needs the webhook to verify with `IG_LOGIN_APP_SECRET`, look up each event's account in `accounts`, and per-account Reels and token refresh.
 
+## Legal pages and domain
+
+`/privacy`, `/terms` and `/data-deletion` ([src/legal.ts](src/legal.ts)) are the URLs for the Meta app's Basic settings and App Review. The Worker is reached at `https://insta.makable.tech`: the `makable.tech` zone is in a different Cloudflare account, so a small Worker there, `makable-insta-proxy` ([deploy/insta-proxy/worker.js](deploy/insta-proxy/worker.js), deployed from the dashboard), owns that domain and forwards every request here unchanged. Keep `workers_dev` on (the default while `wrangler.jsonc` has no `routes`): the proxy and the Instagram webhook use the workers.dev URL.
+
 ## Develop
 
 ```bash

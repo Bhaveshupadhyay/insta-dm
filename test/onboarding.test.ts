@@ -102,7 +102,7 @@ describe("connect page", () => {
     const html = await res.text();
     expect(html).toContain('href="/auth/instagram"');
     expect(html).toContain("Continue with Instagram");
-    expect(html).toContain("https://makable.tech/makable-dm/privacy");
+    expect(html).toContain('href="/privacy"');
   });
 
   it("says it isn't set up without the app settings", async () => {
