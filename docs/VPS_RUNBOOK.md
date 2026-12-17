@@ -1,0 +1,207 @@
+# Running insta-dm on the VPS (phase 1)
+
+Phase 1 of [PRODUCT_PLAN.md](PRODUCT_PLAN.md): the same single-account bot, on a Hostinger VPS with Postgres 18, pg-boss and pgBackRest instead of D1, KV and Queues. The code in `src/` is shared: the Worker keeps running unchanged until cutover.
+
+```
+Meta ─▶ Cloudflare (DNS + Tunnel) ─▶ api ──┐
+                                           ├─▶ postgres (insta_app role) ─▶ pgBackRest ─▶ R2
+                                  worker ──┘     pg-boss queues + cron
+```
+
+| Container | Runs | Memory |
+|---|---|---|
+| `postgres` | Postgres 18 + pgBackRest (WAL to R2) | `shared_buffers` 2 GB, limit 4 GB, protected from the OOM killer |
+| `migrate` | schema, pg-boss, grants, then exits | — |
+| `api` | `/webhook`, `/admin/*`, `/health` on :8787 | 1 GB |
+| `worker` | queue consumers (`comments-in`, `public-replies`, DLQs) + the three crons | 1.5 GB |
+| `cloudflared` | Cloudflare Tunnel (profile `tunnel`) | 256 MB |
+
+## 1. Prepare the VPS (once)
+
+Ubuntu 24.04 on a KVM 2 (2 vCPU, 8 GB, 100 GB NVMe).
+
+```bash
+# a user for the app, ssh keys only
+adduser --disabled-password insta && usermod -aG sudo insta
+# firewall: ssh only; the app is reached through the tunnel
+ufw default deny incoming && ufw allow OpenSSH && ufw enable
+apt-get update && apt-get install -y unattended-upgrades git curl
+# Docker Engine + compose plugin: https://docs.docker.com/engine/install/ubuntu/
+usermod -aG docker insta
+# 2 GB swap, used only under pressure (section 1.5)
+fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+echo '/swapfile none swap sw 0 0' >> /etc/fstab
+echo 'vm.swappiness=10' > /etc/sysctl.d/99-swappiness.conf && sysctl --system
+```
+
+Docker publishes ports past `ufw`; the compose file binds the api to `127.0.0.1` only, and nothing else is published.
+
+## 2. Cloudflare (once)
+
+- **R2**: create bucket `insta-dm-backups`, then an R2 API token with *Object Read & Write* on that bucket only. Note the account's S3 endpoint (`<account-id>.r2.cloudflarestorage.com`).
+- **Tunnel**: Zero Trust → Networks → Tunnels → create a tunnel (Docker), copy its token. Add a public hostname, e.g. `ig.<your-domain>`, service `http://api:8787`.
+
+## 3. Configure
+
+```bash
+git clone <repo> ~/insta-dm && cd ~/insta-dm/deploy
+for f in .env postgres.env migrate.env app.env; do cp "$f.example" "$f"; done
+chmod 600 .env postgres.env migrate.env app.env
+```
+
+- `postgres.env`: three different passwords (`openssl rand -hex 24` each), the R2 values, and `PGBR_CIPHER_PASS` (`openssl rand -base64 48`).
+- `migrate.env` / `app.env`: the same migrator / app passwords inside the URLs.
+- `app.env`: the Worker's secrets (`IG_APP_SECRET`, `WEBHOOK_VERIFY_TOKEN`, `IG_USER_ID`, `GEMINI_API_KEY`, `ADMIN_TOKEN`, Slack/Telegram…). **Keep `DRY_RUN=true`.**
+- `.env`: `CLOUDFLARE_TUNNEL_TOKEN`.
+
+One `VAR=value` per line, no comment after a value.
+
+**Put a copy of `PGBR_CIPHER_PASS` and the three passwords in your password manager now.** Without the cipher pass no backup can be restored, and the copy on the VPS is lost with the VPS.
+
+## 4. Start
+
+```bash
+docker compose up -d --build                 # postgres, migrate, api, worker
+docker compose --profile tunnel up -d         # + cloudflared
+docker compose ps                             # api healthy, migrate exited 0
+curl -s https://ig.<your-domain>/health       # ok
+```
+
+Backups, right after the first start:
+
+```bash
+./backup.sh stanza-create
+./backup.sh full
+./restore-drill.sh                            # restore into a throwaway container and compare
+```
+
+Host crontab (`crontab -e` as `insta`), times in the VPS's zone:
+
+```cron
+0 2 * * 0     ~/insta-dm/deploy/backup.sh full  >> ~/backup.log 2>&1
+0 2 * * 1-6   ~/insta-dm/deploy/backup.sh diff  >> ~/backup.log 2>&1
+15 * * * *    ~/insta-dm/deploy/backup.sh check >> ~/backup.log 2>&1
+0 4 1 * *     ~/insta-dm/deploy/restore-drill.sh >> ~/restore-drill.log 2>&1
+```
+
+A failed backup or check alerts Slack/Telegram with the settings in `app.env`. WAL is archived continuously (at least every 5 minutes), so a lost disk loses minutes of data, not a day.
+
+## 5. Copy the Worker's data and token
+
+So the VPS knows which comments it has seen, who has had a DM, and each Reel's script. On your laptop:
+
+```bash
+scripts/export-d1.sh d1-export
+npx wrangler kv key get --binding TOKENS --remote ig_token > ig_token.json
+scp -r d1-export ig_token.json insta@<vps>:~/insta-dm/
+```
+
+On the VPS, from `deploy/`:
+
+```bash
+docker compose run --rm --no-deps -v "$PWD/../d1-export:/import:ro" migrate node scripts/import-d1.mjs /import
+docker compose run --rm --no-deps -T worker node dist/main.js kv-put ig_token < ../ig_token.json
+rm -r ../d1-export ../ig_token.json
+```
+
+Both are safe to repeat. The import keeps rows already in Postgres as they are; at cutover it runs with `--refresh`, which overwrites every row the Worker also has with the Worker's version (its settings, like a Reel you disabled, and its real sent/dry-run states win over the shadow run's). Rows only on the VPS are kept.
+
+## 6. Shadow run (3 days)
+
+The Worker stays live and copies every webhook to the VPS, which decides in `DRY_RUN` (classifies, writes replies, posts nothing):
+
+```bash
+# on the laptop
+npx wrangler secret put SHADOW_WEBHOOK_URL     # https://ig.<your-domain>/webhook
+```
+
+Note the time you set it (ms: `date +%s000`). Both sides call Gemini during the shadow run, so Decisions and Gemma usage doubles for those days. Both also refresh the Instagram token on their own; that's harmless.
+
+After 3 days:
+
+```bash
+npx wrangler d1 execute insta-dm --remote --json \
+  --command "SELECT comment_id, label, dm_status, reply_status FROM comments WHERE commented_at > <start_ms>" > d1.json
+scp d1.json insta@<vps>:~/
+# on the VPS, from deploy/
+docker compose exec -T worker node scripts/compare-shadow.mjs - <start_ms> < ~/d1.json
+```
+
+**Done when:** no comment is missing on the VPS, labels agree on ≥ 95% (they come from a model, so a few differ), and `./restore-drill.sh` passed.
+
+## 7. Cutover
+
+Only one side may post at any moment. So both sides stop processing first, the VPS gets the Worker's final state, and only then does the VPS start. Webhooks keep arriving throughout: the Worker still accepts them (and forwards them to the VPS), and nothing that arrives in between is lost, it waits in the VPS's queue.
+
+1. **Pause processing on both sides:**
+   ```bash
+   # laptop: the Worker's consumers stop; its fetch handler still accepts and forwards webhooks
+   npx wrangler queues pause-delivery comments-in
+   npx wrangler queues pause-delivery public-replies
+   # VPS, from deploy/: the api keeps accepting webhooks, their jobs wait in Postgres
+   docker compose stop worker
+   ```
+   Once both pause commands have succeeded, note the time: that's `T1`. (Taken any earlier, an invocation that started between `T1` and the pause could outlive the wait in step 3.)
+2. **Make the Worker unable to post later:** `DRY_RUN = "true"` in `wrangler.jsonc` + `npm run deploy`.
+3. **Barrier: wait until `T1` + 15 minutes.** A queue consumer invocation can't run longer than 15 minutes (Cloudflare's wall-clock limit), and a deploy doesn't stop invocations already running, so after that nothing that started before the pause, on any version, is still sending. Then check nothing was left mid-send:
+   ```bash
+   npx wrangler d1 execute insta-dm --remote --command \
+     "SELECT comment_id, dm_status, reply_status FROM comments WHERE dm_status = 'sending' OR reply_status = 'posting'"
+   ```
+   A row here was cut off mid-send (it may or may not have gone out); look at it on Instagram and settle it with the admin API before going on.
+4. **Final import with `--refresh`:** export D1 and the token as in step 5, then run `scripts/import-d1.mjs --refresh /import` (the token command there uses a one-off container, so the worker stays stopped). Every row the Worker has now carries the Worker's settings and real sent states. Then give the replies the Worker had queued (their messages stay in its paused queue) a job on the VPS:
+   ```bash
+   docker compose run --rm --no-deps -T worker node dist/main.js requeue-replies
+   ```
+   It only adds jobs; the worker still isn't running. A row that already has a VPS job still gets one reply: the replies consumer claims a `queued` row once.
+5. **Move webhooks.** Meta app → Webhooks → Instagram: callback URL `https://ig.<your-domain>/webhook`, same verify token (Meta calls `GET /webhook` to check it). Then `npx wrangler secret delete SHADOW_WEBHOOK_URL`.
+6. **Start the VPS posting.** Note the cutover time first, `date +%s000` (rollback needs it, and it must be taken before the worker starts). In `app.env` set `DRY_RUN=false` (keep `DMS_ENABLED=false`, as on the Worker now), then `docker compose up -d api worker`. The jobs that waited since step 1 run now: comments the Worker already decided are skipped, the rest are answered once.
+7. Watch `docker compose logs -f worker` and `curl -s localhost:8787/admin/stats -H "Authorization: Bearer $ADMIN_TOKEN"` for the first hours. Keep the Worker deployed for a week as the way back, **in `DRY_RUN` with both queues still paused**: its hourly sweep still finds comments, but nothing processes them, so D1 doesn't fill with dry-run rows for comments the VPS answers.
+
+**Rollback.** The Worker's duplicate guards only look at D1. So the VPS stops, everything it decided is copied into D1, and only then does the Worker process anything again:
+
+1. **Stop the VPS deciding:** `docker compose stop worker` (it finishes the batch in hand, then exits). Point Meta's callback back at the Worker URL; the Worker's queues are still paused, so new webhooks wait there. Then `docker compose stop api`.
+2. **Check nothing was left mid-send on the VPS:**
+   ```bash
+   docker compose exec -T -u postgres postgres psql -d insta -c \
+     "SELECT comment_id, dm_status, reply_status FROM comments WHERE dm_status = 'sending' OR reply_status = 'posting'"
+   ```
+   The export below writes such a DM as `failed` (never sent again automatically); a `posting` reply blocks any other reply to that comment.
+3. **Copy the VPS's comments, DM recipients and thread summaries into D1**, from the cutover time you noted in step 6 (or 0 for everything):
+   ```bash
+   # on the VPS, from deploy/
+   docker compose run --rm --no-deps -T migrate node scripts/export-vps-to-d1.mjs <cutover_ms> > ~/vps-to-d1.sql
+   # on the laptop
+   scp insta@<vps>:~/vps-to-d1.sql . && npx wrangler d1 execute insta-dm --remote --file vps-to-d1.sql
+   ```
+   A VPS row replaces the D1 row when it records a real send (a DM sent or attempted, a reply sent or being posted) or is newer, so D1 ends with the VPS's final state for every comment it answered.
+4. **Retire replies queued before cutover.** Their messages may still be in the Worker's paused `public-replies` queue and would post on resume, days late. The replies consumer posts only a row still `queued`, so skip those rows first:
+   ```bash
+   npx wrangler d1 execute insta-dm --remote --command \
+     "UPDATE comments SET reply_status = 'skipped', last_error = 'rollback:stale_reply' WHERE reply_status = 'queued'"
+   ```
+   Queued DMs need nothing: a DM is only sent for a row still `pending`, and the export settled the VPS's own.
+5. **Let the Worker post again:** `DRY_RUN = "false"` + `npm run deploy`, then `npx wrangler queues resume-delivery comments-in` and `public-replies`. The messages that waited are processed now; a comment already in D1 is stored once and only a still-`pending` DM is retried, so nothing the VPS answered is answered again. (Messages older than the queue's retention, 4 days by default, have expired; the hourly sweep picks those comments up again.)
+
+## Day to day
+
+```bash
+docker compose logs -f worker | grep -v '"level":"info"'   # warnings and errors
+docker compose exec -u postgres postgres psql -d insta     # SQL (superuser, careful)
+./backup.sh info                                           # backups in R2
+git pull && docker compose up -d --build                   # deploy; migrate runs first
+```
+
+The admin API (`/admin/*`) is the same as on the Worker (README).
+
+## Develop and test locally
+
+```bash
+docker build -t insta-postgres:dev deploy/postgres
+docker run -d --name insta-pg-dev -p 55432:5432 -e POSTGRES_PASSWORD=devsuper -e POSTGRES_DB=insta \
+  -e MIGRATOR_PASSWORD=devmig -e APP_PASSWORD=devapp insta-postgres:dev
+TEST_PG_ADMIN_URL=postgres://postgres:devsuper@localhost:55432/postgres npm run test:node
+npm test   # the Worker suite, unchanged
+```
+
+`npm run test:node` runs the whole suite on Node against Postgres through the shims in `test/node/`, plus `test/node/server.test.ts` (adapters, retries and dead letters, the HTTP api and pg-boss consumer end to end). Tests connect as `insta_app`, so a missing grant fails them.

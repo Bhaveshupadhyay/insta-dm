@@ -198,6 +198,17 @@ curl -s -X POST "$WORKER/admin/resume" -H "Authorization: Bearer $ADMIN_TOKEN"
 
 A Reel change reaches the webhook's Reel cache within 60 seconds.
 
+## Running on a VPS (Node + Postgres)
+
+The same code also runs on a VPS: Node, Postgres 18, pg-boss for the queues and crons, pgBackRest for continuous backups to R2. `server/` holds small adapters that give `src/` its D1, KV and Queue bindings on Postgres, so nothing in `src/` is Worker-only. Setup, the shadow run next to the Worker, and cutover: [docs/VPS_RUNBOOK.md](docs/VPS_RUNBOOK.md).
+
+```bash
+npm run build:server                       # dist/main.js: migrate | api | worker | kv-put
+TEST_PG_ADMIN_URL=postgres://postgres:devsuper@localhost:55432/postgres npm run test:node
+```
+
+`SHADOW_WEBHOOK_URL` (Worker secret, optional) copies every webhook to the VPS while both run.
+
 ## Instagram Login onboarding (Makable DM)
 
 [src/onboarding.ts](src/onboarding.ts) lets any Instagram professional account connect itself to the **Makable DM** Meta app (Instagram API with Instagram login), which is what App Review needs to see.

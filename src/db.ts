@@ -171,9 +171,10 @@ export async function recentReplies(db: D1Database, n = 20): Promise<string[]> {
 export async function lowerReplyRate(db: D1Database, mediaId: string, floor = 0.1): Promise<number | null> {
   const row = await db
     .prepare(
-      "UPDATE reels SET public_reply_rate = MAX(?, public_reply_rate * 0.5) WHERE media_id = ? RETURNING public_reply_rate",
+      // CASE, not MAX(a, b): Postgres spells two-argument max GREATEST, SQLite MAX.
+      "UPDATE reels SET public_reply_rate = CASE WHEN public_reply_rate * 0.5 < ? THEN ? ELSE public_reply_rate * 0.5 END WHERE media_id = ? RETURNING public_reply_rate",
     )
-    .bind(floor, mediaId)
+    .bind(floor, floor, mediaId)
     .first<{ public_reply_rate: number }>();
   return row?.public_reply_rate ?? null;
 }

@@ -44,6 +44,8 @@ export default defineConfig(async () => {
     ],
     test: {
       setupFiles: ["./test/apply-migrations.ts"],
+      // test/node/ is the Node + Postgres suite (vitest.node.config.ts).
+      exclude: ["test/node/**", "node_modules/**"],
       testTimeout: 20_000,
     },
   };

@@ -1,0 +1,125 @@
+# insta-dm on the VPS (phase 1 of docs/PRODUCT_PLAN.md). Run from deploy/:
+#   docker compose up -d --build
+# Settings and secrets, each read only by what needs it (copy the *.example files):
+#   .env           compose itself (tunnel token, Postgres memory)
+#   postgres.env   postgres: superuser, role passwords, backup keys
+#   migrate.env    migrate: the schema owner's URL
+#   app.env        api and worker: insta_app's URL and the app's secrets Sizes are for a
+# Hostinger KVM 2 (2 vCPU, 8 GB); see section 1.5 of the plan.
+name: insta-dm
+
+x-app: &app
+  build:
+    context: ..
+    dockerfile: deploy/app.Dockerfile
+  image: insta-dm-app
+  env_file: app.env
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "20m", max-file: "5" }
+
+services:
+  postgres:
+    build: ./postgres
+    image: insta-dm-postgres
+    restart: unless-stopped
+    env_file: postgres.env
+    environment:
+      POSTGRES_DB: insta
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${PG_SHARED_BUFFERS:-2GB}
+      - -c
+      - effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-5GB}
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - max_connections=50
+      - -c
+      - wal_level=replica
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_command=pgbackrest-archive-push.sh %p
+      - -c
+      - archive_timeout=300
+      - -c
+      - max_wal_size=2GB
+      - -c
+      - autovacuum_naptime=30s
+      - -c
+      - log_min_duration_statement=1000
+    shm_size: 512mb
+    # Section 1.5: when memory runs out, the kernel kills a Node container first.
+    oom_score_adj: -500
+    mem_limit: 4g
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - pgbackrest-spool:/var/spool/pgbackrest
+      - pgbackrest-log:/var/log/pgbackrest
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d insta"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  migrate:
+    <<: *app
+    command: ["node", "dist/main.js", "migrate"]
+    env_file: [app.env, migrate.env]
+    restart: "no"
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    <<: *app
+    command: ["node", "dist/main.js", "api"]
+    environment:
+      PORT: "8787"
+      PG_POOL_MAX: "10"
+      NODE_OPTIONS: --enable-source-maps --max-old-space-size=768
+    mem_limit: 1g
+    # Only on the VPS itself (for curl); the internet reaches it through cloudflared.
+    ports:
+      - "127.0.0.1:8787:8787"
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  worker:
+    <<: *app
+    command: ["node", "dist/main.js", "worker"]
+    environment:
+      PG_POOL_MAX: "10"
+      NODE_OPTIONS: --enable-source-maps --max-old-space-size=1200
+    mem_limit: 1536m
+    stop_grace_period: 70s
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  # Cloudflare Tunnel: the VPS opens no inbound port. In the Cloudflare
+  # dashboard, route the public hostname to http://api:8787.
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    restart: unless-stopped
+    mem_limit: 256m
+    depends_on:
+      api: { condition: service_healthy }
+    # Started with: docker compose --profile tunnel up -d
+    profiles: ["tunnel"]
+
+volumes:
+  pgdata:
+  pgbackrest-spool:
+  pgbackrest-log:
