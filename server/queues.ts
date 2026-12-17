@@ -192,6 +192,29 @@ export interface WorkerRef {
   id: string;
 }
 
+/** Run one batch of jobs. Returning completes every job in it. */
+async function consume(boss: PgBoss, cfg: QueueConfig, handle: BatchHandler, jobs: Job<Envelope>[]) {
+  const all = toBatch(cfg.name, jobs);
+  // Redelivered past the budget (crashes on top of retries): straight to the DLQ, not to the handler.
+  for (const m of all.messages.filter((m) => overBudget(cfg, m))) await deadLetter(boss, cfg, m);
+  const batch = new PgMessageBatch(cfg.name, all.messages.filter((m) => !overBudget(cfg, m)));
+  if (batch.messages.length === 0) return;
+  const threw = await runHandler(cfg, handle, batch);
+  const retries = outcomes(batch, threw).filter((o) => o.retry);
+  for (const o of retries) await reschedule(boss, cfg, o.msg, o.delaySeconds);
+}
+
+/** The handler's run; true if it threw (logged). */
+async function runHandler(cfg: QueueConfig, handle: BatchHandler, batch: PgMessageBatch): Promise<boolean> {
+  try {
+    await handle(batch);
+    return false;
+  } catch (err) {
+    log("error", "queue.handler_threw", { queue: cfg.name, error: String(err) });
+    return true;
+  }
+}
+
 /** Start one consumer per queue. Returns each queue with its pg-boss worker id (what offWork needs). */
 export async function startConsumers(boss: PgBoss, handle: BatchHandler): Promise<WorkerRef[]> {
   const ids: WorkerRef[] = [];
@@ -199,24 +222,7 @@ export async function startConsumers(boss: PgBoss, handle: BatchHandler): Promis
     const id = await boss.work<Envelope>(
       cfg.name,
       { batchSize: cfg.batchSize, pollingIntervalSeconds: cfg.pollSeconds, localConcurrency: 1 },
-      async (jobs) => {
-        const all = toBatch(cfg.name, jobs);
-        // Redelivered past the budget (crashes on top of retries): straight to the DLQ, not to the handler.
-        for (const m of all.messages.filter((m) => overBudget(cfg, m))) await deadLetter(boss, cfg, m);
-        const batch = new PgMessageBatch(cfg.name, all.messages.filter((m) => !overBudget(cfg, m)));
-        if (batch.messages.length === 0) return;
-        let threw = false;
-        try {
-          await handle(batch);
-        } catch (err) {
-          threw = true;
-          log("error", "queue.handler_threw", { queue: cfg.name, error: String(err) });
-        }
-        for (const o of outcomes(batch, threw)) {
-          if (o.retry) await reschedule(boss, cfg, o.msg, o.delaySeconds);
-        }
-        // Returning completes every job in the batch.
-      },
+      (jobs) => consume(boss, cfg, handle, jobs),
     );
     ids.push({ name: cfg.name, id });
   }
