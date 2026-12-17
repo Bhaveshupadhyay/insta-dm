@@ -13,29 +13,33 @@ type Value = unknown;
 export function toPgPlaceholders(sql: string): string {
   let out = "";
   let n = 0;
-  for (let i = 0; i < sql.length; i++) {
-    const c = sql[i];
-    if (c === "'" || c === '"') {
-      const end = closing(sql, i, c);
+  let i = 0;
+  while (i < sql.length) {
+    const end = skipLiteral(sql, i);
+    if (end > i) {
       out += sql.slice(i, end);
-      i = end - 1;
-    } else if (c === "-" && sql[i + 1] === "-") {
-      const nl = sql.indexOf("\n", i);
-      const end = nl === -1 ? sql.length : nl;
-      out += sql.slice(i, end);
-      i = end - 1;
-    } else if (c === "/" && sql[i + 1] === "*") {
-      const close = sql.indexOf("*/", i + 2);
-      const end = close === -1 ? sql.length : close + 2;
-      out += sql.slice(i, end);
-      i = end - 1;
-    } else if (c === "?") {
-      out += `$${++n}`;
+      i = end;
     } else {
-      out += c;
+      out += sql[i] === "?" ? `$${++n}` : sql[i];
+      i++;
     }
   }
   return out;
+}
+
+/** If a quoted string or a comment starts at `i`, the index just past it; otherwise `i`. */
+function skipLiteral(sql: string, i: number): number {
+  const two = sql.slice(i, i + 2);
+  if (sql[i] === "'" || sql[i] === '"') return closing(sql, i, sql[i]);
+  if (two === "--") return untilOrEnd(sql, "\n", i, 0);
+  if (two === "/*") return untilOrEnd(sql, "*/", i + 2, 2);
+  return i;
+}
+
+/** Index of `marker` (searched from `from`) plus `extra`, or the end of the string. */
+function untilOrEnd(sql: string, marker: string, from: number, extra: number): number {
+  const at = sql.indexOf(marker, from);
+  return at === -1 ? sql.length : at + extra;
 }
 
 /** Index just past the quote that closes the one at `start` ('' and "" are escapes). */

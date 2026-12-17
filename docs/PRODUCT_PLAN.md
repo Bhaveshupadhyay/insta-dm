@@ -35,7 +35,10 @@ Worst realistic case: 20 accounts with a viral Reel at once, each with 20k comme
 
 **Decision: no Redis.** Use a Postgres-backed queue (**pg-boss**): retries, delays, cron schedules, dead letters, and a job can be created in the same transaction as the comment row. One stateful service to back up instead of two. At ~10–100 jobs/s Postgres is nowhere near its limit. Redis + BullMQ only makes sense past ~1,000 jobs/s.
 
-What matters more than size is **fairness**: one viral account must not starve the other 999. Every job carries `account_id`, and each account has its own DM and reply budget (section 4.4).
+What matters more than size is **fairness**: one viral account must not starve the other 999. Every job carries `account_id`, and each account has its own DM and reply budget (section 4.4). Two rules make that hold, because today's webhook queues every comment and the consumer only then checks the budget (over-budget messages retry):
+
+- **Gate before the queue.** The webhook always stores the comment row, but only enqueues a job if the account is active and has budget left this hour (a cheap counter read). Otherwise the row stays `pending` and the reconciler releases it later. So a burst becomes rows, not jobs, and never retries in a loop.
+- **Fair scheduling.** Comment and DM jobs carry `group: { id: account_id }` with a per-group concurrency limit (pg-boss 12), so a worker never runs more than one or two jobs of the same account at once while others wait. The reconciler releases `pending` rows round-robin across accounts, at most N per account per run.
 
 ### 1.3 Which Hostinger VPS
 
@@ -91,7 +94,12 @@ Video uploads (the `needs_input` fallback) are **streamed** to disk and then to 
 
 **Tenant isolation in the database**, on top of `WHERE account_id = $1` in the code:
 - Three roles: `migrator` owns the tables and runs migrations; `app_api` and `app_worker` are non-superusers with only the grants they need.
-- **Row-level security** on every tenant table for `app_api`: each request runs in a transaction that starts with `SET LOCAL app.account_id = '<session account>'`, and the policy is `account_id = current_setting('app.account_id')::uuid`. A dashboard route that forgets its `WHERE` returns nothing instead of another creator's data. `FORCE ROW LEVEL SECURITY` so it holds even if the role setup slips.
+- **Row-level security** on every tenant table for `app_api`: each request runs in a transaction that starts with `SET LOCAL app.account_id = '<session account>'`, and the policy is `account_id = current_setting('app.account_id')::uuid` (on `accounts` itself: `id = current_setting('app.account_id')::uuid`). A dashboard route that forgets its `WHERE` returns nothing instead of another creator's data. `FORCE ROW LEVEL SECURITY` so it holds even if the role setup slips.
+- **Requests without a session** get their account from an identity they have already proved, never from the request body:
+  - *Signed webhooks*: after the HMAC check, `account_for_ig_user(entry.id)` (`SECURITY DEFINER`, returns only `accounts.id` and status) resolves the account; the handler then sets `app.account_id` to it and continues under RLS like a dashboard request.
+  - *First OAuth callback*: after the code exchange and `/me`, `upsert_account_from_oauth(ig_user_id, username, …, token)` (`SECURITY DEFINER`) creates or updates that one account row, stores the token and returns its `id`; the session is created from that `id`.
+  - *Meta's deauthorize / data deletion callbacks*: after the `signed_request` check, `delete_account_by_app_user(app_user_id)` (`SECURITY DEFINER`).
+  Each function does one thing for one verified identity, and `app_api` gets `EXECUTE` on these three only.
 - `app_api` has **no grant on `accounts.token_enc`** (column-level grant). Only `app_worker` and the OAuth callback's code path (a narrow function `store_token()`, `SECURITY DEFINER`) touch tokens.
 - `app_worker` works across accounts by design, so no RLS there; every job still loads its account first and passes `account_id` on.
 - A test in CI: for each dashboard route, sign in as account A and assert nothing of account B comes back.
@@ -187,7 +195,7 @@ Replace bindings with small adapters so the logic files barely change:
 | `COMMENTS_Q`, `REPLIES_Q`, DLQs | pg-boss queues `comments`, `public-replies`, with `deadLetter` |
 | `msg.retry({delaySeconds})` | `boss.send(..., {startAfter})` |
 | cron triggers | `boss.schedule(...)` |
-| `max_concurrency: 1` (made the DM budget lock-free) | a per-account `SELECT … FOR UPDATE` on the budget row, or pg-boss `singletonKey = account_id` for DM jobs |
+| `max_concurrency: 1` (made the DM budget lock-free) | a per-account lock held across the budget check **and** the send: `SELECT … FOR UPDATE` on the account's budget row. (`singletonKey` alone doesn't serialize jobs on a `standard` queue; it would need the queue's `policy: 'singleton'`, which also limits throughput to one job per key.) |
 
 Set up Postgres as in 1.5 from the first day (roles, pgBackRest, autovacuum settings, memory limits): it's cheaper now than after creators' data is in it. Run it against your own account in `DRY_RUN` next to the live Worker for a few days and compare decisions. Port the vitest suite: the `@cloudflare/vitest-plugin` tests become plain vitest with a Postgres test container.
 
@@ -209,7 +217,7 @@ Use **Instagram API with Instagram Login** (Business Login for Instagram), host 
 5. Import the last 6.5 days of Reels and queue their analysis.
 6. Only professional accounts (Business or Creator) can connect. A personal account gets a page explaining how to switch, free, in the Instagram app.
 
-Token refresh: daily job refreshes tokens with under 15 days left (`GET graph.instagram.com/refresh_access_token`). A failed refresh or error 190 marks the account `token_invalid`, pauses it, and asks the creator to reconnect.
+Token refresh: daily job refreshes tokens with under 15 days left (`GET graph.instagram.com/refresh_access_token`). An auth or permission failure (error 190, or a missing permission) marks the account `token_invalid`, pauses it, and asks the creator to reconnect. Other failures (network, Meta 5xx, rate limits) send an alert and retry the next day, as `src/cron.ts` does today.
 
 ### 4.4 Limits per account (fairness)
 

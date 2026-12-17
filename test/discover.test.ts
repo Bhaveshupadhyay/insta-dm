@@ -57,10 +57,12 @@ const noSleep = async () => undefined;
  * answers in-process (D1 in workerd); Postgres answers over the network, between
  * flushes, so keep flushing. setInterval isn't faked, so it gives real I/O a turn.
  */
-async function settle(p: Promise<unknown>) {
+async function settle(p: Promise<unknown>, budgetMs = 15_000) {
   let done = false;
   p.then(() => (done = true), () => (done = true));
-  for (let i = 0; i < 500 && !done; i++) {
+  const deadline = performance.now() + budgetMs; // performance isn't faked
+  while (!done) {
+    if (performance.now() > deadline) throw new Error(`settle: still pending after ${budgetMs} ms`);
     await vi.runAllTimersAsync();
     if (!done) await new Promise<void>((r) => { const id = setInterval(() => (clearInterval(id), r()), 1); });
   }

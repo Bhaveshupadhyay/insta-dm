@@ -3,7 +3,9 @@
 # the repository into a throwaway container, start it, and compare it with the
 # live database. Touches nothing live. Run monthly, and once before the pilot:
 #   deploy/restore-drill.sh
-# The data-loss window it prints should be minutes (archive_timeout is 5 min).
+# It first archives the live database's current WAL, so the restore must reach
+# what was written before the drill began: it fails if the restored copy is
+# empty, still recovering, or more than RESTORE_MAX_LAG_S (default 600) behind.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -24,6 +26,13 @@ query='SELECT (SELECT count(*) FROM comments) AS comments,
 
 cleanup() { docker volume rm -f "$volume" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
+max_lag_s="${RESTORE_MAX_LAG_S:-600}"
+fail() { echo "RESTORE DRILL FAILED: $*" >&2; exit 1; }
+
+# The watermark: live data as of now. Then switch and archive the current WAL
+# (pgbackrest check waits for it), so everything up to here is in the repository.
+live="$(docker compose exec -T -u postgres postgres psql -d insta -tA -F ' ' -c "$query")"
+docker compose exec -T -u postgres postgres pgbackrest --stanza=main check >/dev/null || fail "WAL archiving is not working (pgbackrest check)"
 
 echo "== restoring into a throwaway container (volume $volume)"
 restored="$(docker run --rm --env-file postgres.env -v "$volume:/var/lib/postgresql" ${extra[@]+"${extra[@]}"} "$image" bash -c '
@@ -31,20 +40,27 @@ restored="$(docker run --rm --env-file postgres.env -v "$volume:/var/lib/postgre
   mkdir -p "$PGDATA" && chown postgres:postgres "$PGDATA" && chmod 700 "$PGDATA"
   su postgres -c "pgbackrest --stanza=main --archive-mode=off restore" >&2
   su postgres -c "pg_ctl -D \"$PGDATA\" -o \"-c archive_mode=off -c shared_buffers=128MB -c listen_addresses=\" -w -t 900 start" >&2
+  recovered=0
   for i in $(seq 1 900); do
-    [ "$(su postgres -c "psql -d insta -tAc \"SELECT pg_is_in_recovery()\"")" = "f" ] && break
+    if [ "$(su postgres -c "psql -d insta -tAc \"SELECT pg_is_in_recovery()\"")" = "f" ]; then recovered=1; break; fi
     sleep 1
   done
+  if [ "$recovered" != 1 ]; then
+    su postgres -c "pg_ctl -D \"$PGDATA\" -m immediate stop" >&2 || true
+    echo "still in recovery after 900 s" >&2
+    exit 1
+  fi
   su postgres -c "psql -d insta -tA -F \" \" -c \"'"$query"'\""
   su postgres -c "pg_ctl -D \"$PGDATA\" -m fast stop" >&2
-')"
-live="$(docker compose exec -T -u postgres postgres psql -d insta -tA -F ' ' -c "$query")"
+')" || fail "the restore did not finish (see above)"
 
 read -r r_comments r_reels r_recipients r_newest <<<"$restored"
 read -r l_comments l_reels l_recipients l_newest <<<"$live"
 echo "== restored: comments=$r_comments reels=$r_reels dm_recipients=$r_recipients"
 echo "== live:     comments=$l_comments reels=$l_reels dm_recipients=$l_recipients"
+[ -n "$r_comments" ] || fail "no data"
 lag_s=$(( (l_newest - r_newest) / 1000 ))
-echo "== newest change missing from the restore: ${lag_s}s"
-if [ -z "$r_comments" ]; then echo "RESTORE DRILL FAILED: no data" >&2; exit 1; fi
+echo "== newest change missing from the restore: ${lag_s}s (allowed: ${max_lag_s}s)"
+if [ "$l_comments" -gt 0 ] && [ "$r_comments" -eq 0 ]; then fail "the restored database is empty"; fi
+[ "$lag_s" -le "$max_lag_s" ] || fail "the restore is ${lag_s}s behind the live database"
 echo "restore drill OK"

@@ -33,7 +33,10 @@ const { rows: pgRows } = await client.query(
 );
 await client.end();
 
-const did = (s) => (["sent", "dry_run", "posting"].includes(s) ? "yes" : s === "queued" || s === "pending" ? "pending" : "no");
+// "pending": not decided yet on that side (queued, mid-send or waiting for budget), so not compared.
+const UNFINISHED = new Set(["queued", "pending", "sending", "posting"]);
+const did = (s) => (UNFINISHED.has(s) ? "pending" : ["sent", "dry_run"].includes(s) ? "yes" : "no");
+const finished = (id, col) => did(worker.get(id)[col]) !== "pending" && did(vps.get(id)[col]) !== "pending";
 const worker = new Map(d1Rows.map((r) => [r.comment_id, r]));
 const vps = new Map(pgRows.map((r) => [r.comment_id, r]));
 
@@ -41,18 +44,16 @@ const both = [...worker.keys()].filter((id) => vps.has(id));
 const missingOnVps = [...worker.keys()].filter((id) => !vps.has(id));
 const onlyOnVps = [...vps.keys()].filter((id) => !worker.has(id));
 const labelDiff = both.filter((id) => worker.get(id).label !== vps.get(id).label);
-const dmDiff = both.filter((id) => did(worker.get(id).dm_status) !== did(vps.get(id).dm_status));
-const replyDiff = both.filter((id) => {
-  const a = did(worker.get(id).reply_status);
-  const b = did(vps.get(id).reply_status);
-  return a !== "pending" && b !== "pending" && a !== b;
-});
+const dmBoth = both.filter((id) => finished(id, "dm_status"));
+const replyBoth = both.filter((id) => finished(id, "reply_status"));
+const dmDiff = dmBoth.filter((id) => did(worker.get(id).dm_status) !== did(vps.get(id).dm_status));
+const replyDiff = replyBoth.filter((id) => did(worker.get(id).reply_status) !== did(vps.get(id).reply_status));
 
-const pct = (n) => (both.length ? ((100 * (both.length - n)) / both.length).toFixed(1) + "%" : "n/a");
+const pct = (n, of = both.length) => (of ? ((100 * (of - n)) / of).toFixed(1) + "%" : "n/a");
 console.log(`Worker: ${worker.size} comments, VPS: ${vps.size}, in both: ${both.length}`);
 console.log(`Missing on the VPS: ${missingOnVps.length}${missingOnVps.length ? "  " + missingOnVps.slice(0, 20).join(", ") : ""}`);
 console.log(`Only on the VPS: ${onlyOnVps.length} (comments the VPS found by its own sweep)`);
-console.log(`Labels agree: ${pct(labelDiff.length)}   DM decision agrees: ${pct(dmDiff.length)}   Reply decision agrees: ${pct(replyDiff.length)}`);
+console.log(`Labels agree: ${pct(labelDiff.length)}   DM decision agrees: ${pct(dmDiff.length, dmBoth.length)} of ${dmBoth.length} finished   Reply decision agrees: ${pct(replyDiff.length, replyBoth.length)} of ${replyBoth.length} finished`);
 for (const id of [...new Set([...labelDiff, ...dmDiff, ...replyDiff])].slice(0, 30)) {
   const a = worker.get(id);
   const b = vps.get(id);

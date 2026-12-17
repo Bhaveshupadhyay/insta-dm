@@ -144,7 +144,8 @@ export async function reschedule(boss: PgBoss, cfg: QueueConfig, msg: PgMessage,
 export function toBatch<T>(name: string, jobs: Job<Envelope<T>>[]): PgMessageBatch<T> {
   return new PgMessageBatch(
     name,
-    jobs.map((j) => new PgMessage(j.id, new Date(), j.data.body, j.data.attempts ?? 1)),
+    // A job pg-boss redelivered after a worker died counts those deliveries too.
+    jobs.map((j) => new PgMessage(j.id, new Date(), j.data.body, (j.data.attempts ?? 1) + (j.retryCount ?? 0))),
   );
 }
 
@@ -152,7 +153,9 @@ export type BatchHandler = (batch: PgMessageBatch) => Promise<void>;
 
 /** Create the queues (idempotent). Run by the migrator, which owns pgboss. */
 export async function createQueues(boss: PgBoss) {
-  for (const q of QUEUES) {
+  // Dead letter queues first: a queue can only name one that exists.
+  const ordered = [...QUEUES].sort((a, b) => Number(!!a.deadLetter) - Number(!!b.deadLetter));
+  for (const q of ordered) {
     await boss.createQueue(q.name, {
       expireInSeconds: EXPIRE_SECONDS,
       // Only for a worker that died mid-batch: our own retries are new jobs.
@@ -162,7 +165,12 @@ export async function createQueues(boss: PgBoss) {
       // Finished jobs are deleted after a day (section 1.5: keep the job table small).
       deleteAfterSeconds: 24 * 3600,
       retentionSeconds: 14 * 24 * 3600,
+      // A job that keeps killing its worker lands in the same DLQ as one past max_retries,
+      // with the same { body, attempts } data, so /admin/dlq can replay it.
+      ...(q.deadLetter ? { deadLetter: q.deadLetter } : {}),
     });
+    // createQueue leaves an existing queue as it was.
+    if (q.deadLetter) await boss.updateQueue(q.name, { deadLetter: q.deadLetter });
   }
   await boss.createQueue(CRON_QUEUE, {
     expireInSeconds: EXPIRE_SECONDS,
@@ -171,9 +179,14 @@ export async function createQueues(boss: PgBoss) {
   });
 }
 
-/** Start one consumer per queue. Returns the pg-boss worker ids. */
-export async function startConsumers(boss: PgBoss, handle: BatchHandler): Promise<string[]> {
-  const ids: string[] = [];
+export interface WorkerRef {
+  name: string;
+  id: string;
+}
+
+/** Start one consumer per queue. Returns each queue with its pg-boss worker id (what offWork needs). */
+export async function startConsumers(boss: PgBoss, handle: BatchHandler): Promise<WorkerRef[]> {
+  const ids: WorkerRef[] = [];
   for (const cfg of QUEUES) {
     const id = await boss.work<Envelope>(
       cfg.name,
@@ -193,7 +206,7 @@ export async function startConsumers(boss: PgBoss, handle: BatchHandler): Promis
         // Returning completes every job in the batch.
       },
     );
-    ids.push(id);
+    ids.push({ name: cfg.name, id });
   }
   return ids;
 }

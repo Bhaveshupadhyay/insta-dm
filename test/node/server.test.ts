@@ -9,7 +9,7 @@ import { startApi, startWorker } from "../../server/app";
 import { toPgPlaceholders } from "../../server/d1";
 import { PgKV } from "../../server/kv";
 import { BOSS_SCHEMA } from "../../server/migrate";
-import { PgMessage, QUEUES, reschedule } from "../../server/queues";
+import { PgMessage, QUEUES, reschedule, toBatch } from "../../server/queues";
 import { addReel } from "../helpers";
 import { boss, env, pool } from "./cloudflare-test";
 
@@ -81,7 +81,28 @@ describe("queue retries", () => {
     expect(await jobs("comments-in")).toEqual([]);
     expect((await jobs("comments-dlq")).map((j) => j.data)).toEqual([{ body: { comment_id: "c-2" }, attempts: 1 }]);
   });
+
+  it("counts pg-boss's own redeliveries (a worker that died) as attempts", () => {
+    const job = { id: "j", name: "comments-in", data: { body: { comment_id: "c-3" }, attempts: 2 }, retryCount: 1 };
+    const [msg] = toBatch("comments-in", [job as never]).messages;
+    expect(msg.attempts).toBe(3);
+  });
+
+  it("sends a job that failed past pg-boss's retry limit to the dead letter queue, with its data", async () => {
+    const data = { body: { comment_id: "c-4" }, attempts: 1 };
+    await boss.send("comments-in", data, { retryLimit: 0 });
+    const [job] = await boss.fetch("comments-in");
+    await boss.fail("comments-in", job.id, { error: "worker died" });
+    expect((await jobs("comments-dlq")).map((j) => j.data)).toEqual([data]);
+  });
 });
+
+/** Both comments stored, none mid-DM, and no comments-in job left to run. */
+async function consumerDone(rows: { dm_status: string }[]): Promise<boolean> {
+  const open = (await pool.query(`SELECT count(*)::int AS n FROM ${BOSS_SCHEMA}.job WHERE name = 'comments-in' AND state <> 'completed'`)).rows[0].n;
+  const settled = rows.filter((r) => r.dm_status !== "sending").length;
+  return settled === 2 && open === 0;
+}
 
 describe("api + worker on Postgres", () => {
   const stops: (() => Promise<void>)[] = [];
@@ -95,7 +116,7 @@ describe("api + worker on Postgres", () => {
     stops.push(() => new Promise((r) => server.close(() => r())));
     const ids = await startWorker(env, boss, undefined, { cron: false });
     stops.push(async () => {
-      for (const id of ids) await boss.offWork(id, { id, wait: true }).catch(() => undefined);
+      for (const w of ids) await boss.offWork(w.name, { id: w.id, wait: true });
     });
     const port = await ready;
 
@@ -112,8 +133,7 @@ describe("api + worker on Postgres", () => {
     let rows: { comment_id: string; dm_status: string }[] = [];
     while (Date.now() < deadline) {
       rows = (await pool.query("SELECT comment_id, dm_status FROM comments ORDER BY comment_id")).rows;
-      const open = (await pool.query(`SELECT count(*)::int AS n FROM ${BOSS_SCHEMA}.job WHERE name = 'comments-in' AND state <> 'completed'`)).rows[0].n;
-      if (rows.length === 2 && rows.every((r) => r.dm_status !== "sending") && open === 0) break;
+      if (await consumerDone(rows)) break;
       await new Promise((r) => setTimeout(r, 250));
     }
     // No GEMINI_API_KEY in tests: nothing can be approved for a DM, so both wait in review.

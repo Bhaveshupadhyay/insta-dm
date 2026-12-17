@@ -16,31 +16,41 @@ import { createQueues, CRON_QUEUE, CRONS } from "./queues";
 export const APP_ROLE = "insta_app";
 export const BOSS_SCHEMA = "pgboss";
 
+const MIGRATION_LOCK = "SELECT pg_advisory_xact_lock(hashtext('insta-dm:migrations'))";
+
 export async function runSqlMigrations(pool: pg.Pool, dir: string): Promise<string[]> {
-  await pool.query(`CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`);
+  // Created under the lock, so two migrators starting on an empty database don't race.
+  await inLockedTransaction(pool, "schema_migrations", (client) =>
+    client.query(`CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`),
+  );
   const files = (await readdir(dir)).filter((f) => f.endsWith(".sql")).sort();
   const applied: string[] = [];
   for (const file of files) {
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN");
-      // One migrator at a time, even if two containers start together.
-      await client.query("SELECT pg_advisory_xact_lock(hashtext('insta-dm:migrations'))");
+    await inLockedTransaction(pool, file, async (client) => {
       const done = await client.query("SELECT 1 FROM schema_migrations WHERE name = $1", [file]);
-      if (done.rowCount === 0) {
-        await client.query(await readFile(join(dir, file), "utf8"));
-        await client.query("INSERT INTO schema_migrations (name) VALUES ($1)", [file]);
-        applied.push(file);
-      }
-      await client.query("COMMIT");
-    } catch (err) {
-      await client.query("ROLLBACK").catch(() => undefined);
-      throw new Error(`migration ${file} failed: ${String(err)}`);
-    } finally {
-      client.release();
-    }
+      if (done.rowCount !== 0) return;
+      await client.query(await readFile(join(dir, file), "utf8"));
+      await client.query("INSERT INTO schema_migrations (name) VALUES ($1)", [file]);
+      applied.push(file);
+    });
   }
   return applied;
+}
+
+/** One transaction holding the migration lock: one migrator at a time, even if two containers start together. */
+async function inLockedTransaction(pool: pg.Pool, what: string, fn: (client: pg.PoolClient) => Promise<unknown>) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(MIGRATION_LOCK);
+    await fn(client);
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw new Error(`migration ${what} failed: ${String(err)}`);
+  } finally {
+    client.release();
+  }
 }
 
 /** DML for the app role, now and for tables created later by the migrator. */

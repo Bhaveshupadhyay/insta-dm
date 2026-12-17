@@ -104,7 +104,7 @@ docker compose exec -T worker node dist/main.js kv-put ig_token < ../ig_token.js
 rm -r ../d1-export ../ig_token.json
 ```
 
-Both are safe to repeat. Run the import again right before cutover to pick up what changed in between.
+Both are safe to repeat. The import keeps rows already in Postgres as they are; at cutover it runs with `--refresh`, which overwrites every row the Worker also has with the Worker's version (its settings, like a Reel you disabled, and its real sent/dry-run states win over the shadow run's). Rows only on the VPS are kept.
 
 ## 6. Shadow run (3 days)
 
@@ -131,17 +131,30 @@ docker compose exec -T worker node scripts/compare-shadow.mjs - <start_ms> < ~/d
 
 ## 7. Cutover
 
-1. Import once more (step 5).
-2. In `app.env` set `DRY_RUN=false` (keep `DMS_ENABLED=false`, as on the Worker now), then `docker compose up -d api worker`.
-3. Meta app → Webhooks → Instagram: callback URL `https://ig.<your-domain>/webhook`, same verify token. Meta calls `GET /webhook` to check it.
-4. On the Worker: `npx wrangler secret delete SHADOW_WEBHOOK_URL`, and set `DRY_RUN = "true"` in `wrangler.jsonc` + `npm run deploy`, so it can't post if anything still reaches it. Keep it deployed for a week as the way back.
-5. Watch `docker compose logs -f worker` and `curl -s localhost:8787/admin/stats -H "Authorization: Bearer $ADMIN_TOKEN"` for the first hours.
+Only one side may post at any moment, so the Worker stops posting before the VPS starts. Pick a quiet hour: comments that arrive between steps 1 and 5 are stored on both sides as dry runs and get no automatic reply (usually a few minutes' worth).
 
-**Rollback:** comments the VPS handled aren't in D1, and the Worker's hourly sweep would find them and reply to them a second time. So:
+1. **Stop the Worker posting.** Set `DRY_RUN = "true"` in `wrangler.jsonc` + `npm run deploy`. It keeps receiving webhooks and forwarding them to the VPS; queued replies and retries now end as dry runs.
+2. **Wait until nothing is mid-send on the Worker.** Repeat until it prints 0 (a reply already being posted at deploy time finishes within a minute or two):
+   ```bash
+   npx wrangler d1 execute insta-dm --remote --command \
+     "SELECT count(*) AS n FROM comments WHERE dm_status = 'sending' OR reply_status = 'posting'"
+   ```
+3. **Final import with `--refresh`** (step 5, with `scripts/import-d1.mjs --refresh /import`), so the VPS has the Worker's latest settings and real sent states.
+4. **Move webhooks.** Meta app → Webhooks → Instagram: callback URL `https://ig.<your-domain>/webhook`, same verify token (Meta calls `GET /webhook` to check it). Then `npx wrangler secret delete SHADOW_WEBHOOK_URL`.
+5. **Start the VPS posting.** In `app.env` set `DRY_RUN=false` (keep `DMS_ENABLED=false`, as on the Worker now), then `docker compose up -d api worker`.
+6. Watch `docker compose logs -f worker` and `curl -s localhost:8787/admin/stats -H "Authorization: Bearer $ADMIN_TOKEN"` for the first hours. Keep the Worker deployed, in `DRY_RUN`, for a week as the way back.
 
-1. Point Meta's callback back at the Worker URL. Leave the Worker in `DRY_RUN = "true"`.
-2. `curl -X POST https://insta-dm.<you>.workers.dev/admin/sweep -H "Authorization: Bearer $ADMIN_TOKEN"`: the sweep stores those comments as dry runs, so they're never answered again.
-3. Set `DRY_RUN = "false"`, `npm run deploy`, and stop the VPS: `docker compose stop api worker`.
+**Rollback.** The Worker's duplicate guards only look at D1, which doesn't have what the VPS answered. So it must finish processing everything in `DRY_RUN` before it posts again:
+
+1. **Stop the VPS posting.** Point Meta's callback back at the Worker URL (still `DRY_RUN = "true"`), then `docker compose stop api worker`. Jobs left in Postgres stay there unprocessed.
+2. **Record what the VPS handled.** `curl -X POST https://insta-dm.<you>.workers.dev/admin/sweep -H "Authorization: Bearer $ADMIN_TOKEN"`. The sweep only queues those comments; the Worker's consumers then store them as dry runs.
+3. **Wait until the Worker has finished all of it**, delayed replies and retries included. Repeat until it prints 0, a few minutes apart, twice in a row:
+   ```bash
+   npx wrangler d1 execute insta-dm --remote --command \
+     "SELECT count(*) AS n FROM comments WHERE dm_status IN ('pending', 'sending') OR reply_status IN ('queued', 'posting')"
+   ```
+   Anything left `pending` past ~30 minutes is a comment the Worker can't decide (no token, paused); check `/admin/stats` before going on.
+4. Set `DRY_RUN = "false"` and `npm run deploy`.
 
 ## Day to day
 

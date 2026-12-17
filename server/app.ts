@@ -56,11 +56,10 @@ export async function runCronJob(env: Env, cron: string, kv?: PgKV) {
 export async function startWorker(env: Env, boss: PgBoss, kv?: PgKV, opts: { cron?: boolean } = {}) {
   const ids = await startConsumers(boss, (batch) => runBatch(env, batch));
   if (opts.cron !== false) {
-    ids.push(
-      await boss.work<{ cron: string }>(CRON_QUEUE, { batchSize: 1, pollingIntervalSeconds: 10, localConcurrency: 1 }, async ([job]) => {
-        await runCronJob(env, job.data.cron, kv);
-      }),
-    );
+    const id = await boss.work<{ cron: string }>(CRON_QUEUE, { batchSize: 1, pollingIntervalSeconds: 10, localConcurrency: 1 }, async ([job]) => {
+      await runCronJob(env, job.data.cron, kv);
+    });
+    ids.push({ name: CRON_QUEUE, id });
   }
   return ids;
 }

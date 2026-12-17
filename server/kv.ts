@@ -18,11 +18,7 @@ export class PgKV {
       [key, Date.now()],
     );
     const value = res.rows[0]?.value;
-    if (value === undefined) return null;
-    if (type === "json") return JSON.parse(value);
-    if (type === "arrayBuffer") return new TextEncoder().encode(value).buffer;
-    if (type === "stream") throw new Error("kv stream reads are not supported");
-    return value;
+    return value === undefined ? null : decode(value, type);
   }
 
   async put(
@@ -73,4 +69,17 @@ export class PgKV {
 
 export function kv(pool: pg.Pool): KVNamespace {
   return new PgKV(pool) as unknown as KVNamespace;
+}
+
+const DECODERS: Record<string, (value: string) => unknown> = {
+  text: (v) => v,
+  json: (v) => JSON.parse(v),
+  arrayBuffer: (v) => new TextEncoder().encode(v).buffer,
+};
+
+/** A stored value in the form KV's get(key, type) returns it. */
+function decode(value: string, type: string): unknown {
+  const fn = DECODERS[type];
+  if (!fn) throw new Error(`kv ${type} reads are not supported`);
+  return fn(value);
 }
