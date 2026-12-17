@@ -7,6 +7,7 @@ import { serve, type ServerType } from "@hono/node-server";
 import type { PgBoss } from "pg-boss";
 import worker from "../src/index";
 import { log } from "../src/log";
+import { replyDelaySeconds } from "../src/replies";
 import type { Env } from "../src/types";
 import { Ctx } from "./env";
 import type { PgKV } from "./kv";
@@ -62,4 +63,21 @@ export async function startWorker(env: Env, boss: PgBoss, kv?: PgKV, opts: { cro
     ids.push({ name: CRON_QUEUE, id });
   }
   return ids;
+}
+
+/**
+ * Cutover (docs/VPS_RUNBOOK.md, section 7): a reply the Worker had queued is
+ * imported as `reply_status = 'queued'`, but its message stays in the Worker's
+ * paused queue. Give every such row a VPS job. The replies consumer posts only
+ * while the row is still `queued` and claims it atomically, so a row that
+ * already has a job still gets one reply.
+ */
+export async function requeueQueuedReplies(env: Env): Promise<number> {
+  const { results } = await env.DB.prepare("SELECT comment_id FROM comments WHERE reply_status = 'queued' ORDER BY updated_at")
+    .all<{ comment_id: string }>();
+  if (results.length) {
+    await env.REPLIES_Q.sendBatch(results.map((r) => ({ body: { comment_id: r.comment_id }, delaySeconds: replyDelaySeconds() })));
+  }
+  log("info", "replies.requeued", { count: results.length });
+  return results.length;
 }

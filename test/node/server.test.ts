@@ -5,7 +5,7 @@
 import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import payload from "../../fixtures/comment-webhook.json";
-import { startApi, startWorker } from "../../server/app";
+import { requeueQueuedReplies, startApi, startWorker } from "../../server/app";
 import { toPgPlaceholders } from "../../server/d1";
 import { PgKV } from "../../server/kv";
 import { BOSS_SCHEMA } from "../../server/migrate";
@@ -107,6 +107,23 @@ describe("queue retries", () => {
     const [job] = await boss.fetch("comments-in");
     await boss.fail("comments-in", job.id, { error: "worker died" });
     expect((await jobs("comments-dlq")).map((j) => j.data)).toEqual([data]);
+  });
+});
+
+describe("cutover", () => {
+  it("gives every reply left `queued` a VPS reply job, and nothing else", async () => {
+    await addReel("reel-1");
+    const row = (id: string, reply: string) =>
+      env.DB.prepare(
+        "INSERT INTO comments (comment_id, media_id, user_id, commented_at, dm_status, reply_status, updated_at) VALUES (?, 'reel-1', 'u', 1, 'skipped', ?, 1)",
+      ).bind(id, reply).run();
+    await row("c-q", "queued");
+    await row("c-s", "sent");
+    await row("c-d", "dry_run");
+    expect(await requeueQueuedReplies(env)).toBe(1);
+    const queued = await jobs("public-replies");
+    expect(queued.map((j) => j.data)).toEqual([{ body: { comment_id: "c-q" }, attempts: 1 }]);
+    expect(queued[0].delay_s).toBeGreaterThanOrEqual(14);
   });
 });
 

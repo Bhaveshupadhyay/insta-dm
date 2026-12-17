@@ -5,6 +5,7 @@
  *   node dist/main.js api       webhook, /admin/*, /health on PORT
  *   node dist/main.js worker    queue consumers + cron
  *   node dist/main.js kv-put <key>   store a value read from stdin (e.g. ig_token)
+ *   node dist/main.js requeue-replies   a VPS job for every reply left `queued` (cutover)
  *
  * The api and worker call the same entry points as the Worker (src/index.ts):
  * fetch, queue and scheduled, with Postgres-backed bindings.
@@ -12,7 +13,7 @@
 import "./polyfills";
 import { PgBoss } from "pg-boss";
 import { log } from "../src/log";
-import { startApi, startWorker } from "./app";
+import { requeueQueuedReplies, startApi, startWorker } from "./app";
 import { buildEnv } from "./env";
 import { PgKV } from "./kv";
 import { migrate, BOSS_SCHEMA } from "./migrate";
@@ -101,11 +102,25 @@ async function kvPut(key: string | undefined) {
   log("info", "kv.put", { key, bytes: value.length });
 }
 
+/** Only sends jobs: no consumers start, so the worker can stay stopped. */
+async function requeueReplies() {
+  const db = url("DATABASE_URL");
+  const pool = createPool(db, 2, "insta-dm-cli");
+  const boss = await startBoss(db, 2, { supervise: false, schedule: false });
+  try {
+    await requeueQueuedReplies(buildEnv(pool, boss));
+  } finally {
+    await boss.stop({ graceful: true, timeout: 10_000 });
+    await pool.end();
+  }
+}
+
 const commands: Record<string, () => Promise<unknown>> = {
   migrate: () => migrate({ url: url("MIGRATOR_DATABASE_URL"), dir: process.env.MIGRATIONS_DIR ?? "server/migrations" }),
   api,
   worker: runWorker,
   "kv-put": () => kvPut(process.argv[3]),
+  "requeue-replies": requeueReplies,
 };
 
 const cmd = commands[process.argv[2] ?? ""];
