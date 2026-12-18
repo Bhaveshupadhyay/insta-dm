@@ -103,6 +103,8 @@ class Run {
   private caption: string | null;
   /** Instagram told us the caption in this run, so an empty one really is empty. */
   private captionRead = false;
+  /** Why the fallbacks failed, once Supadata's answer was final: retries carry it on and don't ask (and pay) again. */
+  private settled: string | null;
   private permalink: string | null;
 
   constructor(
@@ -113,6 +115,7 @@ class Run {
   ) {
     this.caption = reel.caption;
     this.permalink = reel.permalink;
+    this.settled = reel.analysis_error?.match(SETTLED)?.[0] ?? null;
   }
 
   async go(): Promise<void> {
@@ -149,6 +152,7 @@ class Run {
 
   /** Instagram gave no video: our downloader, then Supadata, then ask the creator. */
   private async fromFallbacks() {
+    if (this.settled) return this.withoutVideo(this.settled);
     const url = this.permalink!;
     const errors = ["no_media_url"];
     let temporary = false;
@@ -166,7 +170,11 @@ class Run {
       if (res.ok) return this.fromTranscript(res.script);
       log("warn", "analyze.supadata_failed", { media_id: this.reel.media_id, error: res.error, final: res.final });
       errors.push(res.error);
-      temporary = !res.final; // a final answer may have cost credits: don't ask again
+      temporary = !res.final;
+      if (res.final) {
+        errors.push(FINAL);
+        this.settled = errors.join("; ");
+      }
     }
     const why = errors.join("; ");
     return temporary && !this.lastTry ? this.retryOrFail(failure("transient", why)) : this.withoutVideo(why);
@@ -335,15 +343,16 @@ class Run {
 
   async retryOrFail(f: Failure) {
     const { media_id, analysis_attempts } = this.reel;
-    log("warn", "analyze.try_failed", { media_id, attempt: analysis_attempts, error: f.error });
+    const error = this.settled ? `${this.settled}; ${f.error}` : f.error;
+    log("warn", "analyze.try_failed", { media_id, attempt: analysis_attempts, error });
     if (this.lastTry) {
       // The upload stays: a manual retry within 48 h can still use it.
-      if (!(await this.write("analysis_status = 'failed', analysis_error = ?, analysis_next_at = NULL, analysis_claim = NULL", f.error))) return;
-      await alertFailed(this.env, media_id, this.permalink ?? media_id, analysis_attempts, f.error);
+      if (!(await this.write("analysis_status = 'failed', analysis_error = ?, analysis_next_at = NULL, analysis_claim = NULL", error))) return;
+      await alertFailed(this.env, media_id, this.permalink ?? media_id, analysis_attempts, error);
       return;
     }
     const delay = RETRY_DELAYS_MS[analysis_attempts - 1];
-    const queued = await this.write("analysis_status = 'queued', analysis_error = ?, analysis_next_at = ?, analysis_claim = NULL", f.error, Date.now() + delay);
+    const queued = await this.write("analysis_status = 'queued', analysis_error = ?, analysis_next_at = ?, analysis_claim = NULL", error, Date.now() + delay);
     if (queued) await this.env.ANALYZE_Q.send({ media_id }, { contentType: "json", delaySeconds: delay / 1000 });
   }
 
@@ -355,6 +364,10 @@ class Run {
     return meta.changes > 0;
   }
 }
+
+/** Marks, in analysis_error, that Supadata's answer for this Reel won't change. */
+const FINAL = "supadata_final";
+const SETTLED = new RegExp(`^.*?${FINAL}`, "s");
 
 /** Which scripts each kind may replace. Never one you wrote yourself. */
 const REPLACEABLE = {

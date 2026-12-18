@@ -415,6 +415,27 @@ describe("analyzeReel, fallbacks for Reels without a media_url", () => {
     expect(outside).toHaveLength(2);
   });
 
+  it("doesn't ask Supadata again after its final answer, whatever fails next", async () => {
+    await addQueued();
+    const world: World = { media: NO_VIDEO, downloader: gone, supadata: mute, gemini: busy };
+    const { outside } = fakeWorld(world);
+    const retry = async () => analyzeReel(on(), "r-1", (await row()).analysis_next_at!);
+    await retry();
+    world.media = new Response("{}", { status: 500 });
+    await retry();
+    world.media = NO_VIDEO;
+    await retry();
+    world.gemini = undefined;
+    await retry();
+    expect(await row()).toMatchObject({ analysis_status: "needs_input", analysis_attempts: 4 });
+    expect((await row()).analysis_error).toMatch(/^no_media_url; downloader_not_found; supadata_206/);
+    expect(outside).toEqual(["downloader https://ig/r-1", "supadata https://ig/r-1"]);
+    // Asked for by you: a fresh start.
+    await queueAnalysis(on(), "r-1", Date.now());
+    await retry();
+    expect(outside).toHaveLength(4);
+  });
+
   it("asks for input when both fail", async () => {
     await addQueued();
     fakeWorld({ media: NO_VIDEO, downloader: gone, supadata: mute });
