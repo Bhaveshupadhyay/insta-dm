@@ -35,6 +35,8 @@ interface World {
   gemini?: unknown | (() => Response);
   fileState?: () => Response;
   video?: () => Response;
+  downloader?: () => Response;
+  supadata?: () => Response;
 }
 
 interface Asked {
@@ -47,8 +49,14 @@ function fakeWorld(w: World = {}) {
   const deleted: string[] = [];
   const asked: Asked[] = [];
   const uploads: Array<{ command: string; offset: string | null; size: number }> = [];
+  /** Requests to the downloader and Supadata, in order. */
+  const outside: string[] = [];
   let files = 0;
 
+  const fallback = (name: "downloader" | "supadata") => (url: string, init?: RequestInit) => {
+    outside.push(`${name} ${init?.body ? JSON.parse(String(init.body)).url : new URL(url).searchParams.get("url")}`);
+    return w[name]?.() ?? new Response("unexpected", { status: 500 });
+  };
   const instagram = () =>
     w.media instanceof Response
       ? w.media.clone()
@@ -79,6 +87,8 @@ function fakeWorld(w: World = {}) {
     [/^https:\/\/upload\.example\/s$/, upload],
     [/\/v1beta\/files\/\w+$/, file],
     [/:generateContent/, generate],
+    [/^https:\/\/dl\.example\/v1\/fetch$/, fallback("downloader")],
+    [/^https:\/\/api\.supadata\.ai\//, fallback("supadata")],
   ];
   const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = String(input);
@@ -86,7 +96,7 @@ function fakeWorld(w: World = {}) {
     if (!route) throw new Error(`unexpected fetch ${url}`);
     return route[1](url, init);
   });
-  return { spy, deleted, asked, uploads };
+  return { spy, deleted, asked, uploads, outside };
 }
 
 const sent: Array<{ media_id: string; delay?: number }> = [];
@@ -339,6 +349,122 @@ describe("analyzeReel, results that belong together", () => {
     const down = { ...gem(), ANALYZE_Q: { send: async () => Promise.reject(new Error("queue down")) } } as unknown as Env;
     expect(await queueAnalysis(down, "r-1", Date.now())).toBe(true);
     expect((await row()).analysis_status).toBe("queued");
+  });
+});
+
+describe("analyzeReel, fallbacks for Reels without a media_url", () => {
+  const keys = { DOWNLOADER_URL: "https://dl.example/", DOWNLOADER_TOKEN: "t", SUPADATA_API_KEY: "sd" };
+  const on = (over: Partial<Env> = {}) => ({ ...gem(), ...keys, REEL_FALLBACKS_ENABLED: "true", ...over }) as Env;
+  const mp4 = () => new Response(new Uint8Array(1000), { headers: { "content-type": "video/mp4" } });
+  const gone = () => Response.json({ error: "not_found", retryable: false }, { status: 404 });
+  const down = () => Response.json({ error: "login_required", retryable: true }, { status: 503 });
+  const speech = () => Response.json({ content: "ek kahani" });
+  const mute = () => Response.json({ error: "transcript-unavailable" }, { status: 206 });
+
+  it.each([undefined, "", "false", "1", "TRUE"])("makes no calls when the setting is %j, even with the keys present", async (value) => {
+    await addQueued();
+    const { outside } = fakeWorld({ media: NO_VIDEO, downloader: mp4, supadata: speech });
+    await analyzeReel(on({ REEL_FALLBACKS_ENABLED: value }), "r-1");
+    expect(outside).toEqual([]);
+    expect(await row()).toMatchObject({ analysis_status: "needs_input", analysis_error: "no_media_url", script_source: "caption" });
+  });
+
+  it("downloads the video, and Gemini watches it", async () => {
+    await addQueued();
+    const { outside, deleted } = fakeWorld({ media: NO_VIDEO, downloader: mp4, supadata: speech });
+    await analyzeReel(on(), "r-1");
+    expect(outside).toEqual(["downloader https://ig/r-1"]);
+    expect(await row()).toMatchObject({ analysis_status: "ready", script_source: "video" });
+    expect((await analysis()).basis).toBe("video");
+    expect(deleted).toEqual(["files/f1"]);
+  });
+
+  it.each([["gone", gone], ["down", down]])("falls back to Supadata when the Reel or the downloader is %s", async (_, downloader) => {
+    await addQueued();
+    const { outside } = fakeWorld({ media: NO_VIDEO, downloader, supadata: speech });
+    await analyzeReel(on(), "r-1");
+    expect(outside).toEqual(["downloader https://ig/r-1", "supadata https://ig/r-1"]);
+    expect(await row()).toMatchObject({ analysis_status: "ready", script: "Voiceover: ek kahani\n\nCaption: Notion tips", script_source: "transcript" });
+    expect((await analysis()).basis).toBe("script");
+  });
+
+  it("doesn't pay Supadata twice when Gemini is busy", async () => {
+    await addQueued();
+    const world: World = { media: NO_VIDEO, downloader: gone, supadata: speech, gemini: busy };
+    const { outside } = fakeWorld(world);
+    await analyzeReel(on(), "r-1");
+    expect((await row()).analysis_status).toBe("queued");
+    world.gemini = undefined;
+    await analyzeReel(on(), "r-1", (await row()).analysis_next_at!);
+    expect(await row()).toMatchObject({ analysis_status: "ready", script_source: "transcript" });
+    expect(outside).toHaveLength(2);
+  });
+
+  it("asks for input when both fail", async () => {
+    await addQueued();
+    fakeWorld({ media: NO_VIDEO, downloader: gone, supadata: mute });
+    await analyzeReel(on(), "r-1");
+    const { analysis_status, analysis_error, script } = await row();
+    expect(analysis_status).toBe("needs_input");
+    expect(analysis_error).toMatch(/^no_media_url; downloader_not_found; supadata_206/);
+    expect(script).toBe("Caption: Notion tips");
+  });
+
+  it("retries while both are only down, then asks for input", async () => {
+    await addQueued();
+    fakeWorld({ media: NO_VIDEO, downloader: down, supadata: busy });
+    const errors = vi.spyOn(console, "error");
+    for (let i = 1; i < MAX_ATTEMPTS; i++) {
+      await analyzeReel(on(), "r-1", (await row()).analysis_next_at!);
+      expect((await row()).analysis_status).toBe("queued");
+    }
+    await analyzeReel(on(), "r-1", (await row()).analysis_next_at!);
+    expect((await row()).analysis_status).toBe("needs_input");
+    expect(alerts(errors, "downloader.login_required").length).toBeGreaterThan(0);
+  });
+
+  it("tells you when the downloader's URL or token is wrong", async () => {
+    await addQueued();
+    fakeWorld({ media: NO_VIDEO, downloader: () => new Response("no", { status: 401 }), supadata: speech });
+    const errors = vi.spyOn(console, "error");
+    await analyzeReel(on(), "r-1");
+    expect(alerts(errors, "downloader.misconfigured")).toHaveLength(1);
+    expect((await row()).analysis_status).toBe("ready");
+  });
+
+  it("isn't used for a Reel with a video, or one with your own script", async () => {
+    await addQueued();
+    const world: World = { downloader: mp4, supadata: speech };
+    const { outside } = fakeWorld(world);
+    await analyzeReel(on(), "r-1");
+    await set("script = 'mine', script_source = 'manual', analysis = NULL");
+    world.media = NO_VIDEO;
+    await queueAnalysis(on(), "r-1", Date.now());
+    await analyzeReel(on(), "r-1");
+    expect(outside).toEqual([]);
+    expect(await row()).toMatchObject({ analysis_status: "ready", script: "mine", script_source: "manual" });
+  });
+
+  it("never replaces a script you paste while Supadata is working", async () => {
+    await addQueued();
+    fakeWorld({ media: NO_VIDEO, downloader: gone, supadata: speech });
+    const DB = {
+      batch: env.DB.batch.bind(env.DB),
+      prepare(sql: string) {
+        const stmt = env.DB.prepare(sql);
+        if (!sql.includes("'transcript'")) return stmt;
+        const bind = stmt.bind.bind(stmt);
+        stmt.bind = (...values: unknown[]) => {
+          const bound = bind(...values);
+          const run = bound.run.bind(bound);
+          bound.run = (async () => (await set("script = 'mine', script_source = 'manual'"), run())) as typeof bound.run;
+          return bound;
+        };
+        return stmt;
+      },
+    };
+    await analyzeReel(on({ DB: DB as unknown as D1Database }), "r-1");
+    expect(await row()).toMatchObject({ analysis_status: "ready", script: "mine", script_source: "manual" });
   });
 });
 

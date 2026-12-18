@@ -8,7 +8,9 @@
  * The video comes from the creator's own upload, or from media_url. Instagram
  * gives no media_url for Reels with licensed audio: then a script the Reel
  * already has is analysed, and without one the creator is asked for the video
- * or the script. We never collect a video from outside Instagram's API.
+ * or the script. With REEL_FALLBACKS_ENABLED (off by default, our own account
+ * only) our downloader and then Supadata are tried before asking; otherwise we
+ * never collect anything from outside Instagram's API.
  *
  * A run claims the row and writes only while it still holds the claim, and
  * saves its results in one transaction, so a duplicate message, a requeue or a
@@ -19,8 +21,10 @@ import { notify } from "./alerts";
 import { analyze, captionScript, scriptFromAnalysis, type AnalysisSource, type ReelAnalysis } from "./analysis";
 import { deleteFile, failure, openVideo, uploadVideo, waitForFile, type Failure, type GeminiFile } from "./gemini-files";
 import { getMedia, getTokenRecord, parseIgTime, type IgMedia } from "./instagram";
+import { downloaderOn, fetchFromDownloader, isSetupError } from "./downloader";
 import { log } from "./log";
 import { HOUR_MS } from "./ratelimit";
+import { supadataScript } from "./supadata";
 import type { AnalysisStatus, AnalyzeMessage, Env, ReelRow } from "./types";
 
 const MIN = 60_000;
@@ -70,6 +74,11 @@ export async function handleAnalyze(batch: MessageBatch<AnalyzeMessage>, env: En
   }
 }
 
+/** Off unless the setting itself says "true": having the keys is not enough. */
+export function fallbacksOn(env: Env): boolean {
+  return env.REEL_FALLBACKS_ENABLED === "true";
+}
+
 /** One try at one Reel. */
 export async function analyzeReel(env: Env, mediaId: string, now = Date.now()): Promise<void> {
   if (!env.GEMINI_API_KEY) return log("warn", "analyze.no_gemini_key", { media_id: mediaId });
@@ -114,10 +123,14 @@ class Run {
 
     const media = await this.fetchMedia();
     if (!media.ok) return this.videoFailed(media);
-    if (!media.url) return this.withoutVideo("no_media_url");
+    if (!media.url) return this.useFallbacks ? this.fromFallbacks() : this.withoutVideo("no_media_url");
 
     const video = await openVideo(media.url);
     if (!video.ok) return this.videoFailed(video);
+    return this.fromVideo(video);
+  }
+
+  private async fromVideo(video: { body: ReadableStream<Uint8Array>; mime: string }) {
     const up = await uploadVideo(this.apiKey, video.body, video.mime);
     if (!up.ok) return this.videoFailed(up);
     try {
@@ -125,6 +138,64 @@ class Run {
     } finally {
       await deleteFile(this.apiKey, up.file.name);
     }
+  }
+
+  /** Not for a Reel that already has a script, yours above all, or an analysis made from its video. */
+  private get useFallbacks() {
+    return fallbacksOn(this.env) && Boolean(this.permalink) && !storedScript(this.reel) && !watchedBefore(this.reel);
+  }
+
+  /** Instagram gave no video: our downloader, then Supadata, then ask the creator. */
+  private async fromFallbacks() {
+    const url = this.permalink!;
+    const errors = ["no_media_url"];
+    let temporary = false;
+    if (downloaderOn(this.env)) {
+      const video = await fetchFromDownloader(this.env, url);
+      if (video.ok) return this.fromVideo(video);
+      await this.downloaderFailed(video);
+      errors.push(`downloader_${video.error}`);
+      temporary = video.retryable || isSetupError(video.error);
+    }
+    if (this.env.SUPADATA_API_KEY) {
+      // Supadata costs credits: not for a run that was replaced meanwhile.
+      if (!(await this.write("analysis_status = 'fetching'"))) return;
+      const res = await supadataScript(this.env.SUPADATA_API_KEY, url, this.caption);
+      if (res.ok) return this.fromTranscript(res.script);
+      log("warn", "analyze.supadata_failed", { media_id: this.reel.media_id, error: res.error, final: res.final });
+      errors.push(res.error);
+      temporary = !res.final; // a final answer may have cost credits: don't ask again
+    }
+    const why = errors.join("; ");
+    return temporary && !this.lastTry ? this.retryOrFail(failure("transient", why)) : this.withoutVideo(why);
+  }
+
+  /** Saved before it is analysed, so a retry finds it and doesn't pay for it again. */
+  private async fromTranscript(script: string) {
+    if (!(await this.write("analysis_status = 'analyzing'"))) return;
+    await this.env.DB.prepare(
+      `UPDATE reels SET script = ?, script_source = 'transcript' WHERE media_id = ? AND analysis_claim = ? AND ${REPLACEABLE.caption}`,
+    )
+      .bind(script, this.reel.media_id, this.claim)
+      .run();
+    return this.fromScript(script);
+  }
+
+  private async downloaderFailed({ error, retryable }: { error: string; retryable: boolean }) {
+    const { media_id } = this.reel;
+    log("warn", "analyze.downloader_failed", { media_id, error, retryable });
+    const alert = isSetupError(error)
+      ? [
+          "downloader.misconfigured",
+          `The video downloader refused us (${error}): check DOWNLOADER_URL and DOWNLOADER_TOKEN (the same value as DOWNLOADER_TOKEN in the downloader's .env).`,
+        ]
+      : error === "login_required"
+        ? [
+            "downloader.login_required",
+            "The video downloader needs a fresh Instagram login: export the spare account's cookies to secrets/cookies.txt on the VPS.",
+          ]
+        : null;
+    if (alert) await notify(this.env, alert[0], alert[1], { media_id, error }, { level: "error", cooldownS: 24 * 60 * 60 });
   }
 
   /** The creator's file stays at Gemini until a try is final, so a retry can use it again. */
@@ -153,9 +224,9 @@ class Run {
 
   /** No video to watch: analyse the script the Reel has, else its caption while the creator is asked. */
   private async withoutVideo(why: string) {
-    const before = this.reel.analysis ? (JSON.parse(this.reel.analysis) as ReelAnalysis) : null;
     // Analysed again without a video: what we saw when there was one is better.
-    if (before?.basis === "video") return this.finish("ready", before, null);
+    const before = watchedBefore(this.reel);
+    if (before) return this.finish("ready", before, null);
     if (!(await this.write("analysis_status = 'analyzing'"))) return;
     const script = storedScript(this.reel);
     return script ? this.fromScript(script) : this.fromCaption(why);
@@ -276,6 +347,12 @@ const REPLACEABLE = {
   video: "(script_source IS NULL OR script_source <> 'manual')",
   caption: "(script_source IS NULL OR script_source IN ('caption', 'caption_only'))",
 };
+
+/** The Reel's analysis, when it was made from the video. */
+function watchedBefore({ analysis }: ReelRow): ReelAnalysis | null {
+  const before = analysis ? (JSON.parse(analysis) as ReelAnalysis) : null;
+  return before?.basis === "video" ? before : null;
+}
 
 /** The Reel's script, when it is more than its caption. */
 function storedScript({ script, script_source }: ReelRow): string | null {

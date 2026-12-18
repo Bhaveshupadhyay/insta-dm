@@ -78,12 +78,18 @@
     // tried in order, once each (Flash Lite models have a free 500 requests a day).
     "REPLY_BACKUP_MODELS": "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-flash-lite-latest",
     // Watches each new Reel once: its script, summary and call to action.
-    "GEMINI_VIDEO_MODEL": "gemini-flash-latest"
+    "GEMINI_VIDEO_MODEL": "gemini-flash-latest",
+    // "true": for Reels Instagram gives no video for, try the yt-dlp downloader, then
+    // Supadata. Off even with their keys set. Our own account only (plan, 6.2).
+    "REEL_FALLBACKS_ENABLED": "false"
   }
   // Secrets (wrangler secret put <NAME>):
   //   IG_APP_SECRET, WEBHOOK_VERIFY_TOKEN, IG_USER_ID
   //   GEMINI_API_KEY (required to DM: without it every comment goes to review,
   //   nobody is DM'd, and public replies use the fallback templates)
+  //   DOWNLOADER_URL, DOWNLOADER_TOKEN, SUPADATA_API_KEY (optional, and unused while
+  //   REEL_FALLBACKS_ENABLED is off). DOWNLOADER_ACCESS_ID, DOWNLOADER_ACCESS_SECRET
+  //   (optional: Cloudflare Access service token in front of the downloader)
   //   SLACK_WEBHOOK_URL (optional: alerts + daily summary to a Slack channel)
   //   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (optional: alerts + daily summary)
   //   ADMIN_TOKEN (bearer token for /admin/*; long and random)

@@ -326,7 +326,7 @@ Webhook field: `comments`. Not needed for the pilot: content publishing, insight
 
 | Today | Problem | Fix |
 |---|---|---|
-| yt-dlp downloader with Instagram cookies, Supadata from the public URL (both removed in phase 3) | Both collect Instagram content outside the API. Instagram's Terms forbid automated collection without permission, and it puts the app (and your cookies account) at risk. With 1,000 creators it would also be our scraping, on their behalf | **Remove both for the product.** Use `media_url` from the API. When it's missing (licensed audio), state `needs_input`: the creator uploads the video file or pastes the script. Their own file, their consent |
+| yt-dlp downloader with Instagram cookies, Supadata from the public URL (both kept, switched off by default) | Both collect Instagram content outside the API. Instagram's Terms forbid automated collection without permission, and it puts the app (and your cookies account) at risk. With 1,000 creators it would also be our scraping, on their behalf | **Neither for the product.** They stay in the code for your own account only, behind `REEL_FALLBACKS_ENABLED`, which is off. Use `media_url` from the API. When it's missing (licensed audio), state `needs_input`: the creator uploads the video file or pastes the script. Their own file, their consent |
 | Free-tier Gemini | Google may use free-tier prompts to improve its products; that's other people's comments | Paid tier for everything. List Google as a subprocessor in the privacy policy |
 | Bearer-token admin, secrets in env | fine for one person | sessions, per-account scoping, encrypted tokens, audit log |
 
@@ -368,7 +368,7 @@ Rough effort for one developer. Meta's review time is outside our control, so st
 | 0 | **Meta setup (start today, runs in parallel)**: Business Verification, Instagram Login product, privacy/terms pages, tester accounts | business verified; a tester can complete OAuth on a staging URL | days of work, weeks of waiting |
 | 1 | **Port to the VPS, single tenant** (built; shadow run next, see [VPS_RUNBOOK.md](VPS_RUNBOOK.md)): Docker Compose with memory limits, Postgres 18 with roles and autovacuum settings (1.5), pg-boss, adapters (4.1), tests green, proxied DNS + Caddy, pgBackRest to R2 | your account runs on the VPS in `DRY_RUN` and matches the Worker's decisions for 3 days; one restore drill passed; then switch the webhook over | 1–1.5 weeks |
 | 2 | **Multi-tenancy + Instagram Login** (4.2–4.4): accounts, encrypted tokens, sessions, row-level security, webhook routing, per-account budgets, deauth + deletion callbacks | 3 tester accounts connect, each gets only its own comments, the cross-account test passes, a deauthorize removes one cleanly | 1.5 weeks |
-| 3 | **Reel analysis v2** (5.1–5.2; built, single-tenant: `reels` and `ctas` get `account_id` with the rest of phase 2; CTA eval so far 12/12 on captions, real videos still to label): structured output, CTA detection, states, upload/paste fallback, downloader and Supadata removed | 30 real Reels analysed; CTA found correctly on ≥ 90% of those that have one | 1 week |
+| 3 | **Reel analysis v2** (5.1–5.2; built, single-tenant: `reels` and `ctas` get `account_id` with the rest of phase 2; CTA eval so far 12/12 on captions, real videos still to label): structured output, CTA detection, states, upload/paste fallback, downloader and Supadata kept but switched off | 30 real Reels analysed; CTA found correctly on ≥ 90% of those that have one | 1 week |
 | 4 | **Dashboard** (5.3) | a new tester goes from login to a working CTA without help | 2 weeks |
 | 5 | **DMs on + closed alpha**: intent CTA question (4.5), review queue, "Try it", 10–20 friendly creators as Instagram testers | a week of real traffic with no wrong DMs in a manual check of 200; no spam blocks | 1 week + 1 week running |
 | 6 | **App Review**: screencasts, test account, submission; fix and resubmit if asked | Advanced Access granted for the three permissions | 1–4 weeks waiting |
@@ -414,4 +414,4 @@ At an illustrative $0.10 per million input tokens, ~175M tokens/day is ~$17/day,
 1. Is Business Verification already complete on the Meta Business account that owns this app, or only the documents ready?
 2. Pilot pricing: free, or paid from day one? (Changes whether billing is in phase 4.)
 3. Pilot audience: Hinglish creators only, or English too? (Affects default voice and the eval set.)
-4. OK to drop the yt-dlp downloader and Supadata for the product (keep them only for your own account, outside the product)?
+4. ~~OK to drop the yt-dlp downloader and Supadata?~~ Answered 2026-12-18: keep both, switched off for now (`REEL_FALLBACKS_ENABLED`). Only for your own account, when Instagram gives no `media_url`.
