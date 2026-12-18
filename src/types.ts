@@ -47,7 +47,7 @@ export interface Env {
   GEMINI_API_KEY?: string;
   /**
    * "true": for a Reel Instagram gives no media_url for, try the downloader and
-   * then Supadata (src/analyze.ts). Anything else is off, whatever keys are set.
+   * then Supadata (src/fallbacks.ts). Anything else is off, whatever keys are set.
    * Our own account only, never other creators' Reels (docs/PRODUCT_PLAN.md, 6.2).
    */
   REEL_FALLBACKS_ENABLED?: string;

@@ -213,6 +213,12 @@ export function captionScript(caption: string | null | undefined): string | null
   return c ? scriptForPrompt(`Caption: ${c}`) : null;
 }
 
+/** A script for Gemini to read, with the caption when it isn't in there yet. */
+export function withCaption(script: string, caption: string | null): string {
+  const c = caption?.trim();
+  return c && !script.includes(c) ? `${script}\n\nCaption: ${c}` : script;
+}
+
 /** Room the voiceover keeps however long the rest is. */
 const MIN_VOICEOVER_CHARS = 2_000;
 const MAX_ON_SCREEN_CHARS = 600;

@@ -2,7 +2,7 @@
  * A Reel's spoken words from Supadata, for Reels Instagram gives no media_url
  * (copyrighted audio). Supadata takes the Reel's public URL, so nothing is
  * downloaded here. Off by default, and for our own account only: see fallbacksOn
- * in analyze.ts.
+ * in fallbacks.ts.
  *
  *   GET https://api.supadata.ai/v1/transcript?url=<permalink>&text=true   (x-api-key)
  *     200 { content, lang }         done

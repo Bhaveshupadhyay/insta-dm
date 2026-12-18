@@ -106,7 +106,8 @@ services:
       migrate: { condition: service_completed_successfully }
 
   # HTTPS for Cloudflare's proxy: the only port open to the internet.
-  # deploy/certs/ holds origin.pem and origin.key (runbook, section 2).
+  # deploy/certs/ holds origin.pem and origin.key (runbook, section 2), and
+  # client-ca-<month>.pem once origin pulls are on (section 4.1).
   caddy:
     image: caddy:2
     restart: unless-stopped

@@ -44,24 +44,23 @@ interface Asked {
   generationConfig: Record<string, unknown>;
 }
 
-/** Fake Instagram, its CDN and Gemini: the first route whose pattern matches answers. */
-function fakeWorld(w: World = {}) {
-  const deleted: string[] = [];
-  const asked: Asked[] = [];
-  const uploads: Array<{ command: string; offset: string | null; size: number }> = [];
-  /** Requests to the downloader and Supadata, in order. */
-  const outside: string[] = [];
-  let files = 0;
+type Route = [RegExp, (url: string, init?: RequestInit) => Response];
 
-  const fallback = (name: "downloader" | "supadata") => (url: string, init?: RequestInit) => {
-    outside.push(`${name} ${init?.body ? JSON.parse(String(init.body)).url : new URL(url).searchParams.get("url")}`);
-    return w[name]?.() ?? new Response("unexpected", { status: 500 });
-  };
-  const instagram = () =>
-    w.media instanceof Response
-      ? w.media.clone()
-      : Response.json({ id: "r-1", caption: "Notion tips", media_url: "https://cdn.example/r-1.mp4", permalink: "https://ig/r-1", ...w.media });
-  const video = () => w.video?.() ?? new Response(new Uint8Array(1000), { headers: { "content-type": "video/mp4" } });
+function fakeInstagram(w: World): Route[] {
+  const REEL = { id: "r-1", caption: "Notion tips", media_url: "https://cdn.example/r-1.mp4", permalink: "https://ig/r-1" };
+  const media = () => (w.media instanceof Response ? w.media.clone() : Response.json({ ...REEL, ...w.media }));
+  const video = () => new Response(new Uint8Array(1000), { headers: { "content-type": "video/mp4" } });
+  return [
+    [/graph\.instagram\.com.*\/r-1\?fields=/, media],
+    [/^https:\/\/cdn\.example\//, () => (w.video ?? video)()],
+  ];
+}
+
+/** Gemini's Files API. */
+function fakeFiles(w: World) {
+  const deleted: string[] = [];
+  const uploads: Array<{ command: string; offset: string | null; size: number }> = [];
+  let files = 0;
   const upload = (_: string, init?: RequestInit) => {
     const headers = new Headers(init?.headers);
     const command = headers.get("x-goog-upload-command")!;
@@ -75,28 +74,56 @@ function fakeWorld(w: World = {}) {
     deleted.push(url.split("/v1beta/")[1]);
     return new Response("{}");
   };
+  const routes: Route[] = [
+    [/\/upload\/v1beta\/files$/, () => new Response("{}", { headers: { "x-goog-upload-url": "https://upload.example/s" } })],
+    [/^https:\/\/upload\.example\/s$/, upload],
+    [/\/v1beta\/files\/\w+$/, file],
+  ];
+  return { routes, deleted, uploads };
+}
+
+function fakeModel(w: World) {
+  const asked: Asked[] = [];
   const generate = (_: string, init?: RequestInit) => {
     asked.push(JSON.parse(String(init!.body)));
     if (typeof w.gemini === "function") return (w.gemini as () => Response)();
     return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify(w.gemini ?? COURSE) }] } }] });
   };
-  const routes: Array<[RegExp, (url: string, init?: RequestInit) => Response]> = [
-    [/graph\.instagram\.com.*\/r-1\?fields=/, instagram],
-    [/^https:\/\/cdn\.example\//, video],
-    [/\/upload\/v1beta\/files$/, () => new Response("{}", { headers: { "x-goog-upload-url": "https://upload.example/s" } })],
-    [/^https:\/\/upload\.example\/s$/, upload],
-    [/\/v1beta\/files\/\w+$/, file],
-    [/:generateContent/, generate],
-    [/^https:\/\/dl\.example\/v1\/fetch$/, fallback("downloader")],
-    [/^https:\/\/api\.supadata\.ai\//, fallback("supadata")],
+  return { routes: [[/:generateContent/, generate]] as Route[], asked };
+}
+
+/** The downloader and Supadata. `outside` lists the requests to them, in order. */
+function fakeFallbacks(w: World) {
+  const outside: string[] = [];
+  const unexpected = () => new Response("unexpected", { status: 500 });
+  const downloader = (_: string, init?: RequestInit) => {
+    outside.push(`downloader ${JSON.parse(String(init!.body)).url}`);
+    return (w.downloader ?? unexpected)();
+  };
+  const supadata = (url: string) => {
+    outside.push(`supadata ${new URL(url).searchParams.get("url")}`);
+    return (w.supadata ?? unexpected)();
+  };
+  const routes: Route[] = [
+    [/^https:\/\/dl\.example\/v1\/fetch$/, downloader],
+    [/^https:\/\/api\.supadata\.ai\//, supadata],
   ];
+  return { routes, outside };
+}
+
+/** Every service a Reel's analysis talks to: the first route whose pattern matches answers. */
+function fakeWorld(w: World = {}) {
+  const { routes: files, ...fileLog } = fakeFiles(w);
+  const { routes: model, asked } = fakeModel(w);
+  const { routes: fallbacks, outside } = fakeFallbacks(w);
+  const routes = [...fakeInstagram(w), ...files, ...model, ...fallbacks];
   const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = String(input);
     const route = routes.find(([pattern]) => pattern.test(url));
     if (!route) throw new Error(`unexpected fetch ${url}`);
     return route[1](url, init);
   });
-  return { spy, deleted, asked, uploads, outside };
+  return { spy, ...fileLog, asked, outside };
 }
 
 const sent: Array<{ media_id: string; delay?: number }> = [];
@@ -336,6 +363,21 @@ describe("analyzeReel, results that belong together", () => {
     expect(await cta()).toBeNull();
   });
 
+  it("drops the caption script when the caption is gone", async () => {
+    await addQueued();
+    fakeWorld({ media: { media_url: undefined, caption: undefined } });
+    await analyzeReel(gem(), "r-1");
+    expect(await row()).toMatchObject({ analysis_status: "needs_input", script: null, script_source: null });
+  });
+
+  it("keeps the caption script when Instagram couldn't tell us the caption", async () => {
+    await addQueued();
+    await queueAnalysis(gem(), "r-1", Date.now(), { upload: { name: "files/u1", uri: "https://gem/files/u1", mime: "video/mp4" } });
+    fakeWorld({ media: new Response("{}", { status: 500 }), fileState: () => Response.json({ state: "FAILED" }) });
+    await analyzeReel(gem(), "r-1");
+    expect(await row()).toMatchObject({ analysis_status: "needs_input", script: "Caption: Notion tips", script_source: "caption" });
+  });
+
   it("uses your script when the video keeps failing", async () => {
     await addQueued("manual", "Voiceover: meri kahani");
     fakeWorld({ video: () => new Response("", { status: 403 }) });
@@ -397,6 +439,50 @@ describe("analyzeReel, fallbacks for Reels without a media_url", () => {
     world.gemini = undefined;
     await analyzeReel(on(), "r-1", (await row()).analysis_next_at!);
     expect(await row()).toMatchObject({ analysis_status: "ready", script_source: "transcript" });
+    expect(outside).toHaveLength(2);
+  });
+
+  it("doesn't ask Supadata again after its final answer, whatever fails next", async () => {
+    await addQueued();
+    const world: World = { media: NO_VIDEO, downloader: gone, supadata: mute, gemini: busy };
+    const { outside } = fakeWorld(world);
+    const retry = async () => analyzeReel(on(), "r-1", (await row()).analysis_next_at!);
+    await retry();
+    world.media = new Response("{}", { status: 500 });
+    await retry();
+    world.media = NO_VIDEO;
+    await retry();
+    world.gemini = undefined;
+    await retry();
+    expect(await row()).toMatchObject({ analysis_status: "needs_input", analysis_attempts: 4 });
+    expect((await row()).analysis_error).toMatch(/^no_media_url; downloader_not_found; supadata_206/);
+    expect(outside).toEqual(["downloader https://ig/r-1", "supadata https://ig/r-1"]);
+    // Asked for by you: a fresh start.
+    await queueAnalysis(on(), "r-1", Date.now());
+    await retry();
+    expect(outside).toHaveLength(4);
+  });
+
+  it.each(["while reading the caption", "on a later try"])("doesn't ask Supadata again when the worker dies %s", async (when) => {
+    await addQueued();
+    const world: World = { media: NO_VIDEO, downloader: gone, supadata: mute, gemini: busy };
+    const { outside } = fakeWorld(world);
+    if (when === "on a later try") {
+      await analyzeReel(on(), "r-1");
+    } else {
+      // The worker stops for good here: nothing after this reaches the database.
+      let died = () => {};
+      const dead = new Promise<void>((resolve) => (died = resolve));
+      world.gemini = () => (died(), new Response(new ReadableStream()));
+      void analyzeReel(on(), "r-1");
+      await dead;
+    }
+    await set("analysis_status = 'analyzing', analysis_claim = 'dead', analysis_updated_at = 1");
+    await requeueStaleAnalyses(on(), Date.now());
+    expect((await row()).analysis_error).toMatch(/^no_media_url; .*worker_lost$/);
+    world.gemini = undefined;
+    await analyzeReel(on(), "r-1");
+    expect((await row()).analysis_status).toBe("needs_input");
     expect(outside).toHaveLength(2);
   });
 
@@ -476,8 +562,8 @@ describe("requeueStaleAnalyses", () => {
     await requeueStaleAnalyses(gem(), Date.now());
     await requeueStaleAnalyses(gem(), Date.now());
     expect(alerts(errors, "analyze.failed")).toHaveLength(1);
+    expect((await row()).analysis_error).toBe("worker_lost");
   });
-
 
   it("requeues a run whose worker died and a lost message, and leaves live ones alone", async () => {
     await addQueued();

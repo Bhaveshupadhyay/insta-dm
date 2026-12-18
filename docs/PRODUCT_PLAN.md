@@ -18,7 +18,7 @@ Not really. Workers, Queues (5,000 msg/s, 25 GB backlog per queue) would carry 1
 - **Long video jobs**: a Worker has 128 MB of memory, and video analysis runs ~1–2 min per Reel. It's done two per cron run today.
 - **Cost predictability and one place to debug**, now that the downloader already lives on the VPS.
 
-So moving is a reasonable choice, not a forced one. **Decision: move to the VPS, keep Cloudflare in front of it** (proxied DNS, TLS, DDoS protection; the VPS opens only 443, and only to Cloudflare).
+So moving is a reasonable choice, not a forced one. **Decision: move to the VPS, keep Cloudflare in front of it** (proxied DNS, TLS, DDoS protection; the VPS opens only 443, and only to Cloudflare's addresses).
 
 ### 1.2 How big a queue? No, you don't need GBs
 
@@ -61,7 +61,7 @@ Disk: one comment row with indexes ≈ 2 KB → 100k/day ≈ 200 MB/day. With **
 | Queue + cron | **pg-boss** | Replaces Cloudflare Queues, DLQs and cron triggers |
 | Dashboard | **React + Vite** SPA, served by the same Hono app | One deploy; Next.js isn't needed for a logged-in dashboard |
 | Process manager | Docker Compose: `api`, `worker`, `postgres`, `downloader` (optional, see 6.2) | Restarts, logs, one-command deploys |
-| Edge | Cloudflare proxied DNS → Caddy on the VPS | TLS, DDoS; only 443 open, and only to Cloudflare. No Tunnel for now |
+| Edge | Cloudflare proxied DNS → Caddy on the VPS | TLS, DDoS; only 443 open, and only to Cloudflare's addresses (to our own zone with origin pulls: runbook, 4.1). No Tunnel for now |
 | Errors | Sentry (free tier) + the existing Slack/Telegram alerts | |
 | Backups | **pgBackRest** to Cloudflare R2: continuous WAL archiving + weekly full backup, kept 14 days; test a restore monthly | Minutes of data at risk, not a day (1.5) |
 

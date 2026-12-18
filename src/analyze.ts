@@ -18,13 +18,12 @@
  * rows whose message or worker was lost.
  */
 import { notify } from "./alerts";
-import { analyze, captionScript, scriptFromAnalysis, type AnalysisSource, type ReelAnalysis } from "./analysis";
+import { analyze, captionScript, scriptFromAnalysis, withCaption, type AnalysisSource, type ReelAnalysis } from "./analysis";
 import { deleteFile, failure, openVideo, uploadVideo, waitForFile, type Failure, type GeminiFile } from "./gemini-files";
 import { getMedia, getTokenRecord, parseIgTime, type IgMedia } from "./instagram";
-import { downloaderOn, fetchFromDownloader, isSetupError } from "./downloader";
+import { askDownloader, askSupadata, fallbacksOn, FINAL, type Miss } from "./fallbacks";
 import { log } from "./log";
 import { HOUR_MS } from "./ratelimit";
-import { supadataScript } from "./supadata";
 import type { AnalysisStatus, AnalyzeMessage, Env, ReelRow } from "./types";
 
 const MIN = 60_000;
@@ -74,11 +73,6 @@ export async function handleAnalyze(batch: MessageBatch<AnalyzeMessage>, env: En
   }
 }
 
-/** Off unless the setting itself says "true": having the keys is not enough. */
-export function fallbacksOn(env: Env): boolean {
-  return env.REEL_FALLBACKS_ENABLED === "true";
-}
-
 /** One try at one Reel. */
 export async function analyzeReel(env: Env, mediaId: string, now = Date.now()): Promise<void> {
   if (!env.GEMINI_API_KEY) return log("warn", "analyze.no_gemini_key", { media_id: mediaId });
@@ -101,6 +95,10 @@ export async function analyzeReel(env: Env, mediaId: string, now = Date.now()): 
 
 class Run {
   private caption: string | null;
+  /** Instagram told us the caption in this run, so an empty one really is empty. */
+  private captionRead = false;
+  /** Why the fallbacks failed, once Supadata's answer was final: retries carry it on and don't ask (and pay) again. */
+  private settled: string | null;
   private permalink: string | null;
 
   constructor(
@@ -111,6 +109,7 @@ class Run {
   ) {
     this.caption = reel.caption;
     this.permalink = reel.permalink;
+    this.settled = settledIn(reel.analysis_error);
   }
 
   async go(): Promise<void> {
@@ -147,27 +146,24 @@ class Run {
 
   /** Instagram gave no video: our downloader, then Supadata, then ask the creator. */
   private async fromFallbacks() {
-    const url = this.permalink!;
-    const errors = ["no_media_url"];
-    let temporary = false;
-    if (downloaderOn(this.env)) {
-      const video = await fetchFromDownloader(this.env, url);
-      if (video.ok) return this.fromVideo(video);
-      await this.downloaderFailed(video);
-      errors.push(`downloader_${video.error}`);
-      temporary = video.retryable || isSetupError(video.error);
-    }
-    if (this.env.SUPADATA_API_KEY) {
-      // Supadata costs credits: not for a run that was replaced meanwhile.
-      if (!(await this.write("analysis_status = 'fetching'"))) return;
-      const res = await supadataScript(this.env.SUPADATA_API_KEY, url, this.caption);
-      if (res.ok) return this.fromTranscript(res.script);
-      log("warn", "analyze.supadata_failed", { media_id: this.reel.media_id, error: res.error, final: res.final });
-      errors.push(res.error);
-      temporary = !res.final; // a final answer may have cost credits: don't ask again
-    }
-    const why = errors.join("; ");
-    return temporary && !this.lastTry ? this.retryOrFail(failure("transient", why)) : this.withoutVideo(why);
+    if (this.settled) return this.withoutVideo(this.settled);
+    const reel = { media_id: this.reel.media_id, url: this.permalink!, caption: this.caption };
+    const video = await askDownloader(this.env, reel);
+    if (video?.ok) return this.fromVideo(video);
+    // Supadata costs credits: not for a run that was replaced meanwhile.
+    if (!(await this.write("analysis_status = 'fetching'"))) return;
+    const speech = await askSupadata(this.env, reel);
+    if (speech?.ok) return this.fromTranscript(speech.script);
+    return this.noFallback([video, speech].filter((m) => m !== null));
+  }
+
+  /** The last one asked decides: worth another try, or time to ask the creator. */
+  private async noFallback(misses: Miss[]) {
+    const why = ["no_media_url", ...misses.map((m) => m.error)].join("; ");
+    if (misses.at(-1)?.temporary && !this.lastTry) return this.retryOrFail(failure("transient", why));
+    this.settled = settledIn(why);
+    if (this.settled) await this.write("analysis_error = ?", why); // now, in case this worker dies
+    return this.withoutVideo(why);
   }
 
   /** Saved before it is analysed, so a retry finds it and doesn't pay for it again. */
@@ -179,23 +175,6 @@ class Run {
       .bind(script, this.reel.media_id, this.claim)
       .run();
     return this.fromScript(script);
-  }
-
-  private async downloaderFailed({ error, retryable }: { error: string; retryable: boolean }) {
-    const { media_id } = this.reel;
-    log("warn", "analyze.downloader_failed", { media_id, error, retryable });
-    const alert = isSetupError(error)
-      ? [
-          "downloader.misconfigured",
-          `The video downloader refused us (${error}): check DOWNLOADER_URL and DOWNLOADER_TOKEN (the same value as DOWNLOADER_TOKEN in the downloader's .env).`,
-        ]
-      : error === "login_required"
-        ? [
-            "downloader.login_required",
-            "The video downloader needs a fresh Instagram login: export the spare account's cookies to secrets/cookies.txt on the VPS.",
-          ]
-        : null;
-    if (alert) await notify(this.env, alert[0], alert[1], { media_id, error }, { level: "error", cooldownS: 24 * 60 * 60 });
   }
 
   /** The creator's file stays at Gemini until a try is final, so a retry can use it again. */
@@ -258,6 +237,7 @@ class Run {
     const { result, media } = await getMedia(this.env, token, this.reel.media_id);
     if (!media) return failure("transient", `instagram_${result.outcome}:${result.code ?? result.status}`);
     this.caption = media.caption ?? null;
+    this.captionRead = true;
     this.permalink = media.permalink ?? this.permalink;
     const m = mediaColumns(media);
     await this.write("permalink = COALESCE(?, permalink), caption = ?, thumbnail_url = COALESCE(?, thumbnail_url), posted_at = COALESCE(?, posted_at)", m.permalink, m.caption, m.thumbnail_url, m.posted_at);
@@ -285,8 +265,8 @@ class Run {
    */
   private async save(status: AnalysisStatus, analysis: ReelAnalysis | null, error: string | null): Promise<boolean> {
     const { media_id } = this.reel;
-    const now = Date.now();
     const script = this.newScript(analysis);
+    const captionGone = this.captionRead && !this.caption?.trim();
     const db = this.env.DB;
     const [saved] = await db.batch([
       db
@@ -294,7 +274,7 @@ class Run {
           `UPDATE reels SET analysis_status = ?, analysis = ?, analysis_error = ?, analysis_upload = NULL, analysis_next_at = NULL,
              analysis_updated_at = ? WHERE media_id = ? AND analysis_claim = ?`,
         )
-        .bind(status, analysis ? JSON.stringify(analysis) : null, error, now, media_id, this.claim),
+        .bind(status, analysis ? JSON.stringify(analysis) : null, error, Date.now(), media_id, this.claim),
       ...(script
         ? [
             db
@@ -302,7 +282,17 @@ class Run {
               .bind(script.text, script.source, media_id, this.claim),
           ]
         : []),
-      detectedCta(db, media_id, this.claim, analysis, now),
+      ...(captionGone
+        ? [
+            db
+              .prepare(
+                `UPDATE reels SET script = NULL, script_source = NULL
+                 WHERE media_id = ? AND analysis_claim = ? AND script_source IN ('caption', 'caption_only')`,
+              )
+              .bind(media_id, this.claim),
+          ]
+        : []),
+      detectedCta(db, { media_id, claim: this.claim }, analysis),
       db.prepare("UPDATE reels SET analysis_claim = NULL WHERE media_id = ? AND analysis_claim = ?").bind(media_id, this.claim),
     ]);
     return saved.meta.changes > 0;
@@ -321,15 +311,16 @@ class Run {
 
   async retryOrFail(f: Failure) {
     const { media_id, analysis_attempts } = this.reel;
-    log("warn", "analyze.try_failed", { media_id, attempt: analysis_attempts, error: f.error });
+    const error = this.settled ? `${this.settled}; ${f.error}` : f.error;
+    log("warn", "analyze.try_failed", { media_id, attempt: analysis_attempts, error });
     if (this.lastTry) {
       // The upload stays: a manual retry within 48 h can still use it.
-      if (!(await this.write("analysis_status = 'failed', analysis_error = ?, analysis_next_at = NULL, analysis_claim = NULL", f.error))) return;
-      await alertFailed(this.env, media_id, this.permalink ?? media_id, analysis_attempts, f.error);
+      if (!(await this.write("analysis_status = 'failed', analysis_error = ?, analysis_next_at = NULL, analysis_claim = NULL", error))) return;
+      await alertFailed(this.env, { media_id, permalink: this.permalink, analysis_attempts }, error);
       return;
     }
     const delay = RETRY_DELAYS_MS[analysis_attempts - 1];
-    const queued = await this.write("analysis_status = 'queued', analysis_error = ?, analysis_next_at = ?, analysis_claim = NULL", f.error, Date.now() + delay);
+    const queued = await this.write("analysis_status = 'queued', analysis_error = ?, analysis_next_at = ?, analysis_claim = NULL", error, Date.now() + delay);
     if (queued) await this.env.ANALYZE_Q.send({ media_id }, { contentType: "json", delaySeconds: delay / 1000 });
   }
 
@@ -340,6 +331,12 @@ class Run {
       .run();
     return meta.changes > 0;
   }
+}
+
+/** The part of analysis_error up to Supadata's final answer, if there was one. */
+function settledIn(error: string | null): string | null {
+  const end = error?.indexOf(FINAL) ?? -1;
+  return end < 0 ? null : error!.slice(0, end + FINAL.length);
 }
 
 /** Which scripts each kind may replace. Never one you wrote yourself. */
@@ -358,11 +355,6 @@ function watchedBefore({ analysis }: ReelRow): ReelAnalysis | null {
 function storedScript({ script, script_source }: ReelRow): string | null {
   const captionOnly = script_source === null || script_source === "caption" || script_source === "caption_only";
   return captionOnly ? null : script?.trim() || null;
-}
-
-function withCaption(script: string, caption: string | null): string {
-  const c = caption?.trim();
-  return c && !script.includes(c) ? `${script}\n\nCaption: ${c}` : script;
 }
 
 function parseUpload(json: string | null | undefined): GeminiFile | null {
@@ -384,7 +376,7 @@ export function mediaColumns(m: IgMedia) {
  * text, and gone when there is no such CTA. One the creator saved (edited,
  * manual) is never touched. Does nothing once the run has lost its claim.
  */
-function detectedCta(db: D1Database, mediaId: string, claim: string, analysis: ReelAnalysis | null, now: number): D1PreparedStatement {
+function detectedCta(db: D1Database, run: { media_id: string; claim: string }, analysis: ReelAnalysis | null): D1PreparedStatement {
   const cta = analysis?.cta;
   if (!cta?.found || cta.type !== "comment_for_dm") {
     return db
@@ -392,7 +384,7 @@ function detectedCta(db: D1Database, mediaId: string, claim: string, analysis: R
         `DELETE FROM ctas WHERE media_id = ? AND source = 'detected'
            AND EXISTS (SELECT 1 FROM reels WHERE media_id = ? AND analysis_claim = ?)`,
       )
-      .bind(mediaId, mediaId, claim);
+      .bind(run.media_id, run.media_id, run.claim);
   }
   const intent = cta.offer ? `People asking to get: ${cta.offer}` : "People asking for what the Reel offers";
   return db
@@ -404,15 +396,16 @@ function detectedCta(db: D1Database, mediaId: string, claim: string, analysis: R
          example_phrases = excluded.example_phrases, updated_at = excluded.updated_at
        WHERE ctas.source = 'detected'`,
     )
-    .bind(cta.offer || null, intent, JSON.stringify(cta.trigger_phrases), now, mediaId, claim);
+    .bind(cta.offer || null, intent, JSON.stringify(cta.trigger_phrases), Date.now(), run.media_id, run.claim);
 }
 
-function alertFailed(env: Env, mediaId: string, name: string, attempts: number, error: string) {
+function alertFailed(env: Env, reel: Pick<ReelRow, "media_id" | "permalink" | "analysis_attempts">, error: string) {
+  const { media_id, permalink, analysis_attempts } = reel;
   return notify(
     env,
     "analyze.failed",
-    `Analysing ${name} failed ${attempts} times (${error}). Try again with POST /admin/reels/${mediaId}/analyze.`,
-    { media_id: mediaId, error },
+    `Analysing ${permalink ?? media_id} failed ${analysis_attempts} times (${error}). Try again with POST /admin/reels/${media_id}/analyze.`,
+    { media_id, error },
   );
 }
 
@@ -422,14 +415,15 @@ export async function requeueStaleAnalyses(env: Env, now: number): Promise<numbe
   // A run that keeps killing its worker stops at the same number of tries.
   const { results: lost } = await env.DB.prepare(
     `UPDATE reels SET analysis_status = CASE WHEN analysis_attempts >= ? THEN 'failed' ELSE 'queued' END,
-       analysis_error = 'worker_lost', analysis_claim = NULL, analysis_next_at = ?, analysis_updated_at = ?
+       analysis_error = CASE WHEN analysis_error LIKE '%${FINAL}%' THEN analysis_error || '; worker_lost' ELSE 'worker_lost' END,
+       analysis_claim = NULL, analysis_next_at = ?, analysis_updated_at = ?
      WHERE analysis_status IN ('fetching', 'analyzing') AND analysis_updated_at < ?
      RETURNING media_id, permalink, analysis_status, analysis_attempts`,
   )
     .bind(MAX_ATTEMPTS, now - MESSAGE_LOST_AFTER_MS - 1, now, now - RUN_LOST_AFTER_MS)
     .all<Pick<ReelRow, "media_id" | "permalink" | "analysis_status" | "analysis_attempts">>();
   for (const r of lost) {
-    if (r.analysis_status === "failed") await alertFailed(env, r.media_id, r.permalink ?? r.media_id, r.analysis_attempts, "worker_lost");
+    if (r.analysis_status === "failed") await alertFailed(env, r, "worker_lost");
   }
   const { results } = await env.DB.prepare(
     `UPDATE reels SET analysis_next_at = ? WHERE media_id IN (

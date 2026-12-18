@@ -118,6 +118,20 @@ describe("discoverReels", () => {
     expect(await reelRow("r-2")).not.toBeNull();
   });
 
+  it("still finds new Reels when the comment queue is down, and reports the failure", async () => {
+    await env.TOKENS.put("ig_token", JSON.stringify({ access_token: "tok" }));
+    await env.DB.prepare(
+      `INSERT INTO comments (comment_id, media_id, user_id, text, commented_at, dm_status, updated_at)
+       VALUES ('c-late', 'r-old', 'u', 'link', ?, 'pending', 1)`,
+    )
+      .bind(Date.now() - 60_000)
+      .run();
+    fakeInstagram([reel("r-1")]);
+    const COMMENTS_Q = { sendBatch: async () => Promise.reject(new Error("comment queue down")) };
+    await expect(runCron(CRON_RECONCILE, { ...withKey().e, COMMENTS_Q } as unknown as Env)).rejects.toThrow("comment queue down");
+    expect(await reelRow("r-1")).not.toBeNull();
+  });
+
   it("holds overdue analyses while paused", async () => {
     await env.TOKENS.put("paused", "x");
     await env.DB.prepare(
