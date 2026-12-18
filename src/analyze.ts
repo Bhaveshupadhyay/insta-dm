@@ -101,6 +101,8 @@ export async function analyzeReel(env: Env, mediaId: string, now = Date.now()): 
 
 class Run {
   private caption: string | null;
+  /** Instagram told us the caption in this run, so an empty one really is empty. */
+  private captionRead = false;
   private permalink: string | null;
 
   constructor(
@@ -258,6 +260,7 @@ class Run {
     const { result, media } = await getMedia(this.env, token, this.reel.media_id);
     if (!media) return failure("transient", `instagram_${result.outcome}:${result.code ?? result.status}`);
     this.caption = media.caption ?? null;
+    this.captionRead = true;
     this.permalink = media.permalink ?? this.permalink;
     const m = mediaColumns(media);
     await this.write("permalink = COALESCE(?, permalink), caption = ?, thumbnail_url = COALESCE(?, thumbnail_url), posted_at = COALESCE(?, posted_at)", m.permalink, m.caption, m.thumbnail_url, m.posted_at);
@@ -287,6 +290,7 @@ class Run {
     const { media_id } = this.reel;
     const now = Date.now();
     const script = this.newScript(analysis);
+    const captionGone = this.captionRead && !this.caption?.trim();
     const db = this.env.DB;
     const [saved] = await db.batch([
       db
@@ -300,6 +304,16 @@ class Run {
             db
               .prepare(`UPDATE reels SET script = ?, script_source = ? WHERE media_id = ? AND analysis_claim = ? AND ${REPLACEABLE[script.source]}`)
               .bind(script.text, script.source, media_id, this.claim),
+          ]
+        : []),
+      ...(captionGone
+        ? [
+            db
+              .prepare(
+                `UPDATE reels SET script = NULL, script_source = NULL
+                 WHERE media_id = ? AND analysis_claim = ? AND script_source IN ('caption', 'caption_only')`,
+              )
+              .bind(media_id, this.claim),
           ]
         : []),
       detectedCta(db, media_id, this.claim, analysis, now),

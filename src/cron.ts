@@ -39,8 +39,12 @@ const REFRESH_WHEN_DAYS_LEFT = 15;
 export async function runCron(cron: string, env: Env, now = Date.now()) {
   switch (cron) {
     case CRON_RECONCILE:
-      await reconcile(env, now);
-      return reels(env, now);
+      try {
+        await reconcile(env, now);
+      } finally {
+        await reels(env, now); // a comment queue that is down must not hide new Reels
+      }
+      return;
     case CRON_SWEEP:
       return sweep(env, now);
     case CRON_DAILY:

@@ -336,6 +336,21 @@ describe("analyzeReel, results that belong together", () => {
     expect(await cta()).toBeNull();
   });
 
+  it("drops the caption script when the caption is gone", async () => {
+    await addQueued();
+    fakeWorld({ media: { media_url: undefined, caption: undefined } });
+    await analyzeReel(gem(), "r-1");
+    expect(await row()).toMatchObject({ analysis_status: "needs_input", script: null, script_source: null });
+  });
+
+  it("keeps the caption script when Instagram couldn't tell us the caption", async () => {
+    await addQueued();
+    await queueAnalysis(gem(), "r-1", Date.now(), { upload: { name: "files/u1", uri: "https://gem/files/u1", mime: "video/mp4" } });
+    fakeWorld({ media: new Response("{}", { status: 500 }), fileState: () => Response.json({ state: "FAILED" }) });
+    await analyzeReel(gem(), "r-1");
+    expect(await row()).toMatchObject({ analysis_status: "needs_input", script: "Caption: Notion tips", script_source: "caption" });
+  });
+
   it("uses your script when the video keeps failing", async () => {
     await addQueued("manual", "Voiceover: meri kahani");
     fakeWorld({ video: () => new Response("", { status: 403 }) });
