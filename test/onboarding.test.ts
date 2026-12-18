@@ -379,7 +379,7 @@ describe("the server's own account, connected again after a disconnect", () => {
     await env.DB.prepare("UPDATE accounts SET paused_at = NULL, paused_by = NULL, connected_at = 1").run();
     expect(await pauseAfterLogin()).toEqual({ by: null, paused: false });
     await env.DB.prepare("DELETE FROM accounts").run();
-    await env.DB.prepare("INSERT INTO audit_log (ig_user_id, actor, action, detail, at) VALUES (?, 'operator', 'resume', '1', 2)").bind(IG_ID).run();
+    await env.DB.prepare("INSERT INTO audit_log (ig_user_id, actor, action, detail, at) VALUES (?, 'operator', 'resume', ?, 2)").bind(IG_ID, '"creator"').run();
     expect(await pauseAfterLogin()).toEqual({ by: null, paused: false });
   });
 

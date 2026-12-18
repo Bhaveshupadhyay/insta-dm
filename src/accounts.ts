@@ -49,12 +49,14 @@ export async function ownSettings(env: Env): Promise<OwnSettings> {
  * SQL: who paused the server's own account, if it was disconnected while paused and
  * nobody resumed since; else NULL. It goes on answering comments without its accounts
  * row, so its last "disconnected" record holds the pause. The last one has the highest
- * id, given while its batch holds the account's lock. A resume names the record it ends
- * by its time, which an import keeps, so a late one can't end a newer pause. Binds IG_USER_ID.
+ * id, given while its batch holds the account's lock. Its detail is unique (recordDisconnect)
+ * and a resume repeats it, so a late resume can't end a newer pause. Binds IG_USER_ID.
  */
 const KEPT_PAUSE = `(SELECT CASE
-    WHEN EXISTS (SELECT 1 FROM audit_log r WHERE r.ig_user_id = d.ig_user_id AND r.action = 'resume' AND r.detail = CAST(d.at AS TEXT)) THEN NULL
-    ELSE REPLACE(d.detail, '"', '') END
+    WHEN d.detail IS NULL
+      OR EXISTS (SELECT 1 FROM audit_log r WHERE r.ig_user_id = d.ig_user_id AND r.action = 'resume' AND r.detail = d.detail) THEN NULL
+    WHEN d.detail LIKE '"operator%' THEN 'operator'
+    ELSE 'creator' END
   FROM audit_log d WHERE d.ig_user_id = ? AND d.action = 'disconnected' ORDER BY d.id DESC LIMIT 1)`;
 
 async function pauseKept(env: Env): Promise<boolean> {
@@ -66,7 +68,7 @@ async function pauseKept(env: Env): Promise<boolean> {
 export async function endKeptPause(env: Env): Promise<void> {
   await env.DB.prepare(
     `INSERT INTO audit_log (ig_user_id, actor, action, detail, at)
-     SELECT ig_user_id, 'operator', 'resume', CAST(at AS TEXT), CAST(? AS BIGINT) FROM audit_log
+     SELECT ig_user_id, 'operator', 'resume', detail, CAST(? AS BIGINT) FROM audit_log
      WHERE id = (SELECT MAX(id) FROM audit_log WHERE ig_user_id = ? AND action = 'disconnected')
        AND ${KEPT_PAUSE} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM accounts WHERE ig_user_id = ?)`,
   )
@@ -100,14 +102,14 @@ export function removeConnections(env: Env, connections: Connection[]): D1Prepar
   ];
 }
 
-/** The own account's Reels and comments stay; its pause goes into the record (KEPT_PAUSE). */
+/** The own account's Reels and comments stay; its pause goes into the record, as "<who>:<unique id>" (KEPT_PAUSE). */
 const recordDisconnect = (env: Env, c: Connection) =>
   env.DB.prepare(
     `INSERT INTO audit_log (ig_user_id, actor, action, detail, at)
      SELECT ig_user_id, 'creator', 'disconnected',
-       CASE WHEN paused_at IS NULL THEN NULL ELSE '"' || COALESCE(paused_by, 'creator') || '"' END, CAST(? AS BIGINT)
+       CASE WHEN paused_at IS NULL THEN NULL ELSE '"' || COALESCE(paused_by, 'creator') || ':' || CAST(? AS TEXT) || '"' END, CAST(? AS BIGINT)
      FROM accounts WHERE ${CONNECTION}`,
-  ).bind(Date.now(), ...connectionKey(c));
+  ).bind(crypto.randomUUID(), Date.now(), ...connectionKey(c));
 
 export function audit(env: Env, igUserId: string, actor: "creator" | "operator", action: string, detail?: unknown): D1PreparedStatement {
   return env.DB.prepare("INSERT INTO audit_log (ig_user_id, actor, action, detail, at) VALUES (?, ?, ?, ?, ?)").bind(

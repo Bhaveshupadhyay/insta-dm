@@ -142,7 +142,7 @@ docker compose run --rm --no-deps -T worker node dist/main.js kv-put ig_token < 
 rm -r ../d1-export ../ig_token.json
 ```
 
-Both are safe to repeat. The import keeps rows already in Postgres as they are; at cutover it runs with `--refresh`, which overwrites every row the Worker also has with the Worker's version (its settings, like a Reel you disabled, and its real sent/dry-run states win over the shadow run's). Rows only on the VPS are kept.
+Both are safe to repeat. The import keeps rows already in Postgres as they are; at cutover it runs with `--refresh`, which overwrites every row the Worker also has with the Worker's version (its settings, like a Reel you disabled, and its real sent/dry-run states win over the shadow run's). `--refresh` also removes connected accounts, their Reels and their data that the Worker no longer has, so what a creator deleted there doesn't stay on the VPS, and replaces `audit_log` with the Worker's. Other rows only on the VPS are kept.
 
 ## 6. Shadow run (3 days)
 
@@ -187,7 +187,7 @@ Only one side may post at any moment. So both sides stop processing first, the V
      "SELECT comment_id, dm_status, reply_status FROM comments WHERE dm_status = 'sending' OR reply_status = 'posting'"
    ```
    A row here was cut off mid-send (it may or may not have gone out); look at it on Instagram and settle it with the admin API before going on.
-4. **Final import with `--refresh`:** export D1 and the token as in step 5, then run `scripts/import-d1.mjs --refresh /import` (the token command there uses a one-off container, so the worker stays stopped). Every row the Worker has now carries the Worker's settings and real sent states. Then give the replies the Worker had queued (their messages stay in its paused queue) a job on the VPS:
+4. **Final import with `--refresh`:** export D1 and the token as in step 5, then run `scripts/import-d1.mjs --refresh /import` (the token command there uses a one-off container, so the worker stays stopped). Every row the Worker has now carries the Worker's settings and real sent states, and what creators deleted on the Worker since the first import is gone here too. The Worker also decides whether the server's own account is paused: a pause or resume made on the VPS before this import doesn't count, so make it again afterwards. **Never run `--refresh` once the VPS has started (step 6):** it would remove creators who connected there. Then give the replies the Worker had queued (their messages stay in its paused queue) a job on the VPS:
    ```bash
    docker compose run --rm --no-deps -T worker node dist/main.js requeue-replies
    ```

@@ -410,7 +410,6 @@ describe("a disconnect, when something else happens at the same time", () => {
 
   it("the operator's resume ends only the pause it was for, however late it is stored", async () => {
     await disconnectOwn(racing(pausedBy("creator")));
-    await env.DB.prepare("UPDATE audit_log SET at = 1000").run();
     await resume(env);
     const late = await env.DB.prepare("SELECT detail FROM audit_log WHERE action = 'resume'").first("detail");
     await env.DB.prepare("DELETE FROM audit_log WHERE action = 'resume'").run();
@@ -418,6 +417,7 @@ describe("a disconnect, when something else happens at the same time", () => {
     await addAccount(OWN);
     await disconnectOwn(racing(pausedBy("creator")));
     await env.DB.prepare("INSERT INTO audit_log (ig_user_id, actor, action, detail, at) VALUES (?, 'operator', 'resume', ?, ?)").bind(OWN, late, Date.now()).run();
+    await env.DB.prepare("UPDATE audit_log SET at = 1000").run(); // both disconnects in the same millisecond
     expect((await ownSettings(env)).paused).toBe(true);
     await resume(env);
     expect((await ownSettings(env)).paused).toBe(false);
