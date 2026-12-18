@@ -371,8 +371,10 @@ describe("connected creators' Reels", () => {
 });
 
 describe("a pause made while the server's own account is being removed", () => {
-  it("is kept, also when it comes after the last check", async () => {
+  /** Disconnects; the pause comes right before the rows are deleted. `put` stands in for storing the kill switch. */
+  async function pausedMeanwhile(put: (key: string, value: string) => Promise<void>) {
     stubFetch(() => Response.json({ success: true }));
+    await env.DB.prepare("UPDATE reels SET dm_template = 'Here: https://x.example' WHERE media_id = 'own-reel'").run();
     const DB = {
       prepare: (sql: string) => env.DB.prepare(sql),
       batch: async (statements: D1PreparedStatement[]) => {
@@ -380,9 +382,32 @@ describe("a pause made while the server's own account is being removed", () => {
         return env.DB.batch(statements);
       },
     } as unknown as D1Database;
-    await call("POST", "/account/disconnect", { as: OWN }, { ...env, DB });
+    const TOKENS = { get: (key: string) => env.TOKENS.get(key), put } as unknown as KVNamespace;
+    return call("POST", "/account/disconnect", { as: OWN }, { ...env, DB, TOKENS });
+  }
+
+  it("stops senders before, while and after the kill switch takes it over", async () => {
+    const held: unknown[] = [];
+    const send = async (id: string) => {
+      await consume(comment({ comment_id: id, user_id: id }));
+      const row = (await commentRow(id))!;
+      held.push([row.dm_status, row.last_error]);
+    };
+    await pausedMeanwhile(async (key, value) => {
+      await send("c1");
+      await env.TOKENS.put(key, value);
+    });
+    await send("c2");
+    expect(held).toEqual([["pending", "paused_by_creator"], ["pending", "paused"]]);
     expect(await getAccount(env, OWN)).toBeNull();
     expect(await env.TOKENS.get(PAUSED_KEY)).toContain("disconnected_while_paused");
+  });
+
+  it("stays on the account when the kill switch can't be stored", async () => {
+    await pausedMeanwhile(() => Promise.reject(new Error("KV down"))).catch(() => null);
+    expect(await getAccount(env, OWN)).toMatchObject({ paused_at: 5 });
+    await consume(comment());
+    expect(await commentRow("c1")).toMatchObject({ dm_status: "pending", last_error: "paused_by_creator" });
   });
 });
 
