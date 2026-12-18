@@ -27,7 +27,7 @@
  * configuration) never expires. It stops working if they remove the app from their
  * portfolio; then they connect again.
  */
-import { audit, deleteAccountData, isOwnAccount } from "./accounts";
+import { audit, deleteAccountData, isOwnAccount, keepPauseMeanwhile } from "./accounts";
 import { notify } from "./alerts";
 import { importReels } from "./discover";
 import { PAUSED_KEY } from "./instagram";
@@ -441,13 +441,17 @@ async function removeAccounts(env: Env, accounts: AccountRow[]): Promise<void> {
 /**
  * The server's own account goes on answering comments without its accounts row. If
  * it is paused, the row is still there: the kill switch takes over the pause before
- * the row goes, so a sender sees one or the other at any moment.
+ * the row goes, so a sender sees one or the other at any moment. Until every sender
+ * sees the kill switch, a note in the database holds the pause (ownSettings).
  */
 async function removePausedOwn(env: Env, own: AccountRow): Promise<void> {
   // Gone, or a new connection made meanwhile.
   if ((await getAccount(env, own.ig_user_id))?.connected_at !== own.connected_at) return;
   await keepPaused(env);
-  await env.DB.prepare("DELETE FROM accounts WHERE ig_user_id = ? AND connected_at = ?").bind(own.ig_user_id, own.connected_at).run();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM accounts WHERE ig_user_id = ? AND connected_at = ?").bind(own.ig_user_id, own.connected_at),
+    keepPauseMeanwhile(env),
+  ]);
 }
 
 async function keepPaused(env: Env): Promise<void> {

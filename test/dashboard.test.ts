@@ -398,9 +398,18 @@ describe("a pause made while the server's own account is being removed", () => {
       await env.TOKENS.put(key, value);
     });
     await send("c2");
-    expect(held).toEqual([["pending", "paused_by_creator"], ["pending", "paused"]]);
+    await env.DB.prepare("UPDATE audit_log SET at = at - 600000").run();
+    await send("c3"); // by now every sender sees the kill switch
+    expect(held).toEqual([["pending", "paused_by_creator"], ["pending", "paused_by_creator"], ["pending", "paused"]]);
     expect(await getAccount(env, OWN)).toBeNull();
     expect(await env.TOKENS.get(PAUSED_KEY)).toContain("disconnected_while_paused");
+  });
+
+  it("holds where the key-value store still says there is no kill switch", async () => {
+    await pausedMeanwhile((key, value) => env.TOKENS.put(key, value));
+    const stale = { get: async (key: string) => (key === PAUSED_KEY ? null : env.TOKENS.get(key)) } as unknown as KVNamespace;
+    await consume(comment(), { ...gemEnv(), TOKENS: stale });
+    expect(await commentRow("c1")).toMatchObject({ dm_status: "pending", last_error: "paused_by_creator" });
   });
 
   it("stays on the account when the kill switch can't be stored", async () => {

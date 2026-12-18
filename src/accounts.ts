@@ -39,7 +39,23 @@ export async function ownSettings(env: Env): Promise<OwnSettings> {
   const row = await env.DB.prepare("SELECT paused_at, dm_per_hour, voice FROM accounts WHERE ig_user_id = ?")
     .bind(env.IG_USER_ID)
     .first<{ paused_at: number | null; dm_per_hour: number | null; voice: string | null }>();
-  return { paused: row?.paused_at != null, dmPerHour: row?.dm_per_hour ?? null, voice: parseVoice(row?.voice) };
+  if (!row) return { paused: await pauseKept(env), dmPerHour: null, voice: null };
+  return { paused: row.paused_at !== null, dmPerHour: row.dm_per_hour, voice: parseVoice(row.voice) };
+}
+
+/** Cloudflare KV can go on saying for a minute or so that a key just stored isn't there. */
+const KV_CATCHES_UP_MS = 5 * 60_000;
+const PAUSE_KEPT = "pause_kept";
+
+/** Goes in one batch with the deletion of the server's own account while it is paused, after the kill switch is stored. */
+export const keepPauseMeanwhile = (env: Env) => audit(env, env.IG_USER_ID, "creator", PAUSE_KEPT);
+
+/** Whether the own account was removed while paused, so recently that a sender may not see the kill switch yet. */
+async function pauseKept(env: Env): Promise<boolean> {
+  const row = await env.DB.prepare("SELECT id FROM audit_log WHERE ig_user_id = ? AND at > ? AND action = ? LIMIT 1")
+    .bind(env.IG_USER_ID, Date.now() - KV_CATCHES_UP_MS, PAUSE_KEPT)
+    .first();
+  return row !== null;
 }
 
 export function audit(env: Env, igUserId: string, actor: "creator" | "operator", action: string, detail?: unknown): D1PreparedStatement {
