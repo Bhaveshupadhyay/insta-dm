@@ -3,24 +3,28 @@
  * that aren't in the `reels` table yet, add them, and queue their analysis
  * (src/analyze.ts).
  *
- * Instagram sends no webhook for a new post, so this is the only way to learn
- * about one. A new Reel is added with:
+ * Instagram sends no webhook for a new post. The first comment on one does
+ * reach the webhook, so a Reel we don't know is looked up then (ensureReel);
+ * the timed runs find Reels nobody has commented on yet, and missed webhooks.
+ * A new Reel is added with:
  *   - public replies on (public_reply_rate 1);
  *   - no DM (empty dm_template): nobody is DM'd until you set a link with
  *     POST /admin/reels {media_id, keywords, dm_template};
  *   - its caption as the script, until the analysis writes the real one.
  *
- * The hourly sweep picks up comments made before the Reel was known (the
- * webhook drops comments on Reels it doesn't know).
+ * The hourly sweep picks up comments whose webhook never arrived.
  */
 import { notify } from "./alerts";
 import { captionScript } from "./analysis";
 import { mediaColumns, queueAnalysis } from "./analyze";
 import { EXPIRE_AFTER_MS } from "./consumer";
-import { listRecentMedia, parseIgTime, type IgMedia } from "./instagram";
+import { getMedia, getTokenRecord, listRecentMedia, parseIgTime, PAUSED_KEY, type IgMedia } from "./instagram";
 import { log } from "./log";
 import type { Env, ReelRow } from "./types";
 import { resetReelCache } from "./webhook";
+
+/** How long a post that isn't a new Reel (a photo, an old Reel) isn't looked up again. */
+const NOT_A_REEL_TTL_S = 24 * 60 * 60;
 
 export interface DiscoverResult {
   added: string[];
@@ -31,6 +35,8 @@ export interface DiscoverResult {
 export function isReel(m: IgMedia): boolean {
   return m.media_product_type === "REELS" || (m.media_product_type === undefined && m.media_type === "VIDEO");
 }
+
+const isNewReel = (m: IgMedia, now: number) => isReel(m) && (parseIgTime(m.timestamp) ?? now) > now - EXPIRE_AFTER_MS;
 
 /** First line of the caption, for the title. */
 export function titleFrom(caption: string | undefined): string | null {
@@ -46,7 +52,7 @@ export async function discoverReels(env: Env, token: string, now: number): Promi
     return out;
   }
 
-  const reels = media.filter((m) => isReel(m) && (parseIgTime(m.timestamp) ?? now) > now - EXPIRE_AFTER_MS);
+  const reels = media.filter((m) => isNewReel(m, now));
   if (reels.length === 0) return out;
 
   const { results } = await env.DB.prepare(
@@ -65,6 +71,33 @@ export async function discoverReels(env: Env, token: string, now: number): Promi
   return out;
 }
 
+/**
+ * A comment arrived on a post the webhook didn't know: add the post if it is a
+ * new Reel. "ignore": it isn't one, or nothing may be sent now (the timed runs
+ * find it later). "retry": Instagram couldn't tell.
+ */
+export async function ensureReel(env: Env, mediaId: string, now: number): Promise<"known" | "ignore" | "retry"> {
+  if (await env.DB.prepare("SELECT 1 AS x FROM reels WHERE media_id = ?").bind(mediaId).first()) return "known";
+  const notReelKey = `not_a_reel:${mediaId}`;
+  if ((await env.TOKENS.get(PAUSED_KEY)) || (await env.TOKENS.get(notReelKey))) return "ignore";
+  const token = (await getTokenRecord(env))?.access_token;
+  if (!token) return "ignore";
+
+  const { result, media } = await getMedia(env, token, mediaId);
+  if (!media && result.outcome !== "permanent") {
+    log("warn", "discover.lookup_failed", { media_id: mediaId, outcome: result.outcome, status: result.status, code: result.code });
+    return "retry";
+  }
+  if (!media || !isNewReel(media, now)) {
+    await env.TOKENS.put(notReelKey, "1", { expirationTtl: NOT_A_REEL_TTL_S });
+    return "ignore";
+  }
+  await addReel(env, media, now);
+  if (env.GEMINI_API_KEY) await queueAnalysis(env, mediaId, now, { onlyNew: true });
+  log("info", "discover.from_comment", { media_id: mediaId });
+  return "known";
+}
+
 /** False when another run added it first. */
 async function addReel(env: Env, m: IgMedia, now: number): Promise<boolean> {
   const c = mediaColumns(m);
@@ -77,7 +110,7 @@ async function addReel(env: Env, m: IgMedia, now: number): Promise<boolean> {
     .bind(m.id, titleFrom(m.caption), captionScript(m.caption), now, c.permalink, c.caption, c.thumbnail_url, c.posted_at)
     .run();
   if (!meta.changes) return false;
-  resetReelCache(); // before anything can fail: the webhook drops comments on Reels it doesn't know
+  resetReelCache(); // before anything can fail: the webhook should know the Reel from now on
   await notify(
     env,
     "discover.reel_added",

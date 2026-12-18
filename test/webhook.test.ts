@@ -95,13 +95,27 @@ describe("POST /webhook", () => {
     expect(sent).toEqual([]);
   });
 
-  it("queues only other people's comments on tracked Reels", async () => {
+  it("queues other people's comments, not our own", async () => {
     const { q, sent } = fakeQueue();
     const body = JSON.stringify(payload);
     const res = await handleEvent(post(body, await sign(body)), { ...env, COMMENTS_Q: q } as Env);
     expect(res.status).toBe(200);
-    // c-1003 is our own reply, c-1004 is on a Reel we don't track
-    expect(sent.map((m) => m.comment_id)).toEqual(["c-1001", "c-1002"]);
+    // c-1003 is our own reply; c-1004 is on a post we don't know, for the consumer to look up
+    expect(sent.map((m) => [m.comment_id, m.unknown_reel])).toEqual([["c-1001", undefined], ["c-1002", undefined], ["c-1004", true]]);
+  });
+
+  it("marks a comment on an unknown Reel of ours, and drops one on a Reel that is off or another account's", async () => {
+    await addReel("r-off", 0);
+    resetReelCache();
+    const { q, sent } = fakeQueue();
+    const entry = (id: string, ...media: string[]) => ({
+      id,
+      time: 1,
+      changes: media.map((m) => ({ field: "comments", value: { id: `c-${m}`, text: "hi", from: { id: "1111" }, media: { id: m } } })),
+    });
+    const body = JSON.stringify({ object: "instagram", entry: [entry(env.IG_USER_ID, "reel-1", "r-off", "r-new"), entry("999", "r-theirs")] });
+    await handleEvent(post(body, await sign(body)), { ...env, COMMENTS_Q: q } as Env);
+    expect(sent.map((m) => [m.media_id, m.unknown_reel])).toEqual([["reel-1", undefined], ["r-new", true]]);
   });
 
   it("returns 200 on signed but unparseable JSON", async () => {

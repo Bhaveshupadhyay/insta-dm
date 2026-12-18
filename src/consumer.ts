@@ -10,6 +10,7 @@ import {
   setLabel,
 } from "./db";
 import { decide } from "./decisions";
+import { ensureReel } from "./discover";
 import { getAccessToken, PAUSED_KEY, sendPrivateReply, type IgResult } from "./instagram";
 import { log } from "./log";
 import { maybeQueueLike } from "./likes";
@@ -22,6 +23,9 @@ export const EXPIRE_AFTER_MS = 6.5 * 24 * 60 * 60 * 1000;
 
 const CLAIM_RETRY_DELAY_S = 30;
 const PAUSED_RETRY_DELAY_S = 900;
+const LOOKUP_RETRY_DELAY_S = 60;
+/** Then the comment is dropped, not dead-lettered: discovery and the sweep find both later. */
+const LOOKUP_MAX_ATTEMPTS = 4;
 /** Repeated alerts of one kind (rate limits, API failures) reach Slack/Telegram at most once per this. */
 const ALERT_COOLDOWN_S = 30 * 60;
 
@@ -99,10 +103,29 @@ async function holdForDecisions(p: Prepared, env: Env) {
   p.msg.retry({ delaySeconds: p.retryIn });
 }
 
+/** Is the post a Reel we handle, added just now if needed? If not, the message is acked or retried. */
+async function reelFound(msg: Message<CommentMessage>, env: Env, now: number): Promise<boolean> {
+  const c = msg.body;
+  let found: Awaited<ReturnType<typeof ensureReel>>;
+  try {
+    found = await ensureReel(env, c.media_id, now);
+  } catch (err) {
+    log("error", "consumer.lookup_failed", { comment_id: c.comment_id, media_id: c.media_id, error: String(err) });
+    found = "retry";
+  }
+  if (found === "known") return true;
+  if (found === "retry" && msg.attempts < LOOKUP_MAX_ATTEMPTS) msg.retry({ delaySeconds: LOOKUP_RETRY_DELAY_S });
+  else msg.ack();
+  return false;
+}
+
 /** Pass 1. Returns null when the message is already acked or retried. */
 async function prepare(msg: Message<CommentMessage>, env: Env): Promise<Prepared | null> {
   const c = msg.body;
   const now = Date.now();
+
+  // Before anything is stored: comments on photos and old posts leave no row.
+  if (c.unknown_reel && !(await reelFound(msg, env, now))) return null;
 
   // Claim. If the claim itself fails, nothing is recorded yet: retry.
   let claim: Awaited<ReturnType<typeof claimComment>>;

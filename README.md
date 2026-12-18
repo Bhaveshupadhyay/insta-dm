@@ -20,7 +20,7 @@ The full design is in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
 ## What Phase 1 does
 
 - `GET /webhook` answers Meta's subscription check (`hub.verify_token`).
-- `POST /webhook` checks `X-Hub-Signature-256` (HMAC-SHA256 with the app secret, constant-time compare), drops your own comments and comments on Reels not in the `reels` table, queues the rest to `comments-in` in one `sendBatch`, and returns 200. It never calls Instagram or Gemini.
+- `POST /webhook` checks `X-Hub-Signature-256` (HMAC-SHA256 with the app secret, constant-time compare), drops your own comments and comments on Reels you turned off, queues the rest to `comments-in` in one `sendBatch`, and returns 200. It never calls Instagram or Gemini.
 - The `comments-in` consumer **claims** each comment with `INSERT … ON CONFLICT DO NOTHING`, so a comment delivered twice is stored once and the second copy is dropped. Comments on disabled Reels become `skipped`, comments older than 6.5 days become `expired`, and the rest wait as `pending` for the DM path in Phase 2.
 - Nothing is sent to Instagram yet. `DRY_RUN` stays `true`.
 
@@ -143,7 +143,7 @@ Without `fb_token` comments are still judged, but marked `skipped`. A token Meta
 
 ## New Reels and their analysis
 
-Instagram sends no webhook for a new post, so the 15-minute cron and the hourly sweep look for them ([src/discover.ts](src/discover.ts)):
+Instagram sends no webhook for a new post. The first comment on a Reel we don't know makes the comments consumer look it up and add it at once; photos, old posts and other accounts' posts are ignored. The 15-minute cron and the hourly sweep find the Reels nobody has commented on yet ([src/discover.ts](src/discover.ts)):
 
 1. Any Reel from the last 6.5 days that isn't in `reels` yet is added with **public replies on, no DMs** (no link is known yet) and the caption as its script. You get an alert. To DM a link on it, set it: `POST /admin/reels {"media_id": "...", "keywords": [...], "dm_template": "..."}`.
 2. Its analysis goes on the `analyze-reel` queue ([src/analyze.ts](src/analyze.ts)). Gemini (`GEMINI_VIDEO_MODEL`) watches the video and answers with JSON ([src/analysis.ts](src/analysis.ts)): voiceover, on-screen text, summary, story, lesson, topics, language, and the **call to action** it found. The script for public replies is built from it.
