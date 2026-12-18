@@ -1,13 +1,12 @@
 /** scripts/import-d1.mjs on the test database. Runs only in the Node suite. */
-import { execFile } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ownSettings } from "../../src/accounts";
 import { addReel } from "../helpers";
 import { env, pool } from "./cloudflare-test";
+import { runScript } from "./script";
 
 type Rows = Record<string, unknown>[];
 type Export = Record<"reels" | "comments" | "dm_recipients" | "threads" | "dead_letters" | "accounts" | "ctas" | "audit_log", Rows>;
@@ -31,13 +30,7 @@ async function importD1(tables: Partial<Export>, ...args: string[]) {
   return run(...args);
 }
 
-function run(...args: string[]) {
-  const url = new URL(process.env.TEST_PG_ADMIN_URL!);
-  url.pathname = "/insta_test";
-  url.username = "insta_migrator";
-  url.password = process.env.TEST_MIGRATOR_PASSWORD ?? "devmig";
-  return promisify(execFile)(process.execPath, ["scripts/import-d1.mjs", ...args, dir], { env: { ...process.env, MIGRATOR_DATABASE_URL: url.toString() } });
-}
+const run = (...args: string[]) => runScript("import-d1.mjs", ...args, dir);
 
 const ids = async (sql: string) => (await pool.query({ text: sql, rowMode: "array" })).rows.flat();
 
