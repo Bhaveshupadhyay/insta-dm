@@ -72,7 +72,10 @@ try {
       [table],
     );
     const types = new Map(cols.map((c) => [c.column_name, c.data_type]));
-    if (LOG_KEYS[table]) types.delete("id");
+    if (LOG_KEYS[table]) {
+      rows.sort((a, b) => a.id - b.id); // the new ids keep the order
+      types.delete("id");
+    }
     let inserted = 0;
     for (const row of rows) {
       const keys = Object.keys(row).filter((k) => types.has(k));

@@ -48,10 +48,11 @@ export async function ownSettings(env: Env): Promise<OwnSettings> {
 /**
  * SQL: who paused the server's own account, if it was disconnected while paused and
  * nobody resumed since; else NULL. It goes on answering comments without its accounts
- * row, so its "disconnected" record holds the pause. Binds IG_USER_ID.
+ * row, so its "disconnected" record holds the pause. The newest record has the highest
+ * id, given while its batch holds the account's lock; "at" is from before. Binds IG_USER_ID.
  */
 const KEPT_PAUSE = `(SELECT REPLACE(detail, '"', '') FROM audit_log
-  WHERE ig_user_id = ? AND action IN ('disconnected', 'resume') ORDER BY at DESC, id DESC LIMIT 1)`;
+  WHERE ig_user_id = ? AND action IN ('disconnected', 'resume') ORDER BY id DESC LIMIT 1)`;
 
 async function pauseKept(env: Env): Promise<boolean> {
   const by = await env.DB.prepare(`SELECT ${KEPT_PAUSE} AS paused_by`).bind(env.IG_USER_ID).first<string | null>("paused_by");

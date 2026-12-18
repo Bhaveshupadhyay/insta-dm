@@ -372,28 +372,22 @@ describe("connected creators' Reels", () => {
   });
 });
 
-describe("a disconnect, when something else happens just before the deletion", () => {
-  const sql = (text: string, ...values: unknown[]) => env.DB.prepare(text).bind(...values).run();
+describe("a disconnect, when something else happens at the same time", () => {
+  beforeEach(() => void stubFetch(() => Response.json({ success: true })));
 
-  /** Disconnects; `meanwhile` runs after the connection was read and before it is deleted. */
-  async function disconnectAfter(as: string, meanwhile: () => Promise<unknown>) {
-    stubFetch(() => Response.json({ success: true }));
-    const DB = {
-      prepare: (text: string) => env.DB.prepare(text),
-      batch: async (statements: D1PreparedStatement[]) => {
-        await meanwhile();
-        return env.DB.batch(statements);
-      },
-    } as unknown as D1Database;
-    return call("POST", "/account/disconnect", { as }, { ...env, DB });
-  }
-  const pause = (by: string) => () => sql("UPDATE accounts SET paused_at = 5, paused_by = ? WHERE ig_user_id = ?", by, OWN);
+  /** `meanwhile` runs between what a request reads and the batch it then writes. */
+  const racing = (meanwhile: () => Promise<unknown>): Env => {
+    const batch = (statements: D1PreparedStatement[]) => meanwhile().then(() => env.DB.batch(statements));
+    return { ...env, DB: { prepare: env.DB.prepare.bind(env.DB), batch } as unknown as D1Database };
+  };
+  const disconnectOwn = (e: Env) => call("POST", "/account/disconnect", { as: OWN }, e);
+  const pausedBy = (by: unknown) => () => env.DB.prepare("UPDATE accounts SET paused_at = 5, paused_by = ? WHERE ig_user_id = ?").bind(by, OWN).run();
 
   it.each(["creator", "operator"])("keeps a pause by the %s on the server's own account until the operator resumes", async (by) => {
-    await sql("UPDATE reels SET dm_template = 'Here: https://x.example' WHERE media_id = 'own-reel'");
-    await disconnectAfter(OWN, pause(by));
+    await env.DB.prepare("UPDATE reels SET dm_template = 'Here: https://x.example' WHERE media_id = 'own-reel'").run();
+    await disconnectOwn(racing(pausedBy(by)));
     expect(await getAccount(env, OWN)).toBeNull();
-    await sql("UPDATE audit_log SET at = at - 864000000"); // however long ago
+    await env.DB.prepare("UPDATE audit_log SET at = at - 864000000").run(); // however long ago
     await consume(comment());
     expect(await commentRow("c1")).toMatchObject({ dm_status: "pending", last_error: "paused_by_creator" });
     expect((await buildSummary(env, Date.now())).paused).toBe("disconnected_while_paused");
@@ -404,17 +398,42 @@ describe("a disconnect, when something else happens just before the deletion", (
     expect((await commentRow("c1"))!.dm_status).toBe("dry_run");
   });
 
+  it("keeps a pause that followed a resume while the disconnect waited", async () => {
+    await disconnectOwn(
+      racing(async () => {
+        for (const path of ["/api/pause", "/api/resume", "/api/pause"]) await ok("POST", path, { as: OWN });
+        await env.DB.prepare("UPDATE audit_log SET at = at + 1000").run(); // later than the disconnect began
+      }),
+    );
+    expect(await ownSettings(env)).toMatchObject({ connected: false, paused: true });
+  });
+
+  it("a resume that comes too late fails and doesn't end the pause", async () => {
+    await pausedBy("creator")();
+    const res = await call("POST", "/api/resume", { as: OWN }, racing(() => disconnectOwn(env)));
+    expect(res.status).toBe(409);
+    expect(await ownSettings(env)).toMatchObject({ connected: false, paused: true });
+  });
+
+  it("a creator's resume just after the operator paused fails and isn't recorded", async () => {
+    await pausedBy("creator")();
+    expect((await call("POST", "/api/resume", { as: OWN }, racing(pausedBy("operator")))).status).toBe(409);
+    expect(await getAccount(env, OWN)).toMatchObject({ paused_by: "operator" });
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM audit_log").first("n")).toBe(0);
+  });
+
   it("goes on answering when it wasn't paused, also after an earlier pause", async () => {
-    await disconnectAfter(OWN, pause("creator"));
+    await disconnectOwn(racing(pausedBy("creator")));
     await addAccount(OWN);
-    await disconnectAfter(OWN, async () => undefined);
+    await disconnectOwn(env);
     expect((await ownSettings(env)).paused).toBe(false);
   });
 
-  it.each([A, OWN])("leaves a new connection of the account and its data alone (%s)", async (id) => {
+  it.each([A, OWN])("leaves a new connection of the account and its data alone (%s)", async (as) => {
     await addComment("c-a", "reel-a");
-    await disconnectAfter(id, () => sql("UPDATE accounts SET connected_at = 2000 WHERE ig_user_id = ?", id));
-    expect(await getAccount(env, id)).toMatchObject({ connected_at: 2000 });
+    const reconnect = () => env.DB.prepare("UPDATE accounts SET connected_at = 2000 WHERE ig_user_id = ?").bind(as).run();
+    await call("POST", "/account/disconnect", { as }, racing(reconnect));
+    expect(await getAccount(env, as)).toMatchObject({ connected_at: 2000 });
     expect(await reel("reel-a")).not.toBeNull();
     expect(await commentRow("c-a")).not.toBeNull();
     expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM audit_log").first("n")).toBe(0);

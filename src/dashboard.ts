@@ -259,10 +259,16 @@ async function writePause(env: Env, id: string, by: "creator" | "operator" | nul
   const now = Date.now();
   // The creator's own change must not undo an operator's pause made a moment ago.
   const guard = actor === "creator" ? " AND (paused_at IS NULL OR paused_by = 'creator')" : "";
-  await env.DB.batch([
-    env.DB.prepare(`UPDATE accounts SET paused_at = ?, paused_by = ?, updated_at = ? WHERE ig_user_id = ?${guard}`).bind(by ? now : null, by, now, id),
-    audit(env, id, actor, by ? "pause" : "resume"),
+  const at = by ? now : null;
+  const [updated] = await env.DB.batch([
+    env.DB.prepare(`UPDATE accounts SET paused_at = ?, paused_by = ?, updated_at = ? WHERE ig_user_id = ?${guard}`).bind(at, by, now, id),
+    // Only what took effect: a record of a resume ends the pause of a disconnected account (KEPT_PAUSE).
+    env.DB.prepare(
+      `INSERT INTO audit_log (ig_user_id, actor, action, at)
+       SELECT ig_user_id, CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS BIGINT) FROM accounts WHERE ig_user_id = ? AND COALESCE(paused_at, 0) = ?`,
+    ).bind(actor, by ? "pause" : "resume", now, id, at ?? 0),
   ]);
+  if (!updated.meta.changes) throw new HttpError(409, "The account changed in the meantime. Please reload the page and try again.");
   log("info", by ? "dashboard.paused" : "dashboard.resumed", { ig_user_id: id, actor });
 }
 
