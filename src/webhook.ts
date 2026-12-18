@@ -1,22 +1,23 @@
-import { enabledReelIds } from "./db";
 import { log } from "./log";
 import type { CommentMessage, Env, IgWebhookPayload } from "./types";
 
 const SEND_BATCH_MAX = 100; // Cloudflare Queues limit per sendBatch()
 const REEL_CACHE_MS = 60_000;
 
-let reelCache: { ids: Set<string>; at: number } | null = null;
+/** Every Reel in the table, and whether its automation is on. */
+let reelCache: { enabled: Map<string, boolean>; at: number } | null = null;
 
 /** Test hook: forget the cached Reel list. */
 export function resetReelCache() {
   reelCache = null;
 }
 
-async function activeReels(env: Env, now: number): Promise<Set<string>> {
+async function knownReels(env: Env, now: number): Promise<Map<string, boolean>> {
   if (!reelCache || now - reelCache.at > REEL_CACHE_MS) {
-    reelCache = { ids: new Set(await enabledReelIds(env.DB)), at: now };
+    const { results } = await env.DB.prepare("SELECT media_id, enabled FROM reels").all<{ media_id: string; enabled: number }>();
+    reelCache = { enabled: new Map(results.map((r) => [r.media_id, Boolean(r.enabled)])), at: now };
   }
-  return reelCache.ids;
+  return reelCache.enabled;
 }
 
 /** GET /webhook: Meta's subscription check. */
@@ -33,6 +34,10 @@ export function handleVerify(url: URL, env: Env): Response {
 /**
  * POST /webhook: verify the signature, queue the comments, return 200.
  * Never calls Instagram or Gemini.
+ *
+ * A comment on a post we don't know is often the first sign of a new Reel
+ * (Instagram sends no webhook for a post): it is queued too, marked, and the
+ * consumer looks the post up.
  */
 export async function handleEvent(request: Request, env: Env): Promise<Response> {
   const raw = await request.arrayBuffer();
@@ -56,10 +61,18 @@ export async function handleEvent(request: Request, env: Env): Promise<Response>
   const ownId = env.IG_USER_ID;
   const notOwn = comments.filter((c) => c.user_id !== ownId);
 
-  let toQueue: CommentMessage[] = [];
+  const toQueue: CommentMessage[] = [];
+  let unknownReel = 0;
   if (notOwn.length > 0) {
-    const reels = await activeReels(env, now);
-    toQueue = notOwn.filter((c) => reels.has(c.media_id));
+    const reels = await knownReels(env, now);
+    // Accounts connected through onboarding send their comments here too. Only
+    // our own posts may be looked up, with our own token.
+    const ours = new Set(extractComments({ entry: payload.entry?.filter((e) => e.id === ownId) }, now).map((c) => c.comment_id));
+    for (const c of notOwn) {
+      const enabled = reels.get(c.media_id);
+      if (enabled) toQueue.push(c);
+      else if (enabled === undefined && ours.has(c.comment_id)) (unknownReel++, toQueue.push({ ...c, unknown_reel: true }));
+    }
   }
 
   for (let i = 0; i < toQueue.length; i += SEND_BATCH_MAX) {
@@ -72,6 +85,7 @@ export async function handleEvent(request: Request, env: Env): Promise<Response>
     comments: comments.length,
     own: comments.length - notOwn.length,
     untracked_reel: notOwn.length - toQueue.length,
+    unknown_reel: unknownReel,
     queued: toQueue.length,
   });
   return new Response("ok", { status: 200 });

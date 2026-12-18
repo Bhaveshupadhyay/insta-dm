@@ -79,6 +79,8 @@ export interface CommentMessage {
   ts: number;
   /** The top-level comment this one replies to; absent for a top-level comment. */
   parent_id?: string | null;
+  /** The webhook didn't know the Reel: the consumer looks it up first (src/discover.ts, ensureReel). */
+  unknown_reel?: true;
 }
 
 /** What the comments consumer puts on the public-replies queue. */
