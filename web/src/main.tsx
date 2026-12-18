@@ -14,8 +14,8 @@ import { WelcomePage } from "./welcome";
 function App() {
   const me = useApi<ApiMe>("/me");
   const path = usePath();
-  // First visit: choose a voice. Your own account already has one (src/voice.ts).
-  const firstVisit = Boolean(me.data && !me.data.settings.voice && !me.data.live && !skippedWelcome(me.data.account.id));
+  // First visit: choose a voice. The server's own account already has one (src/voice.ts).
+  const firstVisit = Boolean(me.data && !me.data.settings.voice && !me.data.operator && !skippedWelcome(me.data.account.id));
   useEffect(() => {
     if (firstVisit && path === "/") navigate("/welcome");
   }, [firstVisit, path]);
@@ -98,6 +98,11 @@ function Notices({ me, refresh }: { me: ApiMe; refresh: () => Promise<void> }) {
       {by === "creator" && (
         <p className="notice warn">
           <strong>Paused.</strong> No DMs or public replies go out. <button className="link" onClick={resume.run} disabled={resume.busy}>Resume</button> <Outcome action={resume} done="" />
+        </p>
+      )}
+      {by === "token" && (
+        <p className="notice warn">
+          <strong>Instagram stopped accepting our access to your account</strong>, so no DMs or public replies go out. <a href="/auth/instagram">Connect again</a> to carry on. DMs that are waiting go out then, if the comment is less than a week old.
         </p>
       )}
       {by === "operator" && <p className="notice warn"><strong>Paused by Makable.</strong> Please write to <a href="mailto:support@makable.tech">support@makable.tech</a>.</p>}

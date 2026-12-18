@@ -1,4 +1,4 @@
-import { isOwnReel, ownSettings } from "./accounts";
+import { alertFor, isOwnReel, loadAccount, pauseOnTokenError, stopped, type Account } from "./accounts";
 import { notify } from "./alerts";
 import { initialClassification, parseKeywords, type Classification } from "./classify";
 import {
@@ -12,7 +12,7 @@ import {
 } from "./db";
 import { decide } from "./decisions";
 import { ensureReel } from "./discover";
-import { getAccessToken, PAUSED_KEY, sendPrivateReply, type IgResult } from "./instagram";
+import { sendPrivateReply, type IgResult } from "./instagram";
 import { log } from "./log";
 import { maybeQueueLike } from "./likes";
 import { maybeQueueReply, replyKind } from "./replies";
@@ -77,6 +77,8 @@ interface Prepared {
  *   3. per message: label → (wants_link) not paused? → one DM per user per
  *      Reel → hourly budget → private reply (or dry run) → queue a delayed
  *      public reply once the DM outcome is final
+ *
+ * Everything in pass 3 is the Reel owner's: token, username, pause, budget.
  */
 export async function handleComments(batch: MessageBatch<CommentMessage>, env: Env) {
   const ready: Prepared[] = [];
@@ -109,7 +111,7 @@ async function reelFound(msg: Message<CommentMessage>, env: Env, now: number): P
   const c = msg.body;
   let found: Awaited<ReturnType<typeof ensureReel>>;
   try {
-    found = await ensureReel(env, c.media_id, now);
+    found = await ensureReel(env, c.media_id, now, c.account_id);
   } catch (err) {
     log("error", "consumer.lookup_failed", { comment_id: c.comment_id, media_id: c.media_id, error: String(err) });
     found = "retry";
@@ -118,6 +120,23 @@ async function reelFound(msg: Message<CommentMessage>, env: Env, now: number): P
   if (found === "retry" && msg.attempts < LOOKUP_MAX_ATTEMPTS) msg.retry({ delaySeconds: LOOKUP_RETRY_DELAY_S });
   else msg.ack();
   return false;
+}
+
+/** A connected account's comment, when the account or the Reel is gone: its data was deleted, so keep none. */
+async function forget(msg: Message<CommentMessage>, env: Env) {
+  await env.DB.prepare("DELETE FROM comments WHERE comment_id = ?").bind(msg.body.comment_id).run();
+  log("info", "consumer.account_gone", { comment_id: msg.body.comment_id });
+  msg.ack();
+}
+
+/**
+ * May a connected account's comment be stored? Not once the creator has disconnected,
+ * nor on a post we just added: its automation is off until they turn it on.
+ */
+async function mayStore(c: CommentMessage, env: Env): Promise<boolean> {
+  if (!c.account_id) return true;
+  const reel = await getReel(env.DB, c.media_id);
+  return reel?.ig_user_id === c.account_id && !(c.unknown_reel && !reel.enabled) && (await loadAccount(env, c.account_id)) !== null;
 }
 
 /** Pass 1. Returns null when the message is already acked or retried. */
@@ -131,6 +150,11 @@ async function prepare(msg: Message<CommentMessage>, env: Env): Promise<Prepared
   // Claim. If the claim itself fails, nothing is recorded yet: retry.
   let claim: Awaited<ReturnType<typeof claimComment>>;
   try {
+    if (!(await mayStore(c, env))) {
+      log("info", "consumer.not_stored", { comment_id: c.comment_id, account_id: c.account_id });
+      msg.ack();
+      return null;
+    }
     claim = await claimComment(env.DB, c, now);
   } catch (err) {
     log("error", "consumer.claim_failed", { comment_id: c.comment_id, error: String(err) });
@@ -145,8 +169,11 @@ async function prepare(msg: Message<CommentMessage>, env: Env): Promise<Prepared
 
   try {
     const reel = await getReel(env.DB, c.media_id);
-    // Another creator's Reel: never answered with our token.
-    if (!reel || !reel.enabled || !isOwnReel(env, reel)) {
+    if (!reel && c.account_id) {
+      await forget(msg, env);
+      return null;
+    }
+    if (!reel || !reel.enabled) {
       await setDmStatus(env.DB, c.comment_id, "skipped", now, "reel_disabled");
       log("info", "consumer.skipped", { comment_id: c.comment_id, reason: "reel_disabled" });
       msg.ack();
@@ -196,7 +223,7 @@ async function classifyUnclear(ready: Prepared[], env: Env) {
   for (const [mediaId, group] of byReel) {
     const outcome = await decide(
       env.GEMINI_API_KEY,
-      { title: group[0].reel.title, requestPhrases: parseKeywords(group[0].reel.keywords), askLike: likesEnabled(env) },
+      { title: group[0].reel.title, requestPhrases: parseKeywords(group[0].reel.keywords), askLike: likesEnabled(env) && isOwnReel(env, group[0].reel) },
       group.map((p) => ({ id: p.msg.body.comment_id, text: p.msg.body.text ?? "" })),
     );
     if (!outcome.ok) {
@@ -253,6 +280,20 @@ async function finish(p: Prepared, env: Env) {
   let igCalled = false; // Instagram may have sent the DM
 
   try {
+    const account = await loadAccount(env, reel.ig_user_id);
+    if (!account) return await forget(msg, env);
+    await run(account);
+  } catch (err) {
+    if (igCalled) {
+      // The DM may have gone out. Leave the row in `sending`; the reconciler
+      // retries it later and Meta rejects a second private reply.
+      log("error", "consumer.process_failed", { comment_id: c.comment_id, error: String(err), ig_called: true });
+      return msg.ack();
+    }
+    await releaseAfterError(env, msg, attempts, err, reserved);
+  }
+
+  async function run(acct: Account) {
     await setLabel(env.DB, c.comment_id, cls, now);
     await maybeQueueLike(env, c.comment_id, cls.like, c.text, cls.label);
 
@@ -261,7 +302,7 @@ async function finish(p: Prepared, env: Env) {
     // ("Part 2?" gets the coming-soon reply).
     if ((cls.label === "wants_link" || cls.label === "review") && (!dmsEnabled(env) || !reel.dm_template.trim())) {
       const reason = dmsEnabled(env) ? "no_dm_offer" : "dms_off";
-      if (!(await maybeQueueReply(env, c.comment_id, replyKind("skipped", "other", c.text, env.IG_USERNAME), reel.public_reply_rate, now))) {
+      if (!(await maybeQueueReply(env, c.comment_id, replyKind("skipped", "other", c.text, acct.username), reel.public_reply_rate, now))) {
         return retryUnqueuedReply(p, env);
       }
       await setDmStatus(env.DB, c.comment_id, "skipped", now, reason);
@@ -276,7 +317,7 @@ async function finish(p: Prepared, env: Env) {
       return msg.ack();
     }
     if (cls.label !== "wants_link") {
-      if (!(await maybeQueueReply(env, c.comment_id, replyKind("skipped", cls.label, c.text, env.IG_USERNAME), reel.public_reply_rate, now))) {
+      if (!(await maybeQueueReply(env, c.comment_id, replyKind("skipped", cls.label, c.text, acct.username), reel.public_reply_rate, now))) {
         return retryUnqueuedReply(p, env);
       }
       await setDmStatus(env.DB, c.comment_id, "skipped", now, `label:${cls.label}`);
@@ -287,18 +328,18 @@ async function finish(p: Prepared, env: Env) {
     // Paused in the dashboard, maybe for days: the row waits, and the reconciler
     // requeues it after resume. A retried message would end in the DLQ instead, so this
     // comes before the kill switch.
-    if ((await ownSettings(env)).paused) {
+    if (acct.paused) {
       await setDmStatus(env.DB, c.comment_id, "pending", now, "paused_by_creator");
       log("info", "consumer.paused_by_creator", { comment_id: c.comment_id });
       return msg.ack();
     }
 
     // Kill switch / paused after an auth or permission error
-    const paused = await env.TOKENS.get(PAUSED_KEY);
+    const paused = await stopped(env, acct.id);
     if (paused) {
       await setDmStatus(env.DB, c.comment_id, "pending", now, "paused");
       log("warn", "consumer.paused", { comment_id: c.comment_id, paused });
-      return msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
+      return wait(acct, PAUSED_RETRY_DELAY_S);
     }
 
     // One DM per user per Reel
@@ -311,13 +352,13 @@ async function finish(p: Prepared, env: Env) {
     reserved = true;
 
     // Hourly budget
-    if ((await dmBudgetLeft(env, now)) <= 0) {
+    if ((await dmBudgetLeft(env, now, acct.id)) <= 0) {
       await removeRecipient(env.DB, c.media_id, c.user_id, c.comment_id);
       reserved = false;
       await setDmStatus(env.DB, c.comment_id, "pending", now, "budget_exhausted");
-      const delay = await budgetRetryDelay(env);
-      log("info", "consumer.budget_exhausted", { comment_id: c.comment_id, retry_in_s: delay });
-      return msg.retry({ delaySeconds: delay });
+      const delay = await budgetRetryDelay(env, acct.id);
+      log("info", "consumer.budget_exhausted", { comment_id: c.comment_id, account_id: acct.id, retry_in_s: delay });
+      return wait(acct, delay);
     }
 
     // Send (or pretend to)
@@ -328,27 +369,29 @@ async function finish(p: Prepared, env: Env) {
       return msg.ack();
     }
 
-    const token = await getAccessToken(env);
+    const token = await acct.token();
     if (!token) {
-      return await pauseAndRetry("no_access_token");
+      return await pauseAndRetry(acct, "no_access_token");
     }
 
     igCalled = true;
-    const res = await sendPrivateReply(env, token, c.comment_id, reel.dm_template);
-    await noteUsage(env, res.usagePct);
-    await handleIgResult(res);
-  } catch (err) {
-    if (igCalled) {
-      // The DM may have gone out. Leave the row in `sending`; the reconciler
-      // retries it later and Meta rejects a second private reply.
-      log("error", "consumer.process_failed", { comment_id: c.comment_id, error: String(err), ig_called: true });
-      return msg.ack();
-    }
-    await releaseAfterError(env, msg, attempts, err, reserved);
+    const res = await sendPrivateReply(acct.api, token, c.comment_id, reel.dm_template);
+    await noteUsage(env, acct.id, res.usagePct);
+    await handleIgResult(acct, res);
   }
 
-  async function handleIgResult(res: IgResult) {
+  /**
+   * The row waits as `pending`. Our own comes back by its message, as ever; another
+   * account's by the reconciler, so a long wait doesn't end in the dead-letter queue.
+   */
+  function wait(acct: Account, delaySeconds: number) {
+    return acct.own ? msg.retry({ delaySeconds }) : msg.ack();
+  }
+
+  async function handleIgResult(acct: Account, res: IgResult) {
+    const alert = alertFor(acct, `consumer.ig_${res.outcome}`);
     const fields = {
+      account_id: acct.id,
       comment_id: c.comment_id,
       outcome: res.outcome,
       status: res.status,
@@ -378,10 +421,10 @@ async function finish(p: Prepared, env: Env) {
           env,
           `consumer.ig_${res.outcome}`,
           res.outcome === "spam_blocked"
-            ? `Instagram flagged a DM as spam (code ${res.code ?? res.status}). DMs are backing off and retrying.`
-            : `Instagram is rate limiting DMs (code ${res.code ?? res.status}). Retrying in about ${Math.round(delay / 60)} min.`,
+            ? `${alert.prefix}Instagram flagged a DM as spam (code ${res.code ?? res.status}). DMs are backing off and retrying.`
+            : `${alert.prefix}Instagram is rate limiting DMs (code ${res.code ?? res.status}). Retrying in about ${Math.round(delay / 60)} min.`,
           fields,
-          { cooldownS: ALERT_COOLDOWN_S },
+          { cooldownS: ALERT_COOLDOWN_S, throttleKey: alert.throttleKey },
         );
         return msg.retry({ delaySeconds: delay });
       }
@@ -394,7 +437,7 @@ async function finish(p: Prepared, env: Env) {
       case "auth":
       case "permission":
         log("error", "consumer.ig_setup_error", fields);
-        return pauseAndRetry(`${res.outcome}:${res.code}`);
+        return pauseAndRetry(acct, `${res.outcome}:${res.code}`);
       case "permanent":
         await removeRecipient(env.DB, c.media_id, c.user_id, c.comment_id);
         await setDmStatus(env.DB, c.comment_id, "failed", now, `${res.code ?? res.status}: ${res.message ?? ""}`.slice(0, 500));
@@ -409,12 +452,15 @@ async function finish(p: Prepared, env: Env) {
     await setDmStatus(env.DB, c.comment_id, "pending", now, reason);
   }
 
-  /** Stop all sending until someone calls POST /admin/resume. */
-  async function pauseAndRetry(reason: string) {
-    await env.TOKENS.put(PAUSED_KEY, JSON.stringify({ reason, at: now }));
+  /** Stop sending for this account: our own until POST /admin/resume, another until it connects again or resumes. */
+  async function pauseAndRetry(acct: Account, reason: string) {
     await release(`paused:${reason}`);
-    await notify(env, "consumer.paused_sending", `Paused all sending: ${reason}. Store a valid token, then delete the "paused" KV key.`, { reason });
-    msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
+    await pauseOnTokenError(env, acct, reason, now, {
+      event: "consumer.paused_sending",
+      text: `Paused sending for your own account: ${reason}. Store a valid token, then delete the "paused" KV key.`,
+      fields: { reason },
+    });
+    wait(acct, PAUSED_RETRY_DELAY_S);
   }
 }
 

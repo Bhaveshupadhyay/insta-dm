@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ownSettings } from "../../src/accounts";
+import { loadAccount } from "../../src/accounts";
 import { addReel } from "../helpers";
 import { env, pool } from "./cloudflare-test";
 import { runScript } from "./script";
@@ -65,13 +65,13 @@ describe("import-d1.mjs --refresh", () => {
     const again = log(2, "disconnected", '"creator:2"');
     const resumed = log(3, "resume", '"creator:2"');
     await importD1({ audit_log: [paused] });
-    expect((await ownSettings(env)).paused).toBe(true);
+    expect((await loadAccount(env, null))!.paused).toBe(true);
     await pool.query("INSERT INTO audit_log (ig_user_id, actor, action, detail, at) VALUES ($1, 'operator', 'resume', '\"creator:1\"', 2)", [OWN]);
-    expect((await ownSettings(env)).paused).toBe(false);
+    expect((await loadAccount(env, null))!.paused).toBe(false);
     await importD1({ audit_log: [again, paused] }, "--refresh");
-    expect((await ownSettings(env)).paused).toBe(true);
+    expect((await loadAccount(env, null))!.paused).toBe(true);
     await importD1({ audit_log: [resumed, again, paused] }, "--refresh");
-    expect((await ownSettings(env)).paused).toBe(false);
+    expect((await loadAccount(env, null))!.paused).toBe(false);
     expect(await ids("SELECT COUNT(*) FROM audit_log")).toEqual([3]);
   });
 

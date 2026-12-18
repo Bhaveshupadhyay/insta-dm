@@ -12,8 +12,8 @@ const IG_TIMEOUT_MS = 10_000;
  * - already_sent:  Meta says this comment already got a private reply → treat as sent
  * - rate_limited:  back to pending, retry in 5–15 min
  * - transient:     5xx / timeout / network → back to pending, exponential backoff
- * - auth:          token invalid/expired (190) → pause everything
- * - permission:    10 / 200-series → pause everything (setup problem)
+ * - auth:          token invalid/expired (190) → pause that account
+ * - permission:    10 / 200-series → pause that account (setup problem)
  * - spam_blocked:  Meta flagged the action as spam / temporarily blocked → slow down
  * - permanent:     comment deleted, user unavailable, bad recipient → failed
  */

@@ -17,10 +17,12 @@
  * with instagram_basic and instagram_manage_engagement. Without it, comments
  * are still judged (like_score) but marked skipped. A token Meta rejects
  * stops likes only (`likes_paused`), never DMs or replies.
+ *
+ * That token is the server's own account's, so only comments on its Reels are liked.
  */
 import { notify } from "./alerts";
 import { LIKE_THRESHOLD } from "./decisions";
-import { ownSettings } from "./accounts";
+import { isOwnReel, loadAccount } from "./accounts";
 import { likeComment, PAUSED_KEY } from "./instagram";
 import { log } from "./log";
 import { backoffDelay } from "./ratelimit";
@@ -127,16 +129,16 @@ async function setLikeStatus(env: Env, commentId: string, status: string) {
 /** public-replies consumer, { action: "like" } messages. */
 export async function processLike(msg: Message<ReplyMessage>, env: Env) {
   const { comment_id } = msg.body;
-  const row = await env.DB.prepare("SELECT like_status FROM comments WHERE comment_id = ?")
+  const row = await env.DB.prepare("SELECT c.like_status, r.ig_user_id FROM comments c LEFT JOIN reels r ON r.media_id = c.media_id WHERE c.comment_id = ?")
     .bind(comment_id)
-    .first<{ like_status: string | null }>();
+    .first<{ like_status: string | null; ig_user_id: string | null }>();
   if (row?.like_status !== "queued") return msg.ack();
 
-  if (!likesEnabled(env)) {
+  if (!likesEnabled(env) || !isOwnReel(env, row)) {
     await setLikeStatus(env, comment_id, "skipped");
     return msg.ack();
   }
-  if ((await ownSettings(env)).paused) {
+  if ((await loadAccount(env, null))!.paused) {
     await setLikeStatus(env, comment_id, "skipped");
     return msg.ack();
   }

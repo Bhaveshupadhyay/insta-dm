@@ -1,9 +1,9 @@
-import { ownSettings } from "./accounts";
+import { alertFor, loadAccount, pauseOnTokenError, stopped, type Account } from "./accounts";
 import { notify } from "./alerts";
 import { processLike } from "./likes";
 import { lowerReplyRate, recentReplies, setReplyStatus } from "./db";
 import { generateReply, parseModelList, validateReply, type ReplyKind, type ThreadPrompt } from "./generate";
-import { getAccessToken, PAUSED_KEY, postCommentReply, type IgResult } from "./instagram";
+import { postCommentReply, type IgResult } from "./instagram";
 import { log } from "./log";
 import { backoffDelay, noteUsage } from "./ratelimit";
 import { botRepliesInThread, fetchThread, threadContext, threadReplyLimit } from "./thread";
@@ -27,6 +27,8 @@ export function modelRetryDelay(attempts: number, rand: () => number = Math.rand
 interface ReplyRow {
   comment_id: string;
   media_id: string;
+  /** The Reel's owner; null = the server's own account. */
+  ig_user_id: string | null;
   parent_id: string | null;
   username: string | null;
   commented_at: number;
@@ -146,7 +148,7 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
   // 1. Re-read the row; only `queued` replies go out.
   const row = await env.DB.prepare(
     `SELECT c.comment_id, c.media_id, c.parent_id, c.username, c.commented_at, c.text, c.label, c.dm_status, c.reply_status,
-            r.title, r.faq, r.script, r.max_thread_replies
+            r.title, r.faq, r.script, r.max_thread_replies, r.ig_user_id
      FROM comments c JOIN reels r ON r.media_id = c.media_id
      WHERE c.comment_id = ?`,
   )
@@ -157,7 +159,13 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
     log("info", "replies.not_queued", { comment_id, reply_status: row?.reply_status ?? null });
     return msg.ack();
   }
-  const kind = replyKind(row.dm_status, row.label, row.text, env.IG_USERNAME);
+  // From here on it is the Reel owner's reply: their token, name, voice and pause.
+  const acct = await loadAccount(env, row.ig_user_id);
+  if (!acct) {
+    log("info", "replies.account_gone", { comment_id });
+    return msg.ack();
+  }
+  const kind = replyKind(row.dm_status, row.label, row.text, acct.username);
   if (!kind) {
     await setReplyStatus(env.DB, comment_id, "skipped", now);
     return msg.ack();
@@ -173,15 +181,14 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
     return msg.ack();
   }
 
-  // Paused in the dashboard: skipped, not held. Nobody wants days of replies at once on resume.
-  const settings = await ownSettings(env);
-  if (settings.paused) {
+  // Paused in the dashboard, or by a token error: skipped, not held. Nobody wants days of replies at once on resume.
+  if (acct.paused) {
     await setReplyStatus(env.DB, comment_id, "skipped", now);
     log("info", "replies.paused_by_creator", { comment_id });
     return msg.ack();
   }
 
-  if (await env.TOKENS.get(PAUSED_KEY)) {
+  if (await stopped(env, acct.id)) {
     log("warn", "replies.paused", { comment_id });
     return msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
   }
@@ -189,13 +196,13 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
   const models = [env.GEMMA_MODEL, ...parseModelList(env.REPLY_BACKUP_MODELS)];
 
   // 2. A reply in a thread: read the conversation so far. Without it there is no reply.
-  const ctx = row.parent_id ? await loadThread(msg, env, row, rootId, models, now) : { thread: null, token: null };
+  const ctx = row.parent_id ? await loadThread(msg, env, acct, row, rootId, models, now) : { thread: null, token: null };
   if (!ctx) return; // acked or retried
   const { thread } = ctx;
 
   // 3. Write it: Gemma → validator. No valid reply, no post.
   const ownInThread = thread ? [thread.root, ...thread.messages].filter((m) => m.own).map((m) => m.text) : [];
-  const recent = [...(await recentReplies(env.DB, 20)), ...ownInThread];
+  const recent = [...(await recentReplies(env, acct.id, 20)), ...ownInThread];
   const reply = await generateReply(
     env.GEMINI_API_KEY,
     env.GEMMA_MODEL,
@@ -207,7 +214,8 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
       script: row.script,
       thread,
       author: row.username ? `@${row.username}` : null,
-      voice: settings.voice,
+      voice: acct.voice,
+      rules: acct.own ? undefined : [], // REPLY_RULES are about our own Reels
     },
     recent,
     fetch,
@@ -228,7 +236,7 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
     await setReplyStatus(env.DB, comment_id, "dry_run", now, reply.text);
     return msg.ack();
   }
-  return postReply(msg, env, row, reply.text, ctx.token, now);
+  return postReply(msg, env, acct, row, reply.text, ctx.token, now);
 }
 
 /**
@@ -238,21 +246,22 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
 async function loadThread(
   msg: Message<ReplyMessage>,
   env: Env,
+  acct: Account,
   row: ReplyRow,
   rootId: string,
   models: string[],
   now: number,
 ): Promise<{ thread: ThreadPrompt; token: string } | null> {
-  const token = await getAccessToken(env);
+  const token = await acct.token();
   if (!token) {
     log("error", "replies.no_access_token", { comment_id: row.comment_id, alert: true });
     msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
     return null;
   }
-  const t = await fetchThread(env, token, rootId, row);
+  const t = await fetchThread(acct.api, token, rootId, row);
   if (!t.ok) {
-    await noteUsage(env, t.result.usagePct);
-    await threadReadFailed(msg, env, row, t.result, now);
+    await noteUsage(env, acct.id, t.result.usagePct);
+    await threadReadFailed(msg, env, acct, row, t.result, now);
     return null;
   }
   const thread = await threadContext(
@@ -297,9 +306,9 @@ async function noReply(msg: Message<ReplyMessage>, env: Env, commentId: string, 
  * post twice; `posting` also counts toward the thread limit. Outcomes where
  * Instagram surely didn't post put it back to `queued` before retrying.
  */
-async function postReply(msg: Message<ReplyMessage>, env: Env, row: ReplyRow, text: string, token: string | null, now: number) {
+async function postReply(msg: Message<ReplyMessage>, env: Env, acct: Account, row: ReplyRow, text: string, token: string | null, now: number) {
   const { comment_id } = row;
-  token ??= await getAccessToken(env);
+  token ??= await acct.token();
   if (!token) {
     log("error", "replies.no_access_token", { comment_id, alert: true });
     return msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
@@ -314,9 +323,10 @@ async function postReply(msg: Message<ReplyMessage>, env: Env, row: ReplyRow, te
     return msg.ack();
   }
 
-  const res = await postCommentReply(env, token, comment_id, text);
-  await noteUsage(env, res.usagePct);
-  const fields = { comment_id, outcome: res.outcome, status: res.status, code: res.code, body: res.body };
+  const res = await postCommentReply(acct.api, token, comment_id, text);
+  await noteUsage(env, acct.id, res.usagePct);
+  const alert = alertFor(acct, "replies.rate_limited");
+  const fields = { comment_id, account_id: acct.id, outcome: res.outcome, status: res.status, code: res.code, body: res.body };
   const retryLater = async (delaySeconds: number) => {
     await setReplyStatus(env.DB, comment_id, "queued", now);
     return msg.retry({ delaySeconds });
@@ -330,20 +340,23 @@ async function postReply(msg: Message<ReplyMessage>, env: Env, row: ReplyRow, te
       return msg.ack();
     case "spam_blocked": {
       const rate = await lowerReplyRate(env.DB, row.media_id);
-      await notify(env, "replies.spam_blocked", `Instagram flagged a public reply as spam. Reply rate for Reel ${row.media_id} lowered to ${rate}.`, { ...fields, new_public_reply_rate: rate });
+      await notify(env, "replies.spam_blocked", `${alert.prefix}Instagram flagged a public reply as spam. Reply rate for Reel ${row.media_id} lowered to ${rate}.`, { ...fields, new_public_reply_rate: rate });
       return retryLater(SLOW_DOWN_DELAY_S);
     }
     case "rate_limited":
       log("warn", "replies.rate_limited", fields);
-      await notify(env, "replies.rate_limited", `Instagram is rate limiting public replies (code ${res.code ?? res.status}). Retrying in ${Math.round(SLOW_DOWN_DELAY_S / 60)} min.`, fields, { cooldownS: 30 * 60 });
+      await notify(env, "replies.rate_limited", `${alert.prefix}Instagram is rate limiting public replies (code ${res.code ?? res.status}). Retrying in ${Math.round(SLOW_DOWN_DELAY_S / 60)} min.`, fields, { cooldownS: 30 * 60, throttleKey: alert.throttleKey });
       return retryLater(SLOW_DOWN_DELAY_S);
     case "transient":
       log("warn", "replies.transient", { ...fields, message: res.message });
       return retryLater(backoffDelay(msg.attempts));
     case "auth":
     case "permission":
-      await env.TOKENS.put(PAUSED_KEY, JSON.stringify({ reason: `replies:${res.outcome}:${res.code}`, at: now }));
-      await notify(env, "replies.setup_error", `Paused all sending: public reply got ${res.outcome} (${res.code}).`, fields);
+      await pauseOnTokenError(env, acct, `replies:${res.outcome}:${res.code}`, now, {
+        event: "replies.setup_error",
+        text: `Paused sending for your own account: public reply got ${res.outcome} (${res.code}).`,
+        fields,
+      });
       return retryLater(PAUSED_RETRY_DELAY_S);
     case "permanent":
       await setReplyStatus(env.DB, comment_id, "failed", now);
@@ -357,13 +370,16 @@ async function postReply(msg: Message<ReplyMessage>, env: Env, row: ReplyRow, te
  * since a reply without the conversation could answer the wrong thing. A
  * setup error pauses sending, as for posting. Otherwise try again later.
  */
-async function threadReadFailed(msg: Message<ReplyMessage>, env: Env, row: ReplyRow, res: IgResult, now: number) {
+async function threadReadFailed(msg: Message<ReplyMessage>, env: Env, acct: Account, row: ReplyRow, res: IgResult, now: number) {
   const fields = { comment_id: row.comment_id, root_comment_id: row.parent_id, outcome: res.outcome, status: res.status, code: res.code, body: res.body };
   switch (res.outcome) {
     case "auth":
     case "permission":
-      await env.TOKENS.put(PAUSED_KEY, JSON.stringify({ reason: `replies:thread:${res.outcome}:${res.code}`, at: now }));
-      await notify(env, "replies.setup_error", `Paused all sending: reading a reply thread got ${res.outcome} (${res.code}).`, fields);
+      await pauseOnTokenError(env, acct, `replies:thread:${res.outcome}:${res.code}`, now, {
+        event: "replies.setup_error",
+        text: `Paused sending for your own account: reading a reply thread got ${res.outcome} (${res.code}).`,
+        fields,
+      });
       return msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
     case "permanent": // deleted, or too long to read whole
       await setReplyStatus(env.DB, row.comment_id, "skipped", now);

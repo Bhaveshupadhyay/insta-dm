@@ -1,4 +1,4 @@
-import { ownSettings } from "./accounts";
+import { commentsOf, EVERYONE, loadAccount, pauseOnTokenError, pauseOwn, stopped, type Account } from "./accounts";
 import { notify } from "./alerts";
 import { requeueStaleAnalyses } from "./analyze";
 import { EXPIRE_AFTER_MS } from "./consumer";
@@ -15,6 +15,8 @@ import {
 import { discoverForConnectedAccounts, discoverReels } from "./discover";
 import { renewFbTokenIfDue, requeueFailedLikes } from "./likes";
 import { log } from "./log";
+import { encryptStoredTokens } from "./token-crypto";
+import { sameName } from "./webhook";
 import { dmBudgetLeft, HOUR_MS } from "./ratelimit";
 import type { CommentMessage, Env } from "./types";
 
@@ -43,6 +45,7 @@ export async function runCron(cron: string, env: Env, now = Date.now()) {
       try {
         await reconcile(env, now);
       } finally {
+        await encryptStoredTokens(env).catch((err) => log("error", "accounts.encrypt_failed", { error: String(err) }));
         await reels(env, now); // a comment queue that is down must not hide new Reels
       }
       return;
@@ -63,8 +66,9 @@ export async function runCron(cron: string, env: Env, now = Date.now()) {
  *   2. rows stuck in `sending` > 10 min → pending (the DM may or may not have
  *      gone out; a resend is safe because Meta rejects a second private reply,
  *      which counts as sent)
- *   3. pending rows with no message in flight → requeue, oldest first, no more
- *      than the DM budget has room for (so held comments don't burn queue ops)
+ *   3. per account: pending rows with no message in flight → requeue, oldest
+ *      first, no more than that account's DM budget has room for (so held
+ *      comments don't burn queue ops)
  */
 export async function reconcile(env: Env, now: number) {
   const expired = await env.DB.prepare(
@@ -87,37 +91,16 @@ export async function reconcile(env: Env, now: number) {
     return 0;
   });
 
+  const own = (await loadAccount(env, null))!;
+  const paused = (await stopped(env, own.id)) ?? own.paused;
   let requeued = 0;
-  const paused = (await env.TOKENS.get(PAUSED_KEY)) ?? (await ownSettings(env)).paused;
-  const room = paused ? 0 : Math.min(REQUEUE_MAX, Math.max(0, await dmBudgetLeft(env, now)));
-  if (room > 0) {
-    const { results } = await env.DB.prepare(
-      `SELECT comment_id, media_id, user_id, username, text, commented_at FROM comments
-       WHERE dm_status = 'pending' AND updated_at < ?
-       ORDER BY commented_at ASC LIMIT ?`,
-    )
-      .bind(now - IN_FLIGHT_GRACE_MS, room)
-      .all<{ comment_id: string; media_id: string; user_id: string; username: string | null; text: string | null; commented_at: number }>();
-
-    const msgs: CommentMessage[] = results.map((r) => ({
-      comment_id: r.comment_id,
-      media_id: r.media_id,
-      user_id: r.user_id,
-      username: r.username,
-      text: r.text,
-      ts: r.commented_at,
-    }));
-    for (let i = 0; i < msgs.length; i += SEND_BATCH_MAX) {
-      const chunk = msgs.slice(i, i + SEND_BATCH_MAX);
-      await env.COMMENTS_Q.sendBatch(chunk.map((body) => ({ body, contentType: "json" })));
-      // Mark them in flight so the next run leaves them alone.
-      await env.DB.batch(
-        chunk.map((m) =>
-          env.DB.prepare("UPDATE comments SET updated_at = ? WHERE comment_id = ? AND dm_status = 'pending'").bind(now, m.comment_id),
-        ),
-      );
-      requeued += chunk.length;
-    }
+  try {
+    requeued = await requeuePending(env, own, now);
+  } finally {
+    // Our own comments' trouble isn't theirs.
+    await eachConnected(env, "cron.requeue_failed", await accountsWaiting(env, now), async (acct) => {
+      requeued += await requeuePending(env, acct, now);
+    });
   }
 
   log("info", "cron.reconcile", {
@@ -130,15 +113,82 @@ export async function reconcile(env: Env, now: number) {
   return { expired: expired.meta.changes, unstuck: unstuck.meta.changes, requeued };
 }
 
+/** Connected accounts worked on at once, so a slow one doesn't hold up the rest. */
+const ACCOUNTS_AT_ONCE = 5;
+
+/** Run `work` for each connected account. One that fails is logged, and the others go on. */
+async function eachConnected(env: Env, event: string, ids: string[], work: (acct: Account) => Promise<void>) {
+  const todo = [...ids];
+  const next = async () => {
+    for (let id = todo.shift(); id; id = todo.shift()) {
+      try {
+        const acct = await loadAccount(env, id);
+        if (acct) await work(acct);
+      } catch (err) {
+        log("error", event, { account_id: id, error: String(err) });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: ACCOUNTS_AT_ONCE }, next));
+}
+
+const WAITING = "dm_status = 'pending' AND updated_at < ?";
+
+/** Connected accounts with a pending comment and no message in flight for it. */
+async function accountsWaiting(env: Env, now: number): Promise<string[]> {
+  const { results } = await env.DB.prepare(
+    `SELECT DISTINCT ig_user_id FROM reels WHERE ig_user_id <> ? AND media_id IN (SELECT media_id FROM comments WHERE ${WAITING})`,
+  )
+    .bind(env.IG_USER_ID, now - IN_FLIGHT_GRACE_MS)
+    .all<{ ig_user_id: string }>();
+  return results.map((r) => r.ig_user_id);
+}
+
+/** Requeue an account's pending comments, as many as it can send now. */
+async function requeuePending(env: Env, acct: Account, now: number): Promise<number> {
+  if (acct.paused || (await stopped(env, acct.id))) return 0;
+  const room = Math.min(REQUEUE_MAX, Math.max(0, await dmBudgetLeft(env, now, acct.id)));
+  if (!room) return 0;
+  const { results } = await env.DB.prepare(
+    `SELECT comment_id, media_id, user_id, username, text, commented_at FROM comments
+     WHERE ${WAITING} AND ${commentsOf(env, acct.id)}
+     ORDER BY commented_at ASC LIMIT ?`,
+  )
+    .bind(now - IN_FLIGHT_GRACE_MS, acct.id, room)
+    .all<{ comment_id: string; media_id: string; user_id: string; username: string | null; text: string | null; commented_at: number }>();
+
+  const msgs: CommentMessage[] = results.map((r) => ({
+    comment_id: r.comment_id,
+    media_id: r.media_id,
+    user_id: r.user_id,
+    username: r.username,
+    text: r.text,
+    ts: r.commented_at,
+    ...(acct.own ? {} : { account_id: acct.id }),
+  }));
+  for (let i = 0; i < msgs.length; i += SEND_BATCH_MAX) {
+    const chunk = msgs.slice(i, i + SEND_BATCH_MAX);
+    await env.COMMENTS_Q.sendBatch(chunk.map((body) => ({ body, contentType: "json" })));
+    // Mark them in flight so the next run leaves them alone.
+    await env.DB.batch(
+      chunk.map((m) =>
+        env.DB.prepare("UPDATE comments SET updated_at = ? WHERE comment_id = ? AND dm_status = 'pending'").bind(now, m.comment_id),
+      ),
+    );
+  }
+  return msgs.length;
+}
+
 /** Every 15 min, unless paused: stuck analyses, then new Reels (the webhook drops comments on unknown ones). */
 async function reels(env: Env, now: number) {
-  if (await env.TOKENS.get(PAUSED_KEY)) return;
+  if (await stopped(env, EVERYONE)) return;
+  const ownStopped = await stopped(env, env.IG_USER_ID);
   try {
     await requeueStaleAnalyses(env, now);
   } catch (err) {
     log("error", "analyze.requeue_failed", { error: String(err) });
   }
-  const token = (await getTokenRecord(env))?.access_token;
+  const token = ownStopped ? null : (await getTokenRecord(env))?.access_token;
   if (token) await discoverSafely(env, token, now);
   await discoverForConnectedAccounts(env, now);
 }
@@ -152,34 +202,69 @@ async function discoverSafely(env: Env, token: string, now: number) {
 }
 
 /**
- * Hourly: catch comments whose webhook never arrived. For each enabled Reel,
- * page through its comments until a page holds a comment we already know
- * (assumes newest first; plan §15.5 still to confirm) or 10 pages, and queue
- * the unknown ones from the last 6.5 days.
+ * Hourly: catch comments whose webhook never arrived, for our own account and
+ * then for every connected one that isn't paused, each with its own token.
  */
 export async function sweep(env: Env, now: number) {
-  if (await env.TOKENS.get(PAUSED_KEY)) {
-    log("info", "cron.sweep_skipped", { reason: "paused" });
-    return { queued: 0 };
+  let queued = 0;
+  try {
+    queued = await sweepOwn(env, now);
+  } finally {
+    if (!(await stopped(env, EVERYONE))) {
+      await eachConnected(env, "cron.sweep_failed", await accountsToSweep(env), async (acct) => {
+        const token = await acct.token();
+        if (token) queued += await sweepReels(env, acct, token, now);
+      });
+    }
   }
-  const token = (await getTokenRecord(env))?.access_token;
+  log("info", "cron.sweep", { queued });
+  return { queued };
+}
+
+async function accountsToSweep(env: Env): Promise<string[]> {
+  const { results } = await env.DB.prepare(
+    `SELECT ig_user_id FROM accounts WHERE ig_user_id <> ? AND paused_at IS NULL
+       AND ig_user_id IN (SELECT ig_user_id FROM reels WHERE enabled = 1) ORDER BY ig_user_id`,
+  )
+    .bind(env.IG_USER_ID)
+    .all<{ ig_user_id: string }>();
+  return results.map((r) => r.ig_user_id);
+}
+
+async function sweepOwn(env: Env, now: number): Promise<number> {
+  const acct = (await loadAccount(env, null))!;
+  if (await stopped(env, acct.id)) {
+    log("info", "cron.sweep_skipped", { reason: "paused" });
+    return 0;
+  }
+  const token = await acct.token();
   if (!token) {
     log("warn", "cron.sweep_skipped", { reason: "no_access_token" });
-    return { queued: 0 };
+    return 0;
   }
-
   // New Reels first, so this same sweep picks up their early comments.
   await discoverSafely(env, token, now);
+  return sweepReels(env, acct, token, now);
+}
 
+/**
+ * For each enabled Reel of the account, page through its comments until a page
+ * holds a comment we already know (assumes newest first; plan §15.5 still to
+ * confirm) or 10 pages, and queue the unknown ones from the last 6.5 days.
+ */
+async function sweepReels(env: Env, acct: Account, token: string, now: number): Promise<number> {
   let queued = 0;
-  for (const mediaId of await enabledReelIds(env.DB, env.IG_USER_ID)) {
+  for (const mediaId of await enabledReelIds(env, acct.id)) {
     let cursor: string | null = mediaId;
     for (let page = 0; cursor && page < SWEEP_MAX_PAGES; page++) {
-      const { result, comments, next } = await listComments(env, token, cursor);
+      const { result, comments, next } = await listComments(acct.api, token, cursor);
       if (result.outcome === "auth" || result.outcome === "permission") {
-        await env.TOKENS.put(PAUSED_KEY, JSON.stringify({ reason: `sweep:${result.outcome}:${result.code}`, at: now }));
-        await notify(env, "cron.sweep_paused", `Paused all sending: Instagram returned ${result.outcome} (${result.code}) during the polling sweep.`, { body: result.body });
-        return { queued };
+        await pauseOnTokenError(env, acct, `sweep:${result.outcome}:${result.code}`, now, {
+          event: "cron.sweep_paused",
+          text: `Paused sending for your own account: Instagram returned ${result.outcome} (${result.code}) during the polling sweep.`,
+          fields: { body: result.body },
+        });
+        return queued;
       }
       if (result.outcome !== "ok") {
         log("warn", "cron.sweep_page_failed", { media_id: mediaId, outcome: result.outcome, status: result.status, body: result.body });
@@ -196,14 +281,17 @@ export async function sweep(env: Env, now: number) {
           continue;
         }
         const userId = c.from?.id;
-        if (known.has(c.id) || !userId || userId === env.IG_USER_ID) continue;
+        const username = c.from?.username ?? c.username ?? null;
+        if (known.has(c.id) || !userId || userId === acct.id) continue;
+        if (!acct.own && acct.username && sameName(username, acct.username)) continue; // the creator's own comment
         fresh.push({
           comment_id: c.id,
           media_id: mediaId,
           user_id: userId,
-          username: c.from?.username ?? c.username ?? null,
+          username,
           text: c.text ?? null,
           ts,
+          ...(acct.own ? {} : { account_id: acct.id }),
         });
       }
       for (let i = 0; i < fresh.length; i += SEND_BATCH_MAX) {
@@ -214,8 +302,7 @@ export async function sweep(env: Env, now: number) {
       cursor = next;
     }
   }
-  log("info", "cron.sweep", { queued });
-  return { queued };
+  return queued;
 }
 
 /**
@@ -243,7 +330,7 @@ export async function refreshTokenIfDue(env: Env, now: number) {
   if (!res.ok) {
     const r = res.result;
     if (r.outcome === "auth" || r.outcome === "permission") {
-      await env.TOKENS.put(PAUSED_KEY, JSON.stringify({ reason: `token_refresh:${r.outcome}:${r.code}`, at: now }));
+      await pauseOwn(env, `token_refresh:${r.outcome}:${r.code}`, now);
       await notify(env, "cron.token_refresh_paused", `Token refresh rejected (${r.code}: ${r.message}). Sending is paused until you store a new token.`);
     } else {
       await notify(env, "cron.token_refresh_failed", `Token refresh failed (${r.status} ${r.message ?? ""}). Will try again tomorrow.`);
@@ -283,7 +370,7 @@ export async function buildSummary(env: Env, now: number): Promise<Summary> {
     one("SELECT COUNT(*) AS n FROM dead_letters WHERE replayed_at IS NULL"),
   ]);
   const rec = await getTokenRecord(env);
-  const own = await ownSettings(env);
+  const own = (await loadAccount(env, null))!;
   return {
     dm_sent_24h: sent,
     dm_dry_run_24h: dry,
@@ -294,7 +381,7 @@ export async function buildSummary(env: Env, now: number): Promise<Summary> {
     oldest_pending_hours: pending > 0 && oldest ? Math.round(((now - oldest) / HOUR_MS) * 10) / 10 : null,
     dead_letters_open: dead,
     token_days_left: rec?.expires_at ? Math.floor((rec.expires_at - now) / DAY) : null,
-    paused: (await env.TOKENS.get(PAUSED_KEY)) ?? (own.paused && !own.connected ? "disconnected_while_paused" : null),
+    paused: (await env.TOKENS.get(PAUSED_KEY)) ?? (own.paused && !own.storedToken ? "disconnected_while_paused" : null),
   };
 }
 

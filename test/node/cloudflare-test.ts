@@ -32,6 +32,7 @@ const TEST_BINDINGS: Record<string, string> = {
   LOGIN_APP_SECRET: "test-login-secret",
   LOGIN_CONFIG_ID: "test-login-config",
   SESSION_SECRET: "test-session-secret",
+  TOKEN_ENC_KEY: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
   DMS_ENABLED: "true",
   LIKES_ENABLED: "true",
   DRY_RUN: "true",

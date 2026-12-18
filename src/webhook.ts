@@ -1,26 +1,41 @@
-import { OWN_REEL } from "./accounts";
+import { isOwnAccount, REEL_OF } from "./accounts";
 import { log } from "./log";
 import type { CommentMessage, Env, IgWebhookPayload } from "./types";
 
 const SEND_BATCH_MAX = 100; // Cloudflare Queues limit per sendBatch()
 const REEL_CACHE_MS = 60_000;
 
-/** Every Reel of our own account, and whether its automation is on. */
-let reelCache: { enabled: Map<string, boolean>; at: number } | null = null;
-
-/** Test hook: forget the cached Reel list. */
-export function resetReelCache() {
-  reelCache = null;
+interface Known {
+  /** Every Reel of the account, and whether its automation is on. */
+  reels: Map<string, boolean>;
+  username: string | null;
+  at: number;
 }
 
-async function knownReels(env: Env, now: number): Promise<Map<string, boolean>> {
-  if (!reelCache || now - reelCache.at > REEL_CACHE_MS) {
-    const { results } = await env.DB.prepare(`SELECT media_id, enabled FROM reels WHERE ${OWN_REEL}`)
-      .bind(env.IG_USER_ID)
-      .all<{ media_id: string; enabled: number }>();
-    reelCache = { enabled: new Map(results.map((r) => [r.media_id, Boolean(r.enabled)])), at: now };
+/** By account ID. */
+const cache = new Map<string, Known>();
+
+/** Forget the cached Reel lists: a Reel or an account changed (or a test begins). */
+export function resetReelCache() {
+  cache.clear();
+}
+
+/** An account's Reels; null when it isn't connected. The server's own account always is. */
+async function knownAccount(env: Env, id: string, now: number): Promise<Known | null> {
+  const hit = cache.get(id);
+  if (hit && now - hit.at <= REEL_CACHE_MS) return hit;
+  let username: string | null = null;
+  if (!isOwnAccount(env, id)) {
+    const row = await env.DB.prepare("SELECT username FROM accounts WHERE ig_user_id = ?").bind(id).first<{ username: string }>();
+    if (!row) return null;
+    username = row.username;
   }
-  return reelCache.enabled;
+  const { results } = await env.DB.prepare(`SELECT media_id, enabled FROM reels WHERE ${REEL_OF}`)
+    .bind(env.IG_USER_ID, id)
+    .all<{ media_id: string; enabled: number }>();
+  const known = { reels: new Map(results.map((r) => [r.media_id, Boolean(r.enabled)])), username, at: now };
+  cache.set(id, known);
+  return known;
 }
 
 /** GET /webhook: Meta's subscription check. */
@@ -34,6 +49,52 @@ export function handleVerify(url: URL, env: Env): Response {
   return new Response("forbidden", { status: 403 });
 }
 
+type Entry = NonNullable<IgWebhookPayload["entry"]>[number];
+/** Which of our Meta apps signed the delivery. Both, if they are the same app. */
+interface SignedBy {
+  /** IG_APP_SECRET: the app the server's own account is on. */
+  own: boolean;
+  /** LOGIN_APP_SECRET: Makable DM, the app creators connect to. */
+  login: boolean;
+}
+
+/**
+ * The account an entry is for; null = nobody's here. Each app speaks only for its own
+ * accounts: the IDs Meta gives commenters differ per app, so a comment of the server's
+ * own account heard through Makable DM too could get its author a second DM.
+ */
+async function accountFor(entry: Entry, signed: SignedBy, env: Env, now: number): Promise<{ id: string; known: Known } | null> {
+  if (signed.login && entry.id && !isOwnAccount(env, entry.id)) {
+    const known = await knownAccount(env, entry.id, now);
+    if (known) return { id: entry.id, known };
+  }
+  return signed.own ? { id: env.IG_USER_ID, known: (await knownAccount(env, env.IG_USER_ID, now))! } : null;
+}
+
+/** An entry's comments that go on the queue, and what happened to the rest. */
+async function sortEntry(entry: Entry, signed: SignedBy, env: Env, now: number) {
+  const comments = extractComments({ entry: [entry] }, now);
+  const out = { comments: comments.length, own: 0, unknown_reel: 0, queue: [] as CommentMessage[] };
+  const account = comments.length ? await accountFor(entry, signed, env, now) : null;
+  if (!account) return out;
+  const { id, known } = account;
+  const own = isOwnAccount(env, id);
+  for (const c of comments) {
+    if (c.user_id === id || (known.username && sameName(c.username, known.username))) {
+      out.own++; // written by the account itself
+      continue;
+    }
+    const msg: CommentMessage = own ? c : { ...c, account_id: id };
+    const enabled = known.reels.get(c.media_id);
+    if (enabled) out.queue.push(msg);
+    // Only the account's own posts may be looked up, with its own token.
+    else if (enabled === undefined && entry.id === id) (out.unknown_reel++, out.queue.push({ ...msg, unknown_reel: true }));
+  }
+  return out;
+}
+
+export const sameName = (a: string | null | undefined, b: string) => a?.toLowerCase() === b.toLowerCase();
+
 /**
  * POST /webhook: verify the signature, queue the comments, return 200.
  * Never calls Instagram or Gemini.
@@ -45,7 +106,11 @@ export function handleVerify(url: URL, env: Env): Response {
 export async function handleEvent(request: Request, env: Env): Promise<Response> {
   const raw = await request.arrayBuffer();
   const sig = request.headers.get("x-hub-signature-256");
-  if (!(await verifySignature(env.IG_APP_SECRET, raw, sig))) {
+  const signed: SignedBy = {
+    own: await verifySignature(env.IG_APP_SECRET, raw, sig),
+    login: await verifySignature(env.LOGIN_APP_SECRET ?? "", raw, sig),
+  };
+  if (!signed.own && !signed.login) {
     log("warn", "webhook.bad_signature");
     return new Response("invalid signature", { status: 401 });
   }
@@ -60,22 +125,14 @@ export async function handleEvent(request: Request, env: Env): Promise<Response>
   }
 
   const now = Date.now();
-  const comments = extractComments(payload, now);
-  const ownId = env.IG_USER_ID;
-  const notOwn = comments.filter((c) => c.user_id !== ownId);
-
   const toQueue: CommentMessage[] = [];
-  let unknownReel = 0;
-  if (notOwn.length > 0) {
-    const reels = await knownReels(env, now);
-    // Accounts connected through onboarding send their comments here too. Only
-    // our own posts may be looked up, with our own token.
-    const ours = new Set(extractComments({ entry: payload.entry?.filter((e) => e.id === ownId) }, now).map((c) => c.comment_id));
-    for (const c of notOwn) {
-      const enabled = reels.get(c.media_id);
-      if (enabled) toQueue.push(c);
-      else if (enabled === undefined && ours.has(c.comment_id)) (unknownReel++, toQueue.push({ ...c, unknown_reel: true }));
-    }
+  const seen = { comments: 0, own: 0, unknown_reel: 0 };
+  for (const entry of payload.entry ?? []) {
+    const e = await sortEntry(entry, signed, env, now);
+    toQueue.push(...e.queue);
+    seen.comments += e.comments;
+    seen.own += e.own;
+    seen.unknown_reel += e.unknown_reel;
   }
 
   for (let i = 0; i < toQueue.length; i += SEND_BATCH_MAX) {
@@ -84,13 +141,7 @@ export async function handleEvent(request: Request, env: Env): Promise<Response>
     );
   }
 
-  log("info", "webhook.received", {
-    comments: comments.length,
-    own: comments.length - notOwn.length,
-    untracked_reel: notOwn.length - toQueue.length,
-    unknown_reel: unknownReel,
-    queued: toQueue.length,
-  });
+  log("info", "webhook.received", { ...seen, untracked_reel: seen.comments - seen.own - toQueue.length, queued: toQueue.length });
   return new Response("ok", { status: 200 });
 }
 

@@ -1,37 +1,51 @@
-import { ownSettings } from "./accounts";
+import { commentsOf, isOwnAccount, loadAccount } from "./accounts";
 import type { Env } from "./types";
 
 export const HOUR_MS = 60 * 60 * 1000;
-const USAGE_HIGH_KEY = "ig_usage_high";
+/** A connected account's default (docs/PRODUCT_PLAN.md, 4.4). */
+export const DEFAULT_DM_PER_HOUR = 200;
+/** Each account has its own flag. */
+const usageHighKey = (env: Env, id: string) => (isOwnAccount(env, id) ? "ig_usage_high" : `ig_usage_high:${id}`);
 const USAGE_HIGH_PCT = 80;
 const USAGE_HIGH_TTL_S = 15 * 60;
 
+/** The most DMs per hour any one account can send here. */
+export function serverDmLimit(env: Env): number {
+  const n = Number.parseInt(env.DM_PER_HOUR, 10);
+  return Number.isNaN(n) ? 600 : Math.max(0, n); // "0" stops all DMs
+}
+
+/** An account's hourly limit: what was set in the dashboard, else its default, never above the server's. */
+export function dmLimit(env: Env, igUserId: string, set: number | null): number {
+  const max = serverDmLimit(env);
+  return Math.min(max, set ?? (isOwnAccount(env, igUserId) ? max : DEFAULT_DM_PER_HOUR));
+}
+
 /**
- * Rolling-hour DM budget. Safe without locks because the comments-in
+ * An account's rolling-hour DM budget; other accounts' DMs don't count. Safe without locks because the comments-in
  * consumer runs with max_concurrency = 1. Dry-run sends set dm_sent_at too,
- * so a dry run exercises the same cap. The cap set in the dashboard can only
- * lower the server's.
+ * so a dry run exercises the same cap.
  */
-export async function dmBudgetLeft(env: Env, now: number): Promise<number> {
-  const parsed = Number.parseInt(env.DM_PER_HOUR, 10);
-  const serverLimit = Number.isNaN(parsed) ? 600 : Math.max(0, parsed); // "0" stops all DMs
-  const limit = Math.min(serverLimit, (await ownSettings(env)).dmPerHour ?? serverLimit);
-  const row = await env.DB.prepare("SELECT COUNT(*) AS n FROM comments WHERE dm_sent_at > ?")
-    .bind(now - HOUR_MS)
+export async function dmBudgetLeft(env: Env, now: number, igUserId = env.IG_USER_ID): Promise<number> {
+  const acct = await loadAccount(env, igUserId);
+  if (!acct) return 0;
+  const limit = dmLimit(env, igUserId, acct.dmPerHour);
+  const row = await env.DB.prepare(`SELECT COUNT(*) AS n FROM comments WHERE dm_sent_at > ? AND ${commentsOf(env, igUserId)}`)
+    .bind(now - HOUR_MS, igUserId)
     .first<{ n: number }>();
   return limit - (row?.n ?? 0);
 }
 
-/** Remember for 15 minutes that Meta reported usage above 80%. */
-export async function noteUsage(env: Env, usagePct: number | undefined): Promise<void> {
+/** Remember for 15 minutes that Meta reported usage above 80% for this account. */
+export async function noteUsage(env: Env, igUserId: string, usagePct: number | undefined): Promise<void> {
   if (usagePct !== undefined && usagePct >= USAGE_HIGH_PCT) {
-    await env.TOKENS.put(USAGE_HIGH_KEY, String(usagePct), { expirationTtl: USAGE_HIGH_TTL_S });
+    await env.TOKENS.put(usageHighKey(env, igUserId), String(usagePct), { expirationTtl: USAGE_HIGH_TTL_S });
   }
 }
 
 /** Retry delay when the budget is used up: 5 min, doubled while Meta's usage is high. */
-export async function budgetRetryDelay(env: Env): Promise<number> {
-  const high = await env.TOKENS.get(USAGE_HIGH_KEY);
+export async function budgetRetryDelay(env: Env, igUserId: string): Promise<number> {
+  const high = await env.TOKENS.get(usageHighKey(env, igUserId));
   return high ? 600 : 300;
 }
 

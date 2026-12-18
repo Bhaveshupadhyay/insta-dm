@@ -54,6 +54,7 @@ chmod 600 .env postgres.env migrate.env app.env
 - `postgres.env`: three different passwords (`openssl rand -hex 24` each), the R2 values, and `PGBR_CIPHER_PASS` (`openssl rand -base64 48`).
 - `migrate.env` / `app.env`: the same migrator / app passwords inside the URLs.
 - `app.env`: the Worker's secrets (`IG_APP_SECRET`, `WEBHOOK_VERIFY_TOKEN`, `IG_USER_ID`, `GEMINI_API_KEY`, `ADMIN_TOKEN`, Slack/Telegram…). **Keep `DRY_RUN=true`.**
+- `TOKEN_ENC_KEY` in `app.env` (`openssl rand -base64 32`) encrypts creators' tokens. If the Worker already has one, use the same: the accounts you import were encrypted with it.
 - `certs/`: the origin certificate and its key from section 2:
   ```bash
   mkdir -m 700 certs && nano certs/origin.pem && nano certs/origin.key && chmod 600 certs/*
@@ -61,7 +62,7 @@ chmod 600 .env postgres.env migrate.env app.env
 
 One `VAR=value` per line, no comment after a value.
 
-**Put a copy of `PGBR_CIPHER_PASS` and the three passwords in your password manager now.** Without the cipher pass no backup can be restored, and the copy on the VPS is lost with the VPS.
+**Put a copy of `PGBR_CIPHER_PASS`, `TOKEN_ENC_KEY` and the three passwords in your password manager now.** Without the cipher pass no backup can be restored, and the copy on the VPS is lost with the VPS.
 
 ## 4. Start
 
@@ -205,7 +206,7 @@ Only one side may post at any moment. So both sides stop processing first, the V
      "SELECT comment_id, dm_status, reply_status FROM comments WHERE dm_status = 'sending' OR reply_status = 'posting'"
    ```
    The export below writes such a DM as `failed` (never sent again automatically); a `posting` reply blocks any other reply to that comment.
-3. **Copy the VPS's state into D1.** Comments, DM recipients and thread summaries from the cutover time you noted in step 6 (or 0 for everything); accounts, Reels, calls to action and the audit log whole. It also removes from D1 the connected accounts (with their tokens), Reels and data that creators deleted on the VPS, so don't let the Worker post, or move `insta.makable.tech` back, before this is done:
+3. **Copy the VPS's state into D1.** Comments, DM recipients and thread summaries from the cutover time you noted in step 6 (or 0 for everything); accounts, Reels, calls to action and the audit log whole. It also removes from D1 the connected accounts (with their tokens), Reels and data that creators deleted on the VPS, so don't let the Worker post, or move `insta.makable.tech` back, before this is done. The Worker needs the VPS's `TOKEN_ENC_KEY` to read the tokens, and D1 the latest migrations (`npm run db:migrate:remote`):
    ```bash
    # on the VPS, from deploy/
    docker compose run --rm --no-deps -T migrate node scripts/export-vps-to-d1.mjs <cutover_ms> > ~/vps-to-d1.sql
@@ -213,7 +214,7 @@ Only one side may post at any moment. So both sides stop processing first, the V
    scp insta@<vps>:~/vps-to-d1.sql .
    tail -1 vps-to-d1.sql     # must be "-- end"; if not, the file was cut off: export again
    npx wrangler d1 execute insta-dm --remote --file vps-to-d1.sql
-   rm vps-to-d1.sql && ssh insta@<vps> rm vps-to-d1.sql     # it holds access tokens
+   rm vps-to-d1.sql && ssh insta@<vps> rm vps-to-d1.sql     # it holds access tokens (encrypted)
    ```
    A VPS row replaces the D1 row when it records a real send (a DM sent or attempted, a reply sent or being posted) or is newer, so D1 ends with the VPS's final state for every comment it answered.
 4. **Retire replies queued before cutover.** Their messages may still be in the Worker's paused `public-replies` queue and would post on resume, days late. The replies consumer posts only a row still `queued`, so skip those rows first:
@@ -234,6 +235,19 @@ git pull && docker compose up -d --build                   # deploy; migrate run
 ```
 
 The admin API (`/admin/*`) is the same as on the Worker (README).
+
+## Upgrading to several accounts
+
+Once, on a database made before phase 2. A new one has the role already (`deploy/postgres/initdb/10-roles.sh`), and without it the migration stops and changes nothing.
+
+1. Create the dashboard's role, as the superuser:
+   ```bash
+   docker compose exec -u postgres postgres psql -d insta -c "CREATE ROLE insta_api NOLOGIN" -c "GRANT insta_api TO insta_app WITH INHERIT FALSE, SET TRUE"
+   ```
+2. Add `TOKEN_ENC_KEY` to `app.env` (section 3). Without it `/connect` and the dashboard are off.
+3. `git pull && docker compose up -d --build`. Within 15 minutes the worker encrypts the tokens already stored.
+
+Backups made before this still hold those tokens unencrypted (inside the encrypted repository), until they expire.
 
 ## Develop and test locally
 

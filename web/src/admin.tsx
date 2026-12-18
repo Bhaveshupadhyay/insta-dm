@@ -55,6 +55,7 @@ function ServerCard({ paused, dead, act }: { paused: string | null; dead: number
 type Account = ApiAdmin["accounts"][number];
 
 function stateOf(a: Account): string {
+  if (a.paused_by === "token") return "Paused: must connect again";
   if (a.paused_by) return `Paused by ${a.paused_by === "operator" ? "you" : "creator"}`;
   return a.webhooks ? "Active" : "No webhooks";
 }

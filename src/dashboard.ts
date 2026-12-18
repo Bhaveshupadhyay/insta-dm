@@ -18,7 +18,7 @@
  *
  * Disconnecting (which deletes the account's data) is POST /account/disconnect.
  */
-import { audit, isOwnAccount, REEL_OF } from "./accounts";
+import { audit, isOwnAccount, REEL_OF, stopped } from "./accounts";
 import { analyseGivenScript, body, HttpError, MAX_DM_CHARS, parseMaxThreadReplies, pause, reanalyze, replayDlq, resume, safeParse, stats, uploadReelVideo, waitsForScript } from "./admin";
 import type { ActivityFilter, ApiAccount, ApiActivity, ApiAdmin, ApiComment, ApiCta, ApiMe, ApiReel, ApiReelDetail } from "./api-types";
 import { discoverReels, importReels } from "./discover";
@@ -26,6 +26,7 @@ import { MAX_SCRIPT_CHARS } from "./generate";
 import { getTokenRecord, PAUSED_KEY } from "./instagram";
 import { log } from "./log";
 import { connectionAccounts, getAccount, loginConfigured, sameOrigin, sessionAccount, sessionCookie, type AccountRow } from "./onboarding";
+import { dmLimit, serverDmLimit } from "./ratelimit";
 import { dmsEnabled, isDryRun, type CtaRow, type Env, type ReelRow } from "./types";
 import { DEFAULT_VOICE, EXAMPLE_REPLIES, parseVoice, VOICE_FORMS, VOICE_LANGUAGES, type Voice } from "./voice";
 import { resetReelCache } from "./webhook";
@@ -40,7 +41,13 @@ const json = (data: unknown, status = 200, headers: HeadersInit = {}) =>
 
 interface Ctx {
   request: Request;
+  /**
+   * On Postgres its DB shows this account's rows only, and no token, whatever the SQL
+   * says (row-level security). On the operator's routes it is the same as `server`.
+   */
   env: Env;
+  /** Every account's rows: only for the session's own connection and calls to Instagram. */
+  server: Env;
   url: URL;
   account: AccountRow;
   /** The :id in the path. */
@@ -91,7 +98,8 @@ export async function handleDashboard(request: Request, env: Env): Promise<Respo
   if (!found) return json({ error: "not found" }, 404);
   try {
     const account = await signedIn(request, env, url, found.route);
-    return await found.handler({ request, env, url, account, id: found.id });
+    const tenant = found.route.includes(" /admin") || !env.tenantDb ? env : { ...env, DB: env.tenantDb(account.ig_user_id) };
+    return await found.handler({ request, env: tenant, server: env, url, account, id: found.id });
   } catch (err) {
     if (err instanceof HttpError) return json({ error: err.message }, err.status);
     log("error", "dashboard.error", { route: found.route, error: String(err) });
@@ -118,18 +126,13 @@ async function signedIn(request: Request, env: Env, url: URL, route: string): Pr
 
 const accountOut = (a: AccountRow): ApiAccount => ({ id: a.ig_user_id, username: a.username, name: a.name, picture: a.profile_picture_url });
 
-function serverDmLimit(env: Env): number {
-  const n = Number.parseInt(env.DM_PER_HOUR, 10);
-  return Number.isNaN(n) ? 600 : Math.max(0, n);
-}
-
 /** The server's own account answers with src/voice.ts until it saves a voice here. */
 const defaultVoice = (env: Env, id: string): Voice =>
   isOwnAccount(env, id) ? { ...DEFAULT_VOICE, forms: "masculine", examples: EXAMPLE_REPLIES } : DEFAULT_VOICE;
 
-async function me({ env, account }: Ctx): Promise<ApiMe> {
+async function me({ env, server, account }: Ctx): Promise<ApiMe> {
   const own = isOwnAccount(env, account.ig_user_id);
-  const others = (await connectionAccounts(env, account)).filter((a) => a.ig_user_id !== account.ig_user_id);
+  const others = (await connectionAccounts(server, account)).filter((a) => a.ig_user_id !== account.ig_user_id);
   const max = serverDmLimit(env);
   return {
     account: {
@@ -141,25 +144,25 @@ async function me({ env, account }: Ctx): Promise<ApiMe> {
     others: others.map(accountOut),
     operator: own,
     own_username: [account, ...others].find((a) => isOwnAccount(env, a.ig_user_id))?.username ?? null,
-    live: own,
+    live: true,
     dms_live: dmsEnabled(env),
     dry_run: isDryRun(env),
-    server_paused: (await env.TOKENS.get(PAUSED_KEY)) !== null,
+    server_paused: (await stopped(env, account.ig_user_id)) !== null,
     settings: {
       voice: parseVoice(account.voice),
       voice_default: defaultVoice(env, account.ig_user_id),
-      dm_per_hour: Math.min(account.dm_per_hour ?? max, max),
+      dm_per_hour: dmLimit(env, account.ig_user_id, account.dm_per_hour),
       dm_per_hour_max: max,
       paused_by: account.paused_at ? (account.paused_by ?? "creator") : null,
     },
   };
 }
 
-async function switchAccount({ request, env, account }: Ctx): Promise<Response> {
+async function switchAccount({ request, server, account }: Ctx): Promise<Response> {
   const { id } = await body(request);
-  const target = (await connectionAccounts(env, account)).find((a) => a.ig_user_id === id);
+  const target = (await connectionAccounts(server, account)).find((a) => a.ig_user_id === id);
   if (!target) throw new HttpError(404, "That account isn't part of this connection.");
-  return json({ ok: true }, 200, { "set-cookie": await sessionCookie(env, target) });
+  return json({ ok: true }, 200, { "set-cookie": await sessionCookie(server, target) });
 }
 
 async function saveSettings({ request, env, account }: Ctx): Promise<Response> {
@@ -259,10 +262,10 @@ async function setPaused({ env, account }: Ctx, on: boolean): Promise<Response> 
 async function writePause(env: Env, id: string, by: "creator" | "operator" | null, actor: "creator" | "operator") {
   const now = Date.now();
   // The creator's own change must not undo an operator's pause made a moment ago.
-  const guard = actor === "creator" ? " AND (paused_at IS NULL OR paused_by = 'creator')" : "";
+  const guard = actor === "creator" ? " AND (paused_at IS NULL OR paused_by IS NULL OR paused_by <> 'operator')" : "";
   const at = by ? now : null;
   const [updated] = await env.DB.batch([
-    env.DB.prepare(`UPDATE accounts SET paused_at = ?, paused_by = ?, updated_at = ? WHERE ig_user_id = ?${guard}`).bind(at, by, now, id),
+    env.DB.prepare(`UPDATE accounts SET paused_at = ?, paused_by = ?, pause_reason = NULL, updated_at = ? WHERE ig_user_id = ?${guard}`).bind(at, by, now, id),
     // Only what took effect.
     env.DB.prepare(
       `INSERT INTO audit_log (ig_user_id, actor, action, at)
@@ -387,7 +390,7 @@ export function dmText(message: string, link: string): string {
 }
 
 async function importNow(c: Ctx): Promise<Response> {
-  const { env, account } = c;
+  const { server: env, account } = c; // needs the token, and adds Reels
   const now = Date.now();
   const token = isOwnAccount(env, account.ig_user_id) ? (await getTokenRecord(env))?.access_token : null;
   const found = token ? await discoverReels(env, token, now) : await importReels(env, account.ig_user_id, now);
@@ -551,7 +554,6 @@ async function adminOverview({ env, url }: Ctx): Promise<ApiAdmin> {
     .all<{ owner: string; reels: number; needs_input: number; failed: number }>();
   const none = { reels: 0, needs_input: 0, failed: 0 };
   const byOwner = new Map(reels.map(({ owner, ...n }) => [owner, n]));
-  const max = serverDmLimit(env);
   const s = await stats(env, url);
   return {
     accounts: await Promise.all(
@@ -562,7 +564,7 @@ async function adminOverview({ env, url }: Ctx): Promise<ApiAdmin> {
         token_expires_at: a.token_expires_at,
         webhooks: Boolean(a.webhooks_subscribed),
         paused_by: a.paused_at ? (a.paused_by ?? "creator") : null,
-        dm_per_hour: Math.min(a.dm_per_hour ?? max, max),
+        dm_per_hour: dmLimit(env, a.ig_user_id, a.dm_per_hour),
         ...(byOwner.get(a.ig_user_id) ?? none),
         analyses_today: await analysesToday(env, a.ig_user_id),
       })),

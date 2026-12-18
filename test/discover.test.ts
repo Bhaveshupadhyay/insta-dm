@@ -82,7 +82,7 @@ describe("discoverReels", () => {
 
     pages[""] = { data: [reel("r-1")], paging: { next: "x", cursors: { after: "two" } } };
     spy.mockImplementation(async (input) => (after(input) ? Response.json({ error: { code: 190 } }, { status: 400 }) : Response.json(pages[""])));
-    expect(await discoverReels(withKey().e, "tok", Date.now())).toMatchObject({ added: ["r-1"], failed: true });
+    expect(await discoverReels(withKey().e, "tok", Date.now())).toMatchObject({ added: ["r-1"], failed: { outcome: expect.not.stringMatching("^ok$") } });
   });
 
   it("finds a Reel behind more than 100 recent posts, and looks up more than 100 at once", async () => {

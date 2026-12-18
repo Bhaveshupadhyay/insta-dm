@@ -1,6 +1,6 @@
 import { createExecutionContext, createMessageBatch, env, getQueueResult } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ownSettings } from "../src/accounts";
+import { loadAccount } from "../src/accounts";
 import { resume } from "../src/admin";
 import { analyzeReel } from "../src/analyze";
 import type { ApiActivity, ApiAdmin, ApiMe, ApiReel, ApiReelDetail } from "../src/api-types";
@@ -139,7 +139,7 @@ describe("access", () => {
 
 describe("account", () => {
   it("says what is live", async () => {
-    expect(await ok<ApiMe>("GET", "/api/me", { as: A })).toMatchObject({ operator: false, live: false, settings: { voice: null, voice_default: { forms: "neutral" }, paused_by: null } });
+    expect(await ok<ApiMe>("GET", "/api/me", { as: A })).toMatchObject({ operator: false, live: true, settings: { voice: null, voice_default: { forms: "neutral" }, paused_by: null } });
     expect(await ok<ApiMe>("GET", "/api/me", { as: OWN })).toMatchObject({ operator: true, live: true, settings: { voice_default: { forms: "masculine" } } });
   });
 
@@ -319,27 +319,26 @@ describe("connected creators' Reels", () => {
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
-  it("are never answered with the server's token", async () => {
+  it("are answered with their own token, never the server's", async () => {
     await env.DB.prepare("UPDATE reels SET dm_template = 'A link', enabled = 1 WHERE media_id = 'reel-a'").run();
     await env.TOKENS.put("ig_token", "own-token");
 
-    // The webhook doesn't queue their comments,
+    // A delivery signed by the server's own app says nothing about them,
     const send = vi.spyOn(env.COMMENTS_Q, "sendBatch");
     const payload = JSON.stringify({ object: "instagram", entry: [{ id: A, time: Date.now() / 1000, changes: [{ field: "comments", value: { id: "cx", text: "link", from: { id: "u1" }, media: { id: "reel-a" } } }] }] });
     const hook = new Request(`${ORIGIN}/webhook`, { method: "POST", body: payload, headers: { "x-hub-signature-256": await sign(payload) } });
     expect((await worker.fetch(hook as Request<unknown, IncomingRequestCfProperties>, env, createExecutionContext())).status).toBe(200);
     expect(send).not.toHaveBeenCalled();
 
-    // the consumer skips one that got there anyway,
+    // and the consumer and the sweep work as the owner.
     const spy = stubFetch(() => Response.json({ data: [] }));
     await consume(comment({ media_id: "reel-a" }), gemEnv({ DRY_RUN: "false" }));
-    expect(await commentRow("c1")).toMatchObject({ dm_status: "skipped", last_error: "reel_disabled" });
-    expect(callsTo(spy, "/messages")).toHaveLength(0);
-
-    // and the sweep doesn't read them.
+    expect(await commentRow("c1")).toMatchObject({ dm_status: "sent" });
     await sweep(env, Date.now());
-    expect(callsTo(spy, "own-reel/comments")).toHaveLength(1);
-    expect(callsTo(spy, "reel-a/comments")).toHaveLength(0);
+    const token = (part: string) => callsTo(spy, part).map((c) => new Headers((c[1] as RequestInit).headers).get("authorization"));
+    expect(token("/messages")).toEqual([`Bearer token-${A}`]);
+    expect(token("reel-a/comments")).toEqual([`Bearer token-${A}`]);
+    expect(token("own-reel/comments")).toEqual(["Bearer own-token"]);
   });
 
   it("are deleted with everything else when the creator disconnects, and nobody else's are", async () => {
@@ -368,7 +367,7 @@ describe("connected creators' Reels", () => {
     expect(await status("")).toContain("Reels, comments and settings are deleted");
     expect(await getAccount(env, OWN)).toBeNull();
     expect(await reel("own-reel")).not.toBeNull();
-    expect(await ownSettings(env)).toMatchObject({ connected: false, paused: true });
+    expect(await loadAccount(env, null)).toMatchObject({ storedToken: null, paused: true });
   });
 });
 
@@ -377,8 +376,10 @@ describe("a disconnect, when something else happens at the same time", () => {
 
   /** `meanwhile` runs between what a request reads and the batch it then writes. */
   const racing = (meanwhile: () => Promise<unknown>): Env => {
-    const batch = (statements: D1PreparedStatement[]) => meanwhile().then(() => env.DB.batch(statements));
-    return { ...env, DB: { prepare: env.DB.prepare.bind(env.DB), batch } as unknown as D1Database };
+    const race = (db: D1Database) =>
+      ({ prepare: db.prepare.bind(db), batch: (statements: D1PreparedStatement[]) => meanwhile().then(() => db.batch(statements)) }) as unknown as D1Database;
+    const e: Env = env;
+    return { ...e, DB: race(e.DB), tenantDb: e.tenantDb && ((id) => race(e.tenantDb!(id))) };
   };
   const disconnectOwn = (e: Env) => call("POST", "/account/disconnect", { as: OWN }, e);
   const pausedBy = (by: unknown) => () => env.DB.prepare("UPDATE accounts SET paused_at = 5, paused_by = ? WHERE ig_user_id = ?").bind(by, OWN).run();
@@ -405,7 +406,7 @@ describe("a disconnect, when something else happens at the same time", () => {
         await env.DB.prepare("UPDATE audit_log SET at = at + 1000").run(); // later than the disconnect began
       }),
     );
-    expect(await ownSettings(env)).toMatchObject({ connected: false, paused: true });
+    expect(await loadAccount(env, null)).toMatchObject({ storedToken: null, paused: true });
   });
 
   it("the operator's resume ends only the pause it was for, however late it is stored", async () => {
@@ -418,9 +419,9 @@ describe("a disconnect, when something else happens at the same time", () => {
     await disconnectOwn(racing(pausedBy("creator")));
     await env.DB.prepare("INSERT INTO audit_log (ig_user_id, actor, action, detail, at) VALUES (?, 'operator', 'resume', ?, ?)").bind(OWN, late, Date.now()).run();
     await env.DB.prepare("UPDATE audit_log SET at = 1000").run(); // both disconnects in the same millisecond
-    expect((await ownSettings(env)).paused).toBe(true);
+    expect((await loadAccount(env, null))!.paused).toBe(true);
     await resume(env);
-    expect((await ownSettings(env)).paused).toBe(false);
+    expect((await loadAccount(env, null))!.paused).toBe(false);
   });
 
   it("the operator's resume of the server leaves a connected account's pause alone", async () => {
@@ -434,7 +435,7 @@ describe("a disconnect, when something else happens at the same time", () => {
     await pausedBy("creator")();
     const res = await call("POST", "/api/resume", { as: OWN }, racing(() => disconnectOwn(env)));
     expect(res.status).toBe(409);
-    expect(await ownSettings(env)).toMatchObject({ connected: false, paused: true });
+    expect(await loadAccount(env, null)).toMatchObject({ storedToken: null, paused: true });
   });
 
   it("a creator's resume just after the operator paused fails and isn't recorded", async () => {
@@ -448,7 +449,7 @@ describe("a disconnect, when something else happens at the same time", () => {
     await disconnectOwn(racing(pausedBy("creator")));
     await addAccount(OWN);
     await disconnectOwn(env);
-    expect((await ownSettings(env)).paused).toBe(false);
+    expect((await loadAccount(env, null))!.paused).toBe(false);
   });
 
   it.each([A, OWN])("leaves a new connection of the account and its data alone (%s)", async (as) => {
