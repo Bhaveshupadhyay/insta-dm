@@ -13,6 +13,7 @@
  *   POST /admin/replay-dlq {limit?}      POST /admin/discard-dlq {limit?}
  *   POST /admin/sweep                    run the hourly sweep now (new Reels + missed comments)
  */
+import { isOwnAccount } from "./accounts";
 import { queueAnalysis } from "./analyze";
 import { EXPIRE_AFTER_MS } from "./consumer";
 import { buildSummary, sweep } from "./cron";
@@ -405,10 +406,11 @@ async function decideReview(env: Env, commentId: string, b: Record<string, unkno
     `UPDATE comments SET dm_status = 'pending', label = 'wants_link', label_source = 'manual', confidence = 1,
        last_error = 'review:approved', updated_at = ?
      WHERE comment_id = ? AND dm_status = 'review' AND commented_at > ?
-     RETURNING comment_id, media_id, user_id, username, text, commented_at`,
+     RETURNING comment_id, media_id, user_id, username, text, commented_at,
+       (SELECT ig_user_id FROM reels WHERE reels.media_id = comments.media_id) AS owner`,
   )
     .bind(now, commentId, now - EXPIRE_AFTER_MS)
-    .first<{ comment_id: string; media_id: string; user_id: string; username: string | null; text: string | null; commented_at: number }>();
+    .first<{ comment_id: string; media_id: string; user_id: string; username: string | null; text: string | null; commented_at: number; owner: string | null }>();
   if (!row) throw new HttpError(409, "comment is not waiting for review, or is too old to DM");
   const msg: CommentMessage = {
     comment_id: row.comment_id,
@@ -417,6 +419,7 @@ async function decideReview(env: Env, commentId: string, b: Record<string, unkno
     username: row.username,
     text: row.text,
     ts: row.commented_at,
+    ...(row.owner && !isOwnAccount(env, row.owner) ? { account_id: row.owner } : {}),
   };
   await env.COMMENTS_Q.send(msg, { contentType: "json" });
   log("info", "admin.review_dm", { comment_id: commentId });

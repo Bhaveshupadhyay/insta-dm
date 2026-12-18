@@ -15,7 +15,8 @@
  *
  * Needs LOGIN_APP_ID and LOGIN_APP_SECRET (the Makable DM Meta app's App ID and App secret,
  * under App settings → Basic; not an Instagram app ID), LOGIN_CONFIG_ID (the Facebook Login
- * for Business configuration marked "Instagram Login Compatible") and SESSION_SECRET.
+ * for Business configuration marked "Instagram Login Compatible"), SESSION_SECRET and
+ * TOKEN_ENC_KEY, which encrypts the tokens we store.
  * Without them /connect says it isn't set up and nothing else answers.
  *
  * The redirect URL is this Worker's origin + /auth/instagram/callback; it must be saved
@@ -27,13 +28,13 @@
  * configuration) never expires. It stops working if they remove the app from their
  * portfolio; then they connect again.
  */
-import { audit, deleteAccountData, isOwnAccount } from "./accounts";
+import { audit, deleteAccountData, isOwnAccount, pauseOwn } from "./accounts";
 import { notify } from "./alerts";
 import { importReels } from "./discover";
-import { PAUSED_KEY } from "./instagram";
 import { log } from "./log";
 import type { Env } from "./types";
-import { safeEqual } from "./webhook";
+import { decryptToken, encryptToken, tokenKeySet } from "./token-crypto";
+import { resetReelCache, safeEqual } from "./webhook";
 
 /** What the login configuration asks for. The configuration enforces them; we only show them. */
 export const SCOPES = ["instagram_basic", "instagram_manage_comments", "instagram_manage_messages"] as const;
@@ -64,6 +65,7 @@ export interface AccountRow {
   name: string | null;
   account_type: string | null;
   profile_picture_url: string | null;
+  /** As stored: encrypted (src/token-crypto.ts). */
   access_token: string;
   token_expires_at: number | null;
   permissions: string | null;
@@ -74,14 +76,16 @@ export interface AccountRow {
   voice: string | null;
   dm_per_hour: number | null;
   paused_at: number | null;
-  paused_by: "creator" | "operator" | null;
+  /** token: Instagram refused its token; connecting again lifts it. */
+  paused_by: "creator" | "operator" | "token" | null;
+  pause_reason: string | null;
 }
 
 /** What a login knows about an account; the rest is set in the dashboard, and kept when connecting again. */
-type NewAccount = Omit<AccountRow, "voice" | "dm_per_hour" | "paused_at" | "paused_by">;
+type NewAccount = Omit<AccountRow, "voice" | "dm_per_hour" | "paused_at" | "paused_by" | "pause_reason">;
 
 export const loginConfigured = (env: Env) =>
-  Boolean(env.LOGIN_APP_ID && env.LOGIN_APP_SECRET && env.LOGIN_CONFIG_ID && env.SESSION_SECRET);
+  Boolean(env.LOGIN_APP_ID && env.LOGIN_APP_SECRET && env.LOGIN_CONFIG_ID && env.SESSION_SECRET && tokenKeySet(env));
 
 type Handler = (request: Request, env: Env, url: URL) => Promise<Response> | Response;
 
@@ -320,12 +324,17 @@ function accountRow(token: Token, business: Business, profile: Profile, subscrib
 
 /** 5. Saves all the accounts or, if one fails, none: no token stays behind from a login that didn't finish. */
 async function saveAccounts(env: Env, accounts: NewAccount[]): Promise<NewAccount[]> {
-  const saved = await env.DB.batch<{ connected_at: number }>(accounts.map((account) => upsertAccount(env, account)));
+  const saved = await env.DB.batch<{ connected_at: number }>(await Promise.all(accounts.map((account) => upsertAccount(env, account))));
+  resetReelCache();
   return accounts.map((account, i) => ({ ...account, connected_at: saved[i].results[0]?.connected_at ?? account.connected_at }));
 }
 
-/** Insert, or update an account that is already connected. Connecting again keeps connected_at, and sessions with it. */
-function upsertAccount(env: Env, account: NewAccount): D1PreparedStatement {
+/**
+ * Insert, or update an account that is already connected. Connecting again keeps connected_at, and
+ * sessions with it, and lifts a pause the old token caused.
+ */
+async function upsertAccount(env: Env, account: NewAccount): Promise<D1PreparedStatement> {
+  const sealed = await encryptToken(env, account.ig_user_id, account.access_token);
   return env.DB.prepare(
     `INSERT INTO accounts (ig_user_id, app_user_id, client_business_id, username, name, account_type, profile_picture_url,
                            access_token, token_expires_at, permissions, webhooks_subscribed, connected_at, updated_at)
@@ -336,7 +345,10 @@ function upsertAccount(env: Env, account: NewAccount): D1PreparedStatement {
        account_type = excluded.account_type, profile_picture_url = excluded.profile_picture_url,
        access_token = excluded.access_token, token_expires_at = excluded.token_expires_at,
        permissions = excluded.permissions, webhooks_subscribed = excluded.webhooks_subscribed,
-       updated_at = excluded.updated_at
+       updated_at = excluded.updated_at,
+       paused_at = CASE WHEN accounts.paused_by = 'token' THEN NULL ELSE accounts.paused_at END,
+       pause_reason = CASE WHEN accounts.paused_by = 'token' THEN NULL ELSE accounts.pause_reason END,
+       paused_by = CASE WHEN accounts.paused_by = 'token' THEN NULL ELSE accounts.paused_by END
      RETURNING connected_at`,
   )
     .bind(
@@ -347,7 +359,7 @@ function upsertAccount(env: Env, account: NewAccount): D1PreparedStatement {
       account.name,
       account.account_type,
       account.profile_picture_url,
-      account.access_token,
+      sealed,
       account.token_expires_at,
       account.permissions,
       account.webhooks_subscribed,
@@ -370,12 +382,12 @@ export async function getAccount(env: Env, igUserId: string): Promise<AccountRow
 }
 
 /**
- * Every account of the same connection. One login stores the same token for each account the creator
- * shared; a later login may share fewer, leaving the others with an older token but the same app_user_id.
+ * Every account of the same connection. One login stores the same app_user_id (who its token is) for each
+ * account the creator shared; a later login may share fewer, leaving the others with an older token.
  */
 export async function connectionAccounts(env: Env, account: AccountRow): Promise<AccountRow[]> {
-  const { results } = await env.DB.prepare("SELECT * FROM accounts WHERE access_token = ? OR app_user_id = ? ORDER BY username")
-    .bind(account.access_token, account.app_user_id)
+  const { results } = await env.DB.prepare("SELECT * FROM accounts WHERE ig_user_id = ? OR app_user_id = ? ORDER BY username")
+    .bind(account.ig_user_id, account.app_user_id)
     .all<AccountRow>();
   return results;
 }
@@ -407,11 +419,18 @@ async function disconnect(request: Request, env: Env, url: URL): Promise<Respons
 async function forgetConnection(env: Env, account: AccountRow): Promise<void> {
   const accounts = await connectionAccounts(env, account);
   // Best effort: stop the webhooks before the tokens are forgotten.
-  await Promise.all(
-    accounts.map((a) => callJson(`${graph(env)}/${enc(a.ig_user_id)}/subscribed_apps?access_token=${enc(a.access_token)}`, { method: "DELETE" })),
-  );
+  await Promise.all(accounts.map((a) => unsubscribeWebhooks(env, a)));
   await removeAccounts(env, accounts);
   log("info", "onboarding.disconnected", { ig_user_ids: accounts.map((a) => a.ig_user_id) });
+}
+
+async function unsubscribeWebhooks(env: Env, a: AccountRow): Promise<void> {
+  try {
+    const token = await decryptToken(env, a.ig_user_id, a.access_token);
+    await callJson(`${graph(env)}/${enc(a.ig_user_id)}/subscribed_apps?access_token=${enc(token)}`, { method: "DELETE" });
+  } catch (err) {
+    log("warn", "onboarding.unsubscribe_failed", { ig_user_id: a.ig_user_id, error: String(err) });
+  }
 }
 
 /** Meta's callbacks: userId is an app_user_id or, in case Meta sends it, an Instagram account ID. */
@@ -425,16 +444,15 @@ async function deleteAccounts(env: Env, userId: string): Promise<number> {
 async function removeAccounts(env: Env, accounts: AccountRow[]): Promise<void> {
   if (!accounts.length) return;
   // The server's own account goes on answering comments without its accounts row,
-  // which held its pause: keep it paused with the kill switch.
+  // which held its pause: keep it paused in KV.
   const own = accounts.find((a) => isOwnAccount(env, a.ig_user_id));
-  if (own?.paused_at && !(await env.TOKENS.get(PAUSED_KEY))) {
-    await env.TOKENS.put(PAUSED_KEY, JSON.stringify({ reason: "disconnected_while_paused", at: Date.now() }));
-  }
+  if (own?.paused_at) await pauseOwn(env, "disconnected_while_paused", Date.now());
   await env.DB.batch([
     ...accounts.flatMap((a) => deleteAccountData(env, a.ig_user_id)),
     ...(own ? [audit(env, own.ig_user_id, "creator", "disconnected")] : []),
     ...accounts.map((a) => env.DB.prepare("DELETE FROM accounts WHERE ig_user_id = ?").bind(a.ig_user_id)),
   ]);
+  resetReelCache(); // the webhook stops taking their comments now, not in a minute
 }
 
 // ── Meta's deauthorize and data deletion callbacks ───────────────────────────
@@ -594,7 +612,7 @@ function deletionStatusPage(url: URL): Response {
 
 function notSetUp(): string {
   return `<h1>Instagram sign-in isn't set up yet</h1>
-    <p>This server is missing its login settings (LOGIN_APP_ID, LOGIN_APP_SECRET, LOGIN_CONFIG_ID and SESSION_SECRET).</p>`;
+    <p>This server is missing its login settings (LOGIN_APP_ID, LOGIN_APP_SECRET, LOGIN_CONFIG_ID, SESSION_SECRET and TOKEN_ENC_KEY).</p>`;
 }
 
 function failPage(message: string, status: number, cookies: string[] = []): Response {

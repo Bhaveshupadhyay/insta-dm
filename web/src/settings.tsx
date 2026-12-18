@@ -77,7 +77,7 @@ function DisconnectCard({ me }: { me: ApiMe }) {
     <section className="card">
       <h2>Disconnect and delete my data</h2>
       <p className="muted">Connected on {date(me.account.connected_at)}. This disconnects {names} and deletes the access token, Reels, comments, messages and settings. It can't be undone.</p>
-      {me.live && <p className="hint">@{me.account.username} is this server's own account: its Reels and comments stay, and it keeps answering with the server's token. Use Pause to stop it.</p>}
+      {me.operator && <p className="hint">@{me.account.username} is this server's own account: its Reels and comments stay, and it keeps answering with the server's token. Use Pause to stop it.</p>}
       <form method="post" action="/account/disconnect">
         <Field label={`Type ${me.account.username} to confirm`}>{(p) => <input {...p} autoComplete="off" autoCapitalize="none" value={typed} onChange={(e) => setTyped(e.target.value)} />}</Field>
         <button className="danger" disabled={typed.trim().replace(/^@/, "") !== me.account.username}>Disconnect and delete</button>

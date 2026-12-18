@@ -14,6 +14,9 @@ export default async function setup() {
   if (!admin) throw new Error("TEST_PG_ADMIN_URL is not set (see README: Node tests)");
   const client = new pg.Client({ connectionString: admin });
   await client.connect();
+  // deploy/postgres/initdb/10-roles.sh, for a container made before it had this role.
+  if (!(await client.query("SELECT 1 FROM pg_roles WHERE rolname = 'insta_api'")).rowCount) await client.query("CREATE ROLE insta_api NOLOGIN");
+  await client.query("GRANT insta_api TO insta_app WITH INHERIT FALSE, SET TRUE");
   await client.query(`DROP DATABASE IF EXISTS ${TEST_DB} WITH (FORCE)`);
   await client.query(`CREATE DATABASE ${TEST_DB}`);
   await client.end();

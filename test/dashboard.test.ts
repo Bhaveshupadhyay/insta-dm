@@ -137,7 +137,7 @@ describe("access", () => {
 
 describe("account", () => {
   it("says what is live", async () => {
-    expect(await ok<ApiMe>("GET", "/api/me", { as: A })).toMatchObject({ operator: false, live: false, settings: { voice: null, voice_default: { forms: "neutral" }, paused_by: null } });
+    expect(await ok<ApiMe>("GET", "/api/me", { as: A })).toMatchObject({ operator: false, live: true, settings: { voice: null, voice_default: { forms: "neutral" }, paused_by: null } });
     expect(await ok<ApiMe>("GET", "/api/me", { as: OWN })).toMatchObject({ operator: true, live: true, settings: { voice_default: { forms: "masculine" } } });
   });
 
@@ -281,27 +281,26 @@ describe("connected creators' Reels", () => {
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
-  it("are never answered with the server's token", async () => {
+  it("are answered with their own token, never the server's", async () => {
     await env.DB.prepare("UPDATE reels SET dm_template = 'A link', enabled = 1 WHERE media_id = 'reel-a'").run();
     await env.TOKENS.put("ig_token", "own-token");
 
-    // The webhook doesn't queue their comments,
+    // A delivery signed by the server's own app says nothing about them,
     const send = vi.spyOn(env.COMMENTS_Q, "sendBatch");
     const payload = JSON.stringify({ object: "instagram", entry: [{ id: A, time: Date.now() / 1000, changes: [{ field: "comments", value: { id: "cx", text: "link", from: { id: "u1" }, media: { id: "reel-a" } } }] }] });
     const hook = new Request(`${ORIGIN}/webhook`, { method: "POST", body: payload, headers: { "x-hub-signature-256": await sign(payload) } });
     expect((await worker.fetch(hook as Request<unknown, IncomingRequestCfProperties>, env, createExecutionContext())).status).toBe(200);
     expect(send).not.toHaveBeenCalled();
 
-    // the consumer skips one that got there anyway,
+    // and the consumer and the sweep work as the owner.
     const spy = stubFetch(() => Response.json({ data: [] }));
     await consume(comment({ media_id: "reel-a" }), gemEnv({ DRY_RUN: "false" }));
-    expect(await commentRow("c1")).toMatchObject({ dm_status: "skipped", last_error: "reel_disabled" });
-    expect(callsTo(spy, "/messages")).toHaveLength(0);
-
-    // and the sweep doesn't read them.
+    expect(await commentRow("c1")).toMatchObject({ dm_status: "sent" });
     await sweep(env, Date.now());
-    expect(callsTo(spy, "own-reel/comments")).toHaveLength(1);
-    expect(callsTo(spy, "reel-a/comments")).toHaveLength(0);
+    const token = (part: string) => callsTo(spy, part).map((c) => new Headers((c[1] as RequestInit).headers).get("authorization"));
+    expect(token("/messages")).toEqual([`Bearer token-${A}`]);
+    expect(token("reel-a/comments")).toEqual([`Bearer token-${A}`]);
+    expect(token("own-reel/comments")).toEqual(["Bearer own-token"]);
   });
 
   it("are deleted with everything else when the creator disconnects, and nobody else's are", async () => {

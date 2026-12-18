@@ -18,12 +18,12 @@
  * at login and then on the same 15-minute run. Their automation starts off:
  * the creator turns it on in the dashboard.
  */
-import { accountToken, envFor, isOwnAccount } from "./accounts";
+import { isOwnAccount, loadAccount, pauseOnTokenError, stopped } from "./accounts";
 import { notify } from "./alerts";
 import { captionScript } from "./analysis";
 import { mediaColumns, queueAnalysis } from "./analyze";
 import { EXPIRE_AFTER_MS } from "./consumer";
-import { getMedia, getTokenRecord, listRecentMedia, parseIgTime, PAUSED_KEY, type IgMedia } from "./instagram";
+import { getMedia, listRecentMedia, parseIgTime, type IgMedia, type IgResult } from "./instagram";
 import { log } from "./log";
 import type { Env, ReelRow } from "./types";
 import { resetReelCache } from "./webhook";
@@ -35,6 +35,8 @@ export interface DiscoverResult {
   added: string[];
   /** Reels whose analysis was queued: the new ones, and known ones never analysed. */
   queued: string[];
+  /** Instagram's answer, when it wouldn't list the posts. */
+  failed?: IgResult;
 }
 
 export function isReel(m: IgMedia): boolean {
@@ -54,8 +56,8 @@ export async function discoverReels(env: Env, token: string, now: number, owner:
   const out: DiscoverResult = { added: [], queued: [] };
   const { result, media } = await listRecentMedia(env, token);
   if (result.outcome !== "ok") {
-    log("warn", "discover.list_failed", { outcome: result.outcome, status: result.status, code: result.code });
-    return out;
+    log("warn", "discover.list_failed", { outcome: result.outcome, status: result.status, code: result.code, owner });
+    return { ...out, failed: result };
   }
 
   const reels = media.filter((m) => isNewReel(m, now));
@@ -84,8 +86,16 @@ export async function discoverReels(env: Env, token: string, now: number, owner:
 export async function importReels(env: Env, igUserId: string, now: number): Promise<DiscoverResult | null> {
   if (isOwnAccount(env, igUserId)) return null; // found with the server's own token
   try {
-    const token = await accountToken(env, igUserId);
-    return token ? await discoverReels(envFor(env, igUserId), token, now, igUserId) : null;
+    const acct = await loadAccount(env, igUserId);
+    const token = await acct?.token();
+    if (!acct || !token) return null;
+    const found = await discoverReels(acct.api, token, now, igUserId);
+    // A dead token. A missing permission shows when something is sent or read.
+    if (found.failed?.outcome === "auth") {
+      const reason = `discover:auth:${found.failed.code}`;
+      await pauseOnTokenError(env, acct, reason, now, { event: "discover.setup_error", text: reason });
+    }
+    return found;
   } catch (err) {
     log("error", "discover.import_failed", { ig_user_id: igUserId, error: String(err) });
     return null;
@@ -102,16 +112,18 @@ export async function discoverForConnectedAccounts(env: Env, now: number): Promi
 /**
  * A comment arrived on a post the webhook didn't know: add the post if it is a
  * new Reel. "ignore": it isn't one, or nothing may be sent now (the timed runs
- * find it later). "retry": Instagram couldn't tell.
+ * find it later). "retry": Instagram couldn't tell. `owner` is the connected
+ * account the comment came to; null = the server's own.
  */
-export async function ensureReel(env: Env, mediaId: string, now: number): Promise<"known" | "ignore" | "retry"> {
+export async function ensureReel(env: Env, mediaId: string, now: number, owner: string | null = null): Promise<"known" | "ignore" | "retry"> {
   if (await env.DB.prepare("SELECT 1 AS x FROM reels WHERE media_id = ?").bind(mediaId).first()) return "known";
   const notReelKey = `not_a_reel:${mediaId}`;
-  if ((await env.TOKENS.get(PAUSED_KEY)) || (await env.TOKENS.get(notReelKey))) return "ignore";
-  const token = (await getTokenRecord(env))?.access_token;
+  const acct = await loadAccount(env, owner);
+  if (!acct || (!acct.own && acct.paused) || (await stopped(env, acct.id)) || (await env.TOKENS.get(notReelKey))) return "ignore";
+  const token = await acct.token();
   if (!token) return "ignore";
 
-  const { result, media } = await getMedia(env, token, mediaId);
+  const { result, media } = await getMedia(acct.api, token, mediaId);
   if (!media && result.outcome !== "permanent") {
     log("warn", "discover.lookup_failed", { media_id: mediaId, outcome: result.outcome, status: result.status, code: result.code });
     return "retry";
@@ -120,7 +132,7 @@ export async function ensureReel(env: Env, mediaId: string, now: number): Promis
     await env.TOKENS.put(notReelKey, "1", { expirationTtl: NOT_A_REEL_TTL_S });
     return "ignore";
   }
-  await addReel(env, media, now);
+  await addReel(env, media, now, owner);
   if (env.GEMINI_API_KEY) await queueAnalysis(env, mediaId, now, { onlyNew: true });
   log("info", "discover.from_comment", { media_id: mediaId });
   return "known";
@@ -138,8 +150,8 @@ async function addReel(env: Env, m: IgMedia, now: number, owner: string | null =
     .bind(m.id, titleFrom(m.caption), captionScript(m.caption), owner ? 0 : 1, now, c.permalink, c.caption, c.thumbnail_url, c.posted_at, owner)
     .run();
   if (!meta.changes) return false;
-  if (owner) return true; // the creator sees it in the dashboard
   resetReelCache(); // before anything can fail: the webhook should know the Reel from now on
+  if (owner) return true; // the creator sees it in the dashboard
   await notify(
     env,
     "discover.reel_added",

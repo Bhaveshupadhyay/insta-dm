@@ -84,6 +84,13 @@ export interface Env {
   LOGIN_APP_SECRET?: string;
   LOGIN_CONFIG_ID?: string;
   SESSION_SECRET?: string;
+  /**
+   * Encrypts connected accounts' access tokens (src/token-crypto.ts): 32 bytes in base64,
+   * `openssl rand -base64 32`. /connect needs it too. Keep a copy outside the server and its backups.
+   */
+  TOKEN_ENC_KEY?: string;
+  /** Postgres only: a DB that shows one account's rows and no others (row-level security, server/d1.ts). */
+  tenantDb?: (igUserId: string) => D1Database;
   /** The built dashboard, dist/web (web/, served by src/app-shell.ts). */
   ASSETS?: { fetch(request: Request): Promise<Response> };
 }
@@ -101,6 +108,8 @@ export interface CommentMessage {
   parent_id?: string | null;
   /** The webhook didn't know the Reel: the consumer looks it up first (src/discover.ts, ensureReel). */
   unknown_reel?: true;
+  /** The connected account it belongs to; absent = the server's own. */
+  account_id?: string;
 }
 
 /** What the comments consumer puts on the public-replies queue. */

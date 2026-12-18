@@ -16,13 +16,13 @@ export interface ApiMe {
   others: ApiAccount[];
   /** You run this server: the Admin page is yours. */
   operator: boolean;
-  /** Comments on this account are answered. False for connected accounts until phase 2 is done. */
+  /** Comments on this account are answered: every connected account's are, once its Reels are switched on. */
   live: boolean;
   /** Link DMs are switched on for this server. */
   dms_live: boolean;
   /** Nothing is really sent. */
   dry_run: boolean;
-  /** The operator's kill switch is on. */
+  /** Sending is stopped for this account from outside its settings: the operator's kill switch, or for the server's own account a token error. */
   server_paused: boolean;
   settings: {
     /** null: not chosen yet; voice_default is what is used meanwhile. */
@@ -30,7 +30,7 @@ export interface ApiMe {
     voice_default: Voice;
     dm_per_hour: number;
     dm_per_hour_max: number;
-    paused_by: "creator" | "operator" | null;
+    paused_by: "creator" | "operator" | "token" | null;
   };
 }
 
@@ -98,7 +98,7 @@ export interface ApiAdmin {
       connected_at: number;
       token_expires_at: number | null;
       webhooks: boolean;
-      paused_by: "creator" | "operator" | null;
+      paused_by: "creator" | "operator" | "token" | null;
       dm_per_hour: number;
       reels: number;
       needs_input: number;

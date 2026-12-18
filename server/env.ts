@@ -6,7 +6,7 @@
 import type { PgBoss } from "pg-boss";
 import type pg from "pg";
 import type { Env } from "../src/types";
-import { d1 } from "./d1";
+import { d1, tenantD1 } from "./d1";
 import { kv } from "./kv";
 import { queue } from "./queues";
 
@@ -48,6 +48,7 @@ const KEYS = [
   "LOGIN_APP_SECRET",
   "LOGIN_CONFIG_ID",
   "SESSION_SECRET",
+  "TOKEN_ENC_KEY",
 ];
 
 const REQUIRED = ["IG_APP_SECRET", "WEBHOOK_VERIFY_TOKEN", "IG_USER_ID"];
@@ -68,6 +69,10 @@ export function buildEnv(pool: pg.Pool, boss: PgBoss, vars = readVars()): Env {
   return {
     ...vars,
     DB: d1(pool),
+    // Read when it is called: the tests fill in IG_USER_ID after this.
+    tenantDb(this: Env, accountId: string) {
+      return tenantD1(pool, { accountId, ownAccountId: this.IG_USER_ID });
+    },
     TOKENS: kv(pool),
     COMMENTS_Q: queue(boss, "comments-in"),
     REPLIES_Q: queue(boss, "public-replies"),

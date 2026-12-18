@@ -42,7 +42,7 @@ export function AdminPage() {
                   <td>@{a.username}{a.own && <span className="muted"> (yours)</span>}</td>
                   <td>{date(a.connected_at)}</td>
                   <td>{a.reels}</td><td>{a.needs_input}</td><td>{a.failed}</td><td>{a.analyses_today}</td><td>{a.dm_per_hour}/h</td>
-                  <td>{a.paused_by ? `Paused by ${a.paused_by === "operator" ? "you" : "creator"}` : a.webhooks ? "Active" : "No webhooks"}</td>
+                  <td>{a.paused_by === "token" ? "Paused: must connect again" : a.paused_by ? `Paused by ${a.paused_by === "operator" ? "you" : "creator"}` : a.webhooks ? "Active" : "No webhooks"}</td>
                   <td><button className="secondary small" disabled={act.busy} onClick={() => act.run(`/accounts/${a.id}/${a.paused_by ? "resume" : "pause"}`)}>{a.paused_by ? "Resume" : "Pause"}</button></td>
                 </tr>
               ))}

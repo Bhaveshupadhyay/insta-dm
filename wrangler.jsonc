@@ -65,7 +65,7 @@
     "FB_API_VERSION": "v27.0",
     // Onboarding (/connect) with the Instagram API with Unified Login: the Makable DM Meta app
     // and its Facebook Login for Business configuration ("Makable DM creator connect", Instagram
-    // Login Compatible). Neither is secret. LOGIN_APP_SECRET and SESSION_SECRET are secrets.
+    // Login Compatible). Neither is secret. LOGIN_APP_SECRET, SESSION_SECRET and TOKEN_ENC_KEY are secrets.
     "LOGIN_APP_ID": "1251014617275139",
     "LOGIN_CONFIG_ID": "1146801281448686",
     // This app is on Unified login, whose tokens (EAA…) only graph.facebook.com accepts.

@@ -55,7 +55,9 @@ export class PgStatement {
 
   /** Runs on `on` (a transaction's client) or the pool. */
   async execute(on?: Queryable): Promise<pg.QueryResult> {
-    return (on ?? this.db.pool).query(toPgPlaceholders(this.sql), this.params as unknown[]);
+    const run = (q: Queryable) => q.query(toPgPlaceholders(this.sql), this.params as unknown[]);
+    if (on) return run(on);
+    return this.db.tenant ? this.db.transaction(run) : run(this.db.pool);
   }
 
   async first<T = Record<string, unknown>>(column?: string): Promise<T | null> {
@@ -83,8 +85,28 @@ export class PgStatement {
   }
 }
 
+/** Whose rows a dashboard request may touch. */
+export interface Tenant {
+  accountId: string;
+  /** The server's own account, whose Reels have no owner. */
+  ownAccountId: string;
+}
+
+/** The role the dashboard's statements run as (server/migrations/006_multi_account.sql). */
+export const TENANT_ROLE = "insta_api";
+
+/** LOCAL, so the pooled connection is insta_app again after COMMIT or ROLLBACK. */
+async function limitTo(client: Queryable, t: Tenant) {
+  await client.query("SELECT set_config('app.account_id', $1, true), set_config('app.own_account_id', $2, true)", [t.accountId, t.ownAccountId]);
+  await client.query(`SET LOCAL ROLE ${TENANT_ROLE}`);
+}
+
 export class PgD1 {
-  constructor(readonly pool: pg.Pool) {}
+  constructor(
+    readonly pool: pg.Pool,
+    /** Set: every statement runs as insta_api, limited to this account's rows. */
+    readonly tenant?: Tenant,
+  ) {}
 
   prepare(sql: string): PgStatement {
     return new PgStatement(this, sql);
@@ -92,15 +114,23 @@ export class PgD1 {
 
   /** All statements in one transaction, like D1's batch(). */
   async batch(statements: PgStatement[]) {
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
+    return this.transaction(async (client) => {
       const out = [];
       for (const s of statements) {
         const started = Date.now();
         const res = await s.execute(client);
         out.push({ success: true as const, results: res.rows, meta: meta(res, started) });
       }
+      return out;
+    });
+  }
+
+  async transaction<T>(fn: (client: Queryable) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      if (this.tenant) await limitTo(client, this.tenant);
+      const out = await fn(client);
       await client.query("COMMIT");
       return out;
     } catch (err) {
@@ -112,6 +142,7 @@ export class PgD1 {
   }
 
   async exec(sql: string) {
+    if (this.tenant) throw new Error("exec() is not supported on one account's database");
     const res = await this.pool.query(sql);
     const results = Array.isArray(res) ? res : [res];
     return { count: results.length, duration: 0 };
@@ -129,4 +160,9 @@ export class PgD1 {
 /** The adapter, typed as the binding src/ expects. */
 export function d1(pool: pg.Pool): D1Database {
   return new PgD1(pool) as unknown as D1Database;
+}
+
+/** One account's rows and no others, whatever the SQL says: row-level security does it. */
+export function tenantD1(pool: pg.Pool, tenant: Tenant): D1Database {
+  return new PgD1(pool, tenant) as unknown as D1Database;
 }

@@ -1,12 +1,12 @@
-import { OWN_REEL } from "./accounts";
+import { commentsOf, REEL_OF } from "./accounts";
 import type { Classification } from "./classify";
-import type { CommentMessage, DmStatus, ReelRow, ReplyStatus } from "./types";
+import type { CommentMessage, DmStatus, Env, ReelRow, ReplyStatus } from "./types";
 
-/** IDs of our own account's Reels with automation turned on. */
-export async function enabledReelIds(db: D1Database, ownId: string): Promise<string[]> {
-  const { results } = await db
-    .prepare(`SELECT media_id FROM reels WHERE enabled = 1 AND ${OWN_REEL}`)
-    .bind(ownId)
+/** IDs of an account's Reels with automation turned on. */
+export async function enabledReelIds(env: Env, igUserId: string): Promise<string[]> {
+  const { results } = await env.DB
+    .prepare(`SELECT media_id FROM reels WHERE enabled = 1 AND ${REEL_OF}`)
+    .bind(env.IG_USER_ID, igUserId)
     .all<{ media_id: string }>();
   return results.map((r) => r.media_id);
 }
@@ -156,15 +156,15 @@ export async function setReplyStatus(
     .run();
 }
 
-/** The last `n` public replies posted (or dry-run posted), newest first. */
-export async function recentReplies(db: D1Database, n = 20): Promise<string[]> {
-  const { results } = await db
+/** The last `n` public replies an account posted (or dry-run posted), newest first. */
+export async function recentReplies(env: Env, igUserId: string, n = 20): Promise<string[]> {
+  const { results } = await env.DB
     .prepare(
       `SELECT reply_text FROM comments
-       WHERE reply_status IN ('sent', 'dry_run') AND reply_text IS NOT NULL
+       WHERE reply_status IN ('sent', 'dry_run') AND reply_text IS NOT NULL AND ${commentsOf(env, igUserId)}
        ORDER BY updated_at DESC LIMIT ?`,
     )
-    .bind(n)
+    .bind(igUserId, n)
     .all<{ reply_text: string }>();
   return results.map((r) => r.reply_text);
 }

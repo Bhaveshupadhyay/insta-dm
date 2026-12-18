@@ -18,6 +18,7 @@ export default defineConfig(async () => {
             LOGIN_APP_SECRET: "test-login-secret",
             LOGIN_CONFIG_ID: "test-login-config",
             SESSION_SECRET: "test-session-secret",
+            TOKEN_ENC_KEY: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
             // wrangler.jsonc ships with DMs off; the DM path is still tested.
             DMS_ENABLED: "true",
             LIKES_ENABLED: "true",

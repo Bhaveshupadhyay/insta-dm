@@ -1,5 +1,6 @@
 import { createExecutionContext, env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { accountToken } from "../src/accounts";
 import worker from "../src/index";
 import { connectAccount, getAccount, parseSignedRequest, readSession, SCOPES, sessionValue } from "../src/onboarding";
 import type { Env } from "../src/types";
@@ -112,6 +113,7 @@ describe("connect page", () => {
     const res = await call("/connect", {}, { ...env, LOGIN_APP_ID: "" } as Env);
     expect(res.status).toBe(503);
     expect((await call("/connect", {}, { ...env, LOGIN_CONFIG_ID: "" } as Env)).status).toBe(503);
+    expect((await call("/connect", {}, { ...env, TOKEN_ENC_KEY: "" } as Env)).status).toBe(503); // no token is stored unencrypted
     expect(await call("/auth/instagram", {}, { ...env, SESSION_SECRET: "" } as Env)).toHaveProperty("status", 503);
   });
 });
@@ -145,11 +147,12 @@ describe("Unified login", () => {
       app_user_id: APP_USER_ID,
       client_business_id: BUSINESS_ID,
       username: "makable.test",
-      access_token: "suat-token",
       token_expires_at: null,
       permissions: SCOPES.join(","),
       webhooks_subscribed: 1,
     });
+    expect(row!.access_token).toMatch(/^enc:v1:/); // encrypted at rest
+    expect(await accountToken(env, IG_ID)).toBe("suat-token");
     const sub = spy.mock.calls.find((c) => String(c[0]).includes("/subscribed_apps"))!;
     expect(String(sub[0])).toContain(`${GRAPH}/${IG_ID}/subscribed_apps?subscribed_fields=comments,messages`);
     expect(sub[1]?.method).toBe("POST");
@@ -170,7 +173,8 @@ describe("Unified login", () => {
     stubMeta({ accounts: [ACCOUNT, SECOND] });
     const res = await login();
     expect(res.headers.get("location")).toBe("/app");
-    expect(await getAccount(env, SECOND.id)).toMatchObject({ username: "second.account", access_token: "suat-token" });
+    expect(await getAccount(env, SECOND.id)).toMatchObject({ username: "second.account" });
+    expect(await accountToken(env, SECOND.id)).toBe("suat-token");
     const html = await (await call("/account", { cookie: `mdm_session=${cookieValue(res, "mdm_session")}` })).text();
     expect(html).toContain("@makable.test");
     expect(html).toContain("Also disconnects @second.account");
@@ -227,7 +231,18 @@ describe("Unified login", () => {
   it("still connects when the business ID can't be read", async () => {
     stubMeta({ noBusiness: true });
     await login();
-    expect(await getAccount(env, IG_ID)).toMatchObject({ client_business_id: null, access_token: "suat-token" });
+    expect(await getAccount(env, IG_ID)).toMatchObject({ client_business_id: null });
+    expect(await accountToken(env, IG_ID)).toBe("suat-token");
+  });
+
+  it("lifts a token pause on connecting again, and no other pause", async () => {
+    stubMeta({ accounts: [ACCOUNT, SECOND] });
+    await login();
+    await env.DB.prepare("UPDATE accounts SET paused_at = 5, paused_by = 'token', pause_reason = 'auth:190' WHERE ig_user_id = ?").bind(IG_ID).run();
+    await env.DB.prepare("UPDATE accounts SET paused_at = 5, paused_by = 'operator' WHERE ig_user_id = ?").bind(SECOND.id).run();
+    await login();
+    expect(await getAccount(env, IG_ID)).toMatchObject({ paused_at: null, paused_by: null, pause_reason: null });
+    expect(await getAccount(env, SECOND.id)).toMatchObject({ paused_at: 5, paused_by: "operator" });
   });
 
   it("still connects when the webhook subscription fails, and says so", async () => {

@@ -29,7 +29,7 @@ The full design is in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
 - **No keyword matching decides a DM.** A keyword says nothing about intent ("I don't need the link" contains "link"), so every comment with text goes to the Decisions API (Phase 3). A comment with no text is skipped.
 - **One DM per user per Reel** through `dm_recipients`.
 - **Hourly budget** ([src/ratelimit.ts](src/ratelimit.ts)): at most `DM_PER_HOUR` (600) DMs in any rolling hour, dry-run ones included. Over budget, the comment goes back to `pending` and the message retries in 5 min (10 min while Meta's usage headers report over 80%).
-- **Private reply** ([src/instagram.ts](src/instagram.ts)) with the error matrix from the plan: rate limits retry in 5–15 min, 5xx/timeouts back off exponentially, an expired token (190) or a permission error pauses all sending (`paused` key in KV), a deleted comment or unavailable user is `failed`, and "already replied" counts as `sent`.
+- **Private reply** ([src/instagram.ts](src/instagram.ts)) with the error matrix from the plan: rate limits retry in 5–15 min, 5xx/timeouts back off exponentially, an expired token (190) or a permission error pauses that account (see [Several accounts](#several-accounts-phase-2)), a deleted comment or unavailable user is `failed`, and "already replied" counts as `sent`.
 - With `DRY_RUN=true` nothing is sent; the row becomes `dry_run`, which counts toward the budget.
 
 The access token lives in KV under `ig_token`:
@@ -107,7 +107,7 @@ Cron jobs ([src/cron.ts](src/cron.ts)). Cron only cleans up; it never sends a DM
 | `30 3 * * *` (09:00 IST) | **Token refresh** when under 15 days are left (or the expiry is unknown), saving the new token and expiry in KV. If Meta rejects the token, sending pauses. Then the **daily summary**. |
 
 - **Dead letters**: consumers on `comments-dlq` and `replies-dlq` copy each dead message into the `dead_letters` table (migration `0002`), so the summary can count them and `/admin/replay-dlq` can replay them.
-- **Kill switch**: the `paused` KV key stops DMs, public replies, the sweep and requeueing. An expired token or permission error sets it automatically. `POST /admin/resume` clears it, and the reconciler picks up everything that was held.
+- **Kill switch**: the `paused` KV key stops DMs, public replies, the sweep and requeueing. An expired token or permission error of the server's own account sets it too, but then it stops only that account. `POST /admin/resume` clears it, and the reconciler picks up everything that was held.
 - **Alerts**: pauses, spam blocks, token-refresh failures, rate limits (Instagram DMs, public replies, the Gemini Decisions API), Decisions API failures, messages landing in a DLQ, unhandled errors in any handler, and the daily summary are logged with `alert: true`. If you set `SLACK_WEBHOOK_URL` they also go to that Slack channel, and if you set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`, to that Telegram chat. Alerts that can fire once per message (rate limits, API failures, DLQ, crashes) reach Slack/Telegram at most once per 15–30 minutes per kind; every occurrence is still logged.
 - **Slack setup**: create a Slack app at api.slack.com/apps → *Incoming Webhooks* → turn on → *Add New Webhook to Workspace* → pick the channel, then `npx wrangler secret put SLACK_WEBHOOK_URL` and paste the `https://hooks.slack.com/services/...` URL.
 - A comment retried after a crash now reuses its own one-DM-per-user reservation, so it is no longer marked `duplicate_user`. `DM_PER_HOUR = "0"` now stops DMs (it used to fall back to 600).
@@ -252,11 +252,23 @@ Meta app settings (Makable DM, app `1251014617275139`):
 npx wrangler d1 migrations apply insta-dm --remote   # accounts table (0006) and client_business_id (0007)
 npx wrangler secret put LOGIN_APP_SECRET   # Makable DM → App settings → Basic → App secret
 npx wrangler secret put SESSION_SECRET     # any long random string
+npx wrangler secret put TOKEN_ENC_KEY      # openssl rand -base64 32
 ```
 
 Without them `/connect` answers 503.
 
-**Not wired up yet:** connected creators get their Reels imported and analysed (with their own token) and can set everything up in the dashboard, but comments are still answered for one account only (`IG_USER_ID`, KV `ig_token`, webhook signed with `IG_APP_SECRET`). The webhook, the consumer and the sweep skip every other account's Reels, so none is ever answered with your token. Going further needs the rest of phase 2: the webhook verified with `LOGIN_APP_SECRET` and routed by `entry.id`, and per-account tokens and budgets when sending.
+`TOKEN_ENC_KEY` encrypts creators' tokens in the database (AES-256-GCM, [src/token-crypto.ts](src/token-crypto.ts)). Keep a copy in your password manager and never next to a database backup: without it every creator has to connect again. Tokens saved before there was a key still work, and the 15-minute cron encrypts them.
+
+### Several accounts (phase 2)
+
+Connected creators' comments go through the same pipeline as the server's own account (`IG_USER_ID`), each with the Reel owner's token, ID, username, voice, pause and DM limit (`loadAccount` in [src/accounts.ts](src/accounts.ts)).
+
+- **Webhook:** each entry goes to the account in `entry.id`. Deliveries signed with `LOGIN_APP_SECRET` (Makable DM) count for connected accounts only, ones signed with `IG_APP_SECRET` for the server's own account only. Anything else in a signed delivery is dropped. Set Makable DM's webhook callback to the same `/webhook` URL and `WEBHOOK_VERIFY_TOKEN`.
+- **DM limit:** counted per account. A connected account gets 200 an hour unless the creator sets another number; `DM_PER_HOUR` is the most any account can have, and the server's own default.
+- **Token errors** (190 or a missing permission) pause that one account. For a creator it is the `accounts` row (`paused_by = 'token'`), lifted by connecting again or resuming in the dashboard. For the server's own account it is the `paused` KV key with `account` in its value, lifted by `POST /admin/resume`. Any other value of that key is the kill switch and stops everyone.
+- **Held comments** of a paused or over-limit creator stay `pending` and the reconciler requeues them.
+- `REPLY_RULES` in [src/voice.ts](src/voice.ts) and likes are for the server's own account only.
+- **On Postgres**, the dashboard's queries run as the role `insta_api`, which row-level security limits to the signed-in account and which can't read `access_token` ([server/migrations/006_multi_account.sql](server/migrations/006_multi_account.sql)). D1 has no such thing; there the `WHERE` clauses alone do it.
 
 ## Dashboard (phase 4)
 
@@ -279,7 +291,7 @@ A React app in [web/](web/), served under `/app` by [src/app-shell.ts](src/app-s
 npm run build:web     # into dist/web; wrangler dev/deploy and the Docker image do this themselves
 ```
 
-**Migrate before you deploy:** the webhook reads `reels.ig_user_id` (migration 0009). On the Worker, run `npm run db:migrate:remote` before `npm run deploy`; on the VPS `docker compose up` already migrates first.
+**Migrate before you deploy:** the code needs `accounts.pause_reason` (migration 0010). On the Worker, run `npm run db:migrate:remote` before `npm run deploy`; on the VPS `docker compose up` already migrates first, but a database made before phase 2 needs one step by hand (see "Upgrading to several accounts" in [docs/VPS_RUNBOOK.md](docs/VPS_RUNBOOK.md)).
 
 ## Legal pages and domain
 
