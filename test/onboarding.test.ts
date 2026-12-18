@@ -24,11 +24,12 @@ const cookieValue = (res: Response, name: string) =>
     ?.split(";")[0]
     .slice(name.length + 1);
 
-type Stub = { subscribe?: boolean; exchangeStatus?: number; accounts?: object[]; noBusiness?: boolean };
+type Stub = { subscribe?: boolean; exchangeStatus?: number; accounts?: object[]; noBusiness?: boolean; meStatus?: number; secondPage?: object[]; secondPageStatus?: number };
 type MetaRoute = [match: (url: string) => boolean, answer: (url: string, init: RequestInit | undefined, over: Stub) => Response];
 
 const GRAPH = "https://graph.facebook.com/v27.0";
 const BUSINESS_ID = "900000000000001";
+const SECOND = { id: "17841400000000002", username: "second.account" };
 const ACCOUNT = { id: IG_ID, username: "makable.test", name: "Makable <Test>", profile_picture_url: "https://cdn.example/p.jpg" };
 
 function codeExchange(url: string, _init: RequestInit | undefined, over: Stub) {
@@ -42,13 +43,18 @@ function codeExchange(url: string, _init: RequestInit | undefined, over: Stub) {
 }
 
 function me(url: string, _init: RequestInit | undefined, over: Stub) {
+  if (over.meStatus) return Response.json({ error: { message: "try later" } }, { status: over.meStatus });
   expect(url).toContain("access_token=suat-token");
   return Response.json(over.noBusiness ? { id: APP_USER_ID } : { id: APP_USER_ID, client_business_id: BUSINESS_ID });
 }
 
 function accounts(url: string, _init: RequestInit | undefined, over: Stub) {
   expect(url).toContain("access_token=suat-token");
-  return Response.json({ data: over.accounts ?? [ACCOUNT], paging: { cursors: {} } });
+  if (new URL(url).searchParams.get("after") === "page-2") {
+    return over.secondPageStatus ? Response.json({ error: { message: "try later" } }, { status: over.secondPageStatus }) : Response.json({ data: over.secondPage });
+  }
+  const next = over.secondPage || over.secondPageStatus ? `${url}&after=page-2` : undefined;
+  return Response.json({ data: over.accounts ?? [ACCOUNT], paging: { cursors: {}, next } });
 }
 
 function subscribe(_url: string, _init: RequestInit | undefined, over: Stub) {
@@ -161,12 +167,43 @@ describe("Unified login", () => {
   });
 
   it("connects every Instagram account the creator shared, signing in to the first", async () => {
-    stubMeta({ accounts: [ACCOUNT, { id: "17841400000000002", username: "second.account" }] });
+    stubMeta({ accounts: [ACCOUNT, SECOND] });
     const res = await login();
     expect(res.headers.get("location")).toBe("/account");
-    expect(await getAccount(env, "17841400000000002")).toMatchObject({ username: "second.account", access_token: "suat-token" });
+    expect(await getAccount(env, SECOND.id)).toMatchObject({ username: "second.account", access_token: "suat-token" });
     const html = await (await call("/account", { cookie: `mdm_session=${cookieValue(res, "mdm_session")}` })).text();
     expect(html).toContain("@makable.test");
+    expect(html).toContain("Also disconnects @second.account");
+  });
+
+  it("connects accounts from later pages of Meta's list", async () => {
+    const spy = stubMeta({ secondPage: [SECOND] });
+    await login();
+    expect(await getAccount(env, IG_ID)).not.toBeNull();
+    expect(await getAccount(env, SECOND.id)).toMatchObject({ username: "second.account", webhooks_subscribed: 1 });
+    expect(spy.mock.calls.filter((c) => String(c[0]).includes("/assigned_instagram_accounts"))).toHaveLength(2);
+  });
+
+  it("connects nothing when a later page fails", async () => {
+    stubMeta({ secondPageStatus: 500 });
+    expect((await login()).status).toBe(502);
+    expect(await getAccount(env, IG_ID)).toBeNull();
+  });
+
+  it("fails without the ID Meta's callbacks use, and keeps the one already stored", async () => {
+    stubMeta({ meStatus: 500 });
+    const res = await login();
+    expect(res.status).toBe(502);
+    expect(cookieValue(res, "mdm_session")).toBeUndefined();
+    expect(await getAccount(env, IG_ID)).toBeNull();
+
+    vi.restoreAllMocks();
+    stubMeta();
+    await login();
+    vi.restoreAllMocks();
+    stubMeta({ meStatus: 500 });
+    await login();
+    expect(await getAccount(env, IG_ID)).toMatchObject({ app_user_id: APP_USER_ID });
   });
 
   it("asks again when no Instagram account was shared", async () => {
@@ -273,6 +310,20 @@ describe("account session", () => {
     const unsubscribe = spy.mock.calls.filter((c) => String(c[0]).includes("/subscribed_apps") && c[1]?.method === "DELETE");
     expect(unsubscribe).toHaveLength(1);
     expect(String(unsubscribe[0][0])).toContain(`${GRAPH}/${IG_ID}/subscribed_apps?`);
+  });
+
+  it("disconnects every account that shares the token, and no other", async () => {
+    const spy = stubMeta({ accounts: [ACCOUNT, SECOND] });
+    const session = cookieValue(await login(), "mdm_session")!;
+    await env.DB.prepare(
+      "INSERT INTO accounts (ig_user_id, username, access_token, connected_at, updated_at) VALUES ('17841400000000003', 'someone.else', 'other-token', 1, 1)",
+    ).run();
+
+    await call("/account/disconnect", { method: "POST", cookie: `mdm_session=${session}`, headers: { origin: ORIGIN } });
+    const left = await env.DB.prepare("SELECT username FROM accounts").all();
+    expect(left.results).toEqual([{ username: "someone.else" }]);
+    const unsubscribed = spy.mock.calls.filter((c) => c[1]?.method === "DELETE").map((c) => new URL(String(c[0])).pathname);
+    expect(unsubscribed.sort()).toEqual([`/v27.0/${IG_ID}/subscribed_apps`, `/v27.0/${SECOND.id}/subscribed_apps`]);
   });
 });
 
