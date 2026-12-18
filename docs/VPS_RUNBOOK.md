@@ -94,34 +94,35 @@ A failed backup or check alerts Slack/Telegram with the settings in `app.env`. W
 
 Caddy drops connections from outside Cloudflare, but any Cloudflare customer could point a domain of theirs at the VPS's IP and skip our zone's firewall rules. The webhook and `/admin` still check their own credentials. To close it, Cloudflare shows Caddy a certificate only our zone has ([Authenticated Origin Pulls](https://developers.cloudflare.com/ssl/origin-configuration/authenticated-origin-pull/set-up/per-hostname/), free plan included).
 
-1. In `deploy/certs`, make a CA used for nothing else, and a client certificate signed by it:
+1. In `deploy/certs`, make a CA used for nothing else, and a client certificate signed by it. The names carry the month, so a renewal never touches the files in use:
    ```bash
-   openssl req -x509 -newkey rsa:4096 -nodes -sha256 -days 1826 -subj "/CN=makable.tech origin pull CA" -keyout client-ca.key -out client-ca.pem
-   openssl req -newkey rsa:2048 -nodes -subj "/CN=ig.makable.tech" -keyout client.key -out client.csr
-   echo "basicConstraints=CA:FALSE" > client.ext
-   openssl x509 -req -in client.csr -CA client-ca.pem -CAkey client-ca.key -CAcreateserial -days 1826 -sha256 -extfile client.ext -out client.pem
+   N=$(date +%Y-%m)
+   openssl req -x509 -newkey rsa:4096 -nodes -sha256 -days 1826 -subj "/CN=makable.tech origin pull CA $N" -keyout client-ca-$N.key -out client-ca-$N.pem
+   openssl req -newkey rsa:2048 -nodes -subj "/CN=ig.makable.tech" -keyout client-$N.key -out client-$N.csr
+   echo "basicConstraints=CA:FALSE" > client-$N.ext
+   openssl x509 -req -in client-$N.csr -CA client-ca-$N.pem -CAkey client-ca-$N.key -CAcreateserial -days 1826 -sha256 -extfile client-$N.ext -out client-$N.pem
    ```
-2. Cloudflare: SSL/TLS → Origin Server → Authenticated Origin Pulls → **Per-hostname** → Upload certificate: `client.pem` and `client.key`. Add the hostname `ig.makable.tech` and save.
-3. Uncomment the `client_auth` block in `deploy/Caddyfile`, then, from `deploy/`:
+2. Cloudflare: SSL/TLS → Origin Server → Authenticated Origin Pulls → **Per-hostname** → Upload certificate: `client-<month>.pem` and `client-<month>.key`. Add the hostname `ig.makable.tech`, save, and wait until its status is **Active**.
+3. Uncomment the `client_auth` block in `deploy/Caddyfile` and put the CA's file name in it, then, from `deploy/`:
    ```bash
    docker compose up -d --force-recreate caddy
    ```
 4. Check that `https://ig.makable.tech/health` still answers. If it doesn't, comment the block out again and recreate caddy: the certificate isn't active at Cloudflare yet.
-5. Keep only `client-ca.pem`:
+5. Keep only the CA certificate, `client-ca-<month>.pem`. From `deploy/certs`, with `N` as in step 1:
    ```bash
-   rm certs/client-ca.key certs/client.key certs/client.csr certs/client.ext certs/client.pem certs/client-ca.srl
+   rm client-ca-$N.key client-ca-$N.srl client-$N.key client-$N.csr client-$N.ext client-$N.pem
    ```
 
 Both certificates expire after 5 years, and then the site stops answering. Have Cloudflare warn you 30 and 14 days before: Notifications → Add → *Hostname-level Authenticated Origin Pulls Certificate Expiration Alert*.
 
-**Renewing**, without downtime: Caddy trusts both CAs until Cloudflare has switched every hostname.
+**Renewing.** Caddy trusts both CAs until Cloudflare has switched every hostname. It restarts twice, and requests fail for the second or two that takes, so pick a quiet moment.
 
-1. In `deploy/certs`, keep the old CA with `cp client-ca.pem client-ca-old.pem`, then run the commands of step 1 above again.
-2. In `deploy/Caddyfile`, trust both: `trust_pool file /certs/client-ca.pem /certs/client-ca-old.pem`. Then `docker compose up -d --force-recreate caddy`.
-3. Cloudflare: upload the new `client.pem` and `client.key` as in step 2 above, and associate **every hostname the old certificate has**: `ig.makable.tech`, and `insta.makable.tech` if it has moved (section 7, step 5). One you leave out keeps the old certificate and stops answering at step 5.
-4. Check in Cloudflare that each hostname shows the new certificate, and that each one's `/health` answers.
-5. Remove `/certs/client-ca-old.pem` from the Caddyfile, recreate caddy and check each `/health` again. If one fails, put it back: that hostname still uses the old certificate.
-6. Delete the old certificate in Cloudflare, `client-ca-old.pem`, and the files of step 5 above.
+1. Run step 1 above again. It makes new files; the ones in use stay as they are.
+2. In `deploy/Caddyfile`, trust both: `trust_pool file /certs/client-ca-<old>.pem /certs/client-ca-<new>.pem`. Then `docker compose up -d --force-recreate caddy`, and check each hostname's `/health`.
+3. Cloudflare: upload the new certificate as in step 2 above, and associate **every hostname the old one has**: `ig.makable.tech`, and `insta.makable.tech` if it has moved (section 7, step 5). One you leave out stops answering at step 5.
+4. Wait until every hostname's status is **Active** with the new certificate. Until then Cloudflare may still show the old one, and `/health` can't tell you, because Caddy accepts both.
+5. Remove the old CA from the Caddyfile, recreate caddy and check each `/health` again. If one fails, put it back: that hostname still uses the old certificate.
+6. Delete the old certificate in Cloudflare and the old CA file, then clean up as in step 5 above.
 
 ## 5. Copy the Worker's data and token
 

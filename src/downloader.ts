@@ -1,7 +1,7 @@
 /**
  * A Reel's video from our own yt-dlp service (the video-downloader repo, on the
  * VPS), for Reels Instagram gives no media_url for (copyrighted audio). Off by
- * default, and for our own account only: see fallbacksOn in analyze.ts.
+ * default, and for our own account only: see fallbacksOn in fallbacks.ts.
  *
  *   POST <DOWNLOADER_URL>/v1/fetch {url}   Authorization: Bearer <DOWNLOADER_TOKEN>
  *     200  the video bytes

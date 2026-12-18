@@ -44,24 +44,23 @@ interface Asked {
   generationConfig: Record<string, unknown>;
 }
 
-/** Fake Instagram, its CDN and Gemini: the first route whose pattern matches answers. */
-function fakeWorld(w: World = {}) {
-  const deleted: string[] = [];
-  const asked: Asked[] = [];
-  const uploads: Array<{ command: string; offset: string | null; size: number }> = [];
-  /** Requests to the downloader and Supadata, in order. */
-  const outside: string[] = [];
-  let files = 0;
+type Route = [RegExp, (url: string, init?: RequestInit) => Response];
 
-  const fallback = (name: "downloader" | "supadata") => (url: string, init?: RequestInit) => {
-    outside.push(`${name} ${init?.body ? JSON.parse(String(init.body)).url : new URL(url).searchParams.get("url")}`);
-    return w[name]?.() ?? new Response("unexpected", { status: 500 });
-  };
-  const instagram = () =>
-    w.media instanceof Response
-      ? w.media.clone()
-      : Response.json({ id: "r-1", caption: "Notion tips", media_url: "https://cdn.example/r-1.mp4", permalink: "https://ig/r-1", ...w.media });
-  const video = () => w.video?.() ?? new Response(new Uint8Array(1000), { headers: { "content-type": "video/mp4" } });
+function fakeInstagram(w: World): Route[] {
+  const REEL = { id: "r-1", caption: "Notion tips", media_url: "https://cdn.example/r-1.mp4", permalink: "https://ig/r-1" };
+  const media = () => (w.media instanceof Response ? w.media.clone() : Response.json({ ...REEL, ...w.media }));
+  const video = () => new Response(new Uint8Array(1000), { headers: { "content-type": "video/mp4" } });
+  return [
+    [/graph\.instagram\.com.*\/r-1\?fields=/, media],
+    [/^https:\/\/cdn\.example\//, () => (w.video ?? video)()],
+  ];
+}
+
+/** Gemini's Files API. */
+function fakeFiles(w: World) {
+  const deleted: string[] = [];
+  const uploads: Array<{ command: string; offset: string | null; size: number }> = [];
+  let files = 0;
   const upload = (_: string, init?: RequestInit) => {
     const headers = new Headers(init?.headers);
     const command = headers.get("x-goog-upload-command")!;
@@ -75,28 +74,56 @@ function fakeWorld(w: World = {}) {
     deleted.push(url.split("/v1beta/")[1]);
     return new Response("{}");
   };
+  const routes: Route[] = [
+    [/\/upload\/v1beta\/files$/, () => new Response("{}", { headers: { "x-goog-upload-url": "https://upload.example/s" } })],
+    [/^https:\/\/upload\.example\/s$/, upload],
+    [/\/v1beta\/files\/\w+$/, file],
+  ];
+  return { routes, deleted, uploads };
+}
+
+function fakeModel(w: World) {
+  const asked: Asked[] = [];
   const generate = (_: string, init?: RequestInit) => {
     asked.push(JSON.parse(String(init!.body)));
     if (typeof w.gemini === "function") return (w.gemini as () => Response)();
     return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify(w.gemini ?? COURSE) }] } }] });
   };
-  const routes: Array<[RegExp, (url: string, init?: RequestInit) => Response]> = [
-    [/graph\.instagram\.com.*\/r-1\?fields=/, instagram],
-    [/^https:\/\/cdn\.example\//, video],
-    [/\/upload\/v1beta\/files$/, () => new Response("{}", { headers: { "x-goog-upload-url": "https://upload.example/s" } })],
-    [/^https:\/\/upload\.example\/s$/, upload],
-    [/\/v1beta\/files\/\w+$/, file],
-    [/:generateContent/, generate],
-    [/^https:\/\/dl\.example\/v1\/fetch$/, fallback("downloader")],
-    [/^https:\/\/api\.supadata\.ai\//, fallback("supadata")],
+  return { routes: [[/:generateContent/, generate]] as Route[], asked };
+}
+
+/** The downloader and Supadata. `outside` lists the requests to them, in order. */
+function fakeFallbacks(w: World) {
+  const outside: string[] = [];
+  const unexpected = () => new Response("unexpected", { status: 500 });
+  const downloader = (_: string, init?: RequestInit) => {
+    outside.push(`downloader ${JSON.parse(String(init!.body)).url}`);
+    return (w.downloader ?? unexpected)();
+  };
+  const supadata = (url: string) => {
+    outside.push(`supadata ${new URL(url).searchParams.get("url")}`);
+    return (w.supadata ?? unexpected)();
+  };
+  const routes: Route[] = [
+    [/^https:\/\/dl\.example\/v1\/fetch$/, downloader],
+    [/^https:\/\/api\.supadata\.ai\//, supadata],
   ];
+  return { routes, outside };
+}
+
+/** Every service a Reel's analysis talks to: the first route whose pattern matches answers. */
+function fakeWorld(w: World = {}) {
+  const { routes: files, ...fileLog } = fakeFiles(w);
+  const { routes: model, asked } = fakeModel(w);
+  const { routes: fallbacks, outside } = fakeFallbacks(w);
+  const routes = [...fakeInstagram(w), ...files, ...model, ...fallbacks];
   const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = String(input);
     const route = routes.find(([pattern]) => pattern.test(url));
     if (!route) throw new Error(`unexpected fetch ${url}`);
     return route[1](url, init);
   });
-  return { spy, deleted, asked, uploads, outside };
+  return { spy, ...fileLog, asked, outside };
 }
 
 const sent: Array<{ media_id: string; delay?: number }> = [];

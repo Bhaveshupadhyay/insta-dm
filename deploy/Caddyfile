@@ -8,10 +8,10 @@
 :443 {
 	# Cloudflare origin certificate for the domain (SSL/TLS mode: Full (strict)).
 	tls /certs/origin.pem /certs/origin.key {
-		# Only answer our own Cloudflare zone. Uncomment after runbook section 4.1.
+		# Only answer our own Cloudflare zone. Uncomment in runbook section 4.1.
 		#client_auth {
 		#	mode require_and_verify
-		#	trust_pool file /certs/client-ca.pem
+		#	trust_pool file /certs/client-ca-YYYY-MM.pem
 		#}
 	}
 

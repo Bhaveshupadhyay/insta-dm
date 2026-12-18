@@ -13,7 +13,8 @@
 // null for a Reel nobody has labelled yet (listed, not scored).
 // Done when the right type is found for at least 90% of the Reels that have a
 // CTA, over 30 real Reels, and no Reel without one gets a comment_for_dm.
-// With fewer than 30 labelled Reels, exit code 0 only means this sample is fine.
+// With fewer than 30 labelled Reels, exit code 0 only means this sample is fine;
+// add --full to fail then, as the check for "done".
 // Needs Node 22.18+ (loads the TypeScript sources directly).
 import "./env.mjs";
 import { readFileSync } from "node:fs";
@@ -21,6 +22,7 @@ import { analyze, captionScript } from "../src/analysis.ts";
 import { deleteFile, openVideo, uploadVideo, waitForFile } from "../src/gemini-files.ts";
 
 const args = process.argv.slice(2);
+const full = args.includes("--full") && args.splice(args.indexOf("--full"), 1).length > 0;
 const at = args.indexOf("--media");
 const urls = at >= 0 ? JSON.parse(readFileSync(args.splice(at, 2)[1], "utf8")) : {};
 const { reels } = JSON.parse(readFileSync(args[0] ?? new URL("../fixtures/eval-reels.json", import.meta.url), "utf8"));
@@ -107,4 +109,4 @@ const pct = withCta ? (100 * right) / withCta : 0;
 console.log(`\nCTA type right: ${right}/${withCta} (${pct.toFixed(0)}%). Wrongly offered a DM: ${falseDm}. Errors: ${errors}. Reels: ${reels.length}.`);
 const labelled = reels.filter((r) => r.expected !== null).length;
 if (labelled < TARGET) console.log(`Not the full check yet: ${labelled} of ${TARGET} labelled Reels.`);
-process.exit(errors || pct < 90 || falseDm ? 1 : 0);
+process.exit(errors || pct < 90 || falseDm || (full && labelled < TARGET) ? 1 : 0);

@@ -165,7 +165,7 @@ curl -X POST "$WORKER/admin/reels/<media_id>/video" -H "Authorization: Bearer $A
   -H "Content-Type: video/mp4" --data-binary @reel.mp4
 ```
 
-Check the analysis against real Reels (`fixtures/eval-reels.json`) with `node scripts/eval-reels.mjs`; set `IG_TOKEN` to let it watch the videos.
+Check the analysis against real Reels (`fixtures/eval-reels.json`) with `node scripts/eval-reels.mjs`; set `IG_TOKEN` to let it watch the videos, and add `--full` to fail when fewer than 30 Reels are labelled.
 
 To use your own script instead (never overwritten by Gemini's), push it from your script file. It takes the `## Voiceover` / `## Script` section and `## Caption`, or one part of a series file with `--part N`:
 
