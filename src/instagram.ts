@@ -223,17 +223,27 @@ export interface IgMedia {
   media_type?: string;
   media_url?: string;
   permalink?: string;
+  thumbnail_url?: string;
   timestamp?: string;
+}
+
+const MEDIA_FIELDS = "id,caption,media_product_type,media_type,media_url,permalink,thumbnail_url,timestamp";
+
+/** One post, with a fresh media_url (they expire). GET /{media_id}?fields=… */
+export async function getMedia(env: Env, token: string, mediaId: string): Promise<{ result: IgResult; media: IgMedia | null }> {
+  const res = await igGet(`${graphBase(env)}/${encodeURIComponent(mediaId)}?fields=${MEDIA_FIELDS}`, token);
+  const media = res.data as IgMedia | null;
+  if (res.result.outcome !== "ok") return { result: res.result, media: null };
+  return media?.id ? { result: res.result, media } : { result: unusableBody(res.result), media: null };
 }
 
 /**
  * The account's latest posts, newest first.
- * GET /{ig_user_id}/media?fields=id,caption,media_product_type,media_type,media_url,permalink,timestamp
+ * GET /{ig_user_id}/media?fields=…
  * media_url is left out for media with copyrighted audio.
  */
 export async function listRecentMedia(env: Env, token: string, limit = 10): Promise<{ result: IgResult; media: IgMedia[] }> {
-  const fields = "id,caption,media_product_type,media_type,media_url,permalink,timestamp";
-  const url = `${graphBase(env)}/${encodeURIComponent(env.IG_USER_ID)}/media?fields=${fields}&limit=${limit}`;
+  const url = `${graphBase(env)}/${encodeURIComponent(env.IG_USER_ID)}/media?fields=${MEDIA_FIELDS}&limit=${limit}`;
   const res = await igGet(url, token);
   return { result: res.result, media: ((res.data ?? {}) as { data?: IgMedia[] }).data ?? [] };
 }

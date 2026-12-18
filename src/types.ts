@@ -2,6 +2,8 @@ export interface Env {
   DB: D1Database;
   COMMENTS_Q: Queue<CommentMessage>;
   REPLIES_Q: Queue<ReplyMessage>;
+  /** Reels to analyse (src/analyze.ts). */
+  ANALYZE_Q: Queue<AnalyzeMessage>;
   /** Access token (key "ig_token"), pause flag ("paused"), usage flag. */
   TOKENS: KVNamespace;
 
@@ -29,7 +31,7 @@ export interface Env {
    * or times out, e.g. "gemini-3.5-flash-lite,gemini-3.1-flash-lite".
    */
   REPLY_BACKUP_MODELS?: string;
-  /** Watches new Reels to write their script, e.g. gemini-flash-latest. */
+  /** Analyses new Reels (src/analysis.ts), e.g. gemini-flash-latest. */
   GEMINI_VIDEO_MODEL: string;
   /**
    * Most public replies the bot posts under one top-level comment, counting
@@ -43,15 +45,6 @@ export interface Env {
   IG_USER_ID: string;
   /** Decides every DM. Without it, comments go to `review` and nobody is DM'd. */
   GEMINI_API_KEY?: string;
-  /** Optional: transcribes Reels Instagram gives no media_url for (copyrighted audio). */
-  SUPADATA_API_KEY?: string;
-  /** Optional: our yt-dlp service (video-downloader repo), e.g. https://dl.example.com. Downloads
-   *  Reels Instagram gives no media_url for, so Gemini can watch them. Needs DOWNLOADER_TOKEN. */
-  DOWNLOADER_URL?: string;
-  DOWNLOADER_TOKEN?: string;
-  /** Optional: Cloudflare Access service token in front of the downloader. */
-  DOWNLOADER_ACCESS_ID?: string;
-  DOWNLOADER_ACCESS_SECRET?: string;
   /** Optional: alerts and the daily summary go to this Slack incoming webhook. */
   SLACK_WEBHOOK_URL?: string;
   /** Optional: alerts and the daily summary go to this Telegram chat. */
@@ -95,6 +88,14 @@ export interface ReplyMessage {
   action?: "like";
 }
 
+/** What discovery, the admin API and the reconciler put on the analyze-reel queue. */
+export interface AnalyzeMessage {
+  media_id: string;
+}
+
+/** needs_input: we can't watch the video; the creator uploads it or pastes a script. */
+export type AnalysisStatus = "queued" | "fetching" | "analyzing" | "ready" | "needs_input" | "failed";
+
 /** posting: the POST to Instagram may have gone out; never posted again. */
 export type ReplyStatus = "pending" | "queued" | "posting" | "sent" | "skipped" | "failed" | "dry_run";
 
@@ -118,13 +119,42 @@ export interface ReelRow {
   faq: string | null;
   /** What the Reel says (transcript or summary), for public replies. */
   script: string | null;
-  /** manual | video | transcript | caption | caption_only */
+  /** manual | video | caption; on older Reels also transcript | caption_only */
   script_source: string | null;
   public_reply_rate: number;
   /** Most bot replies under one top-level comment; null = MAX_THREAD_REPLIES. */
   max_thread_replies?: number | null;
   enabled: number;
   created_at: number;
+  permalink: string | null;
+  caption: string | null;
+  thumbnail_url: string | null;
+  posted_at: number | null;
+  /** null: never asked for (added by hand, or before reel analysis v2). */
+  analysis_status: AnalysisStatus | null;
+  /** JSON: ReelAnalysis (src/analysis.ts). */
+  analysis: string | null;
+  analysis_error: string | null;
+  analysis_attempts: number;
+  analysis_next_at: number | null;
+  analysis_updated_at: number | null;
+  analysis_claim: string | null;
+  /** JSON: GeminiFile, the video the creator uploaded. */
+  analysis_upload: string | null;
+}
+
+/** A Reel's call to action. `detected` is the AI's draft: off until the creator saves it. */
+export interface CtaRow {
+  media_id: string;
+  source: "detected" | "edited" | "manual";
+  offer: string | null;
+  intent: string | null;
+  example_phrases: string;
+  strict_keywords: string;
+  dm_message: string | null;
+  dm_link: string | null;
+  enabled: number;
+  updated_at: number;
 }
 
 /** Instagram webhook payload, only the parts we read. */

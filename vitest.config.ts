@@ -27,18 +27,12 @@ export default defineConfig(async () => {
             IG_GRAPH_HOST: "",
             FB_APP_ID: "",
             // .dev.vars may hold real keys for `wrangler dev` and the eval
-            // scripts; tests must never call Gemini, Supadata, the downloader,
-            // Telegram or Slack for real.
+            // scripts; tests must never call Gemini, Telegram or Slack for real.
             // Tests that need a key set it themselves and mock fetch.
             GEMINI_API_KEY: "",
             TELEGRAM_BOT_TOKEN: "",
             TELEGRAM_CHAT_ID: "",
             SLACK_WEBHOOK_URL: "",
-            SUPADATA_API_KEY: "",
-            DOWNLOADER_URL: "",
-            DOWNLOADER_TOKEN: "",
-            DOWNLOADER_ACCESS_ID: "",
-            DOWNLOADER_ACCESS_SECRET: "",
           },
         },
       }),

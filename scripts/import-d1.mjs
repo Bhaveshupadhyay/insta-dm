@@ -27,7 +27,7 @@ if (!dir) {
   console.error("usage: import-d1.mjs [--refresh] <dir>");
   process.exit(2);
 }
-const TABLES = ["reels", "comments", "dm_recipients", "threads", "dead_letters", "accounts"];
+const TABLES = ["reels", "comments", "dm_recipients", "threads", "dead_letters", "accounts", "ctas"];
 const APPEND_ONLY = new Set(["dead_letters"]);
 
 /** What to do when the row exists: keep it, or (with --refresh) take the Worker's values. */

@@ -1,0 +1,80 @@
+{
+  "_comment": "Real Reels of @justmoodbites (2026-11/12). expected: CTA type, read from the caption; null = only the video can tell.",
+  "reels": [
+    {
+      "id": "18344415685261356",
+      "caption": "40 dost bulaye, aaya ek bhi nahi 💔\n\nUs dost ko tag karo jo tab aaya jab koi nahi aaya 👇\n\nTumhare liye aisa dost kaun hai?",
+      "expected": "save_share"
+    },
+    {
+      "id": "17983672872152631",
+      "caption": "Jo chupchaap tumhare liye jaagte hain, unhe thank you bolne ka mauka hamesha nahi milta 💔\n\nUs dost ko tag karo jo bina bole hamesha tumhare saath khada raha 💌\n\nAapke ghar ka “Sheru” kaun hai? Comment mein batao 👇",
+      "expected": "save_share"
+    },
+    {
+      "id": "18399408160228390",
+      "caption": "Har pyaar, pyaar nahi hota 💔\n\nUs dost ko tag karo jo sab pe bharosa kar leta hai 💌\n\nTumhari life mein bhi koi aisa hai? Comment mein batao 👇",
+      "expected": "save_share"
+    },
+    {
+      "id": "18094821797704286",
+      "caption": "Raja maharaja sab haar gaye, aur ek mochi ke ek sawaal ne rajkumari ko chup kara diya. 😳\n\nAap hote toh kya jawab dete? Comment mein batao👇\nAisi aur kahaniyaan bilkul free: link in bio, ya DM karo “KAHANI” 💌",
+      "expected": "link_in_bio"
+    },
+    {
+      "id": "18147103516719726",
+      "caption": "Madad toh sab karte hain, par jo apna naam tak chhupa le, wahi asli dost hai. 💔\n\nBaaki paise Kabir kahan se laaya? Agle part ke liye comment karo “Next Part”, link DM kar dunga 👇",
+      "expected": "comment_for_dm"
+    },
+    {
+      "id": "18136563622783824",
+      "caption": "Meri sagai ki raat papa ka qatl hua… aur qatil isi ghar mein tha 😨 | Aakhri Gawah – Part 1\n\nVideo mein qatil ka ek suraag chhupa hai. Dhyan se dekho, mila? 👀\n\nQatil kaun hai? Comment mein batao, aur Aakhri Gawah Part 2 ke liye follow karo 🔔",
+      "expected": "follow"
+    },
+    {
+      "id": "18103759133434976",
+      "caption": "Dost ki naukri ka jashn manane aaya tha… aur kamra gas se bhara tha 😨 Part 3\n\nAisa dost hai tumhare paas? Use ye video bhejo, aur batao wo tumhare liye kya hai. 💌",
+      "expected": "save_share"
+    },
+    {
+      "id": "18150885349595124",
+      "caption": "Dosti karz nahi jo chukaya jaaye. Bas jab dost gire, toh uske liye khade ho jao. 🤝 Part 3\n\nUs dost ko tag karo jo tumhare liye kisi ke bhi saamne khada ho jaaye. 👇\n\nCoach ne Rohan ke peeche kya kaha? Part 4 ke liye follow karo @justmoodbites",
+      "expected": "follow"
+    },
+    {
+      "id": "17890852137690088",
+      "caption": "Dost ka haath toota… aur ek dosti ka sach saamne aane laga 💔\n\nUs dost ko tag karo jo tumhare liye apna sapna bhi chhod de 🙏",
+      "expected": "save_share"
+    },
+    {
+      "id": "17917914603283169",
+      "caption": "Wo dost jo tumhe rok de, zaroori nahi tumse jalta ho… shayad use aage ka toota pul dikh raha ho. 💔\n\nUs dost ko tag karo jisne tumhe kabhi kisi galat raaste pe jaane se roka tha. 👇\n\nKabir ne us raat kya chhupaya? Comment mein likho “Part 2”, DM mein bhej dunga.",
+      "expected": "comment_for_dm"
+    },
+    {
+      "id": "18136255420836005",
+      "caption": "Jis dost ne farewell pe sabke saamne beizzati ki… usi ne us subah apne papa ki aakhri nishaani bech kar fees bhari thi. 💔\n\nAage kya hua? Comment mein likho “Part 2”, agla part main tumhare DM mein bhej dunga. 📩\n\nHisaab: do doston ki kahani | Part 1 of 12\n\nKya kabhi kisi dost ne achanak badal ke tumhe hurt kiya hai? 💔",
+      "expected": "comment_for_dm"
+    },
+    {
+      "id": "17958854871039800",
+      "caption": "Bhagwan ne is bhakt ka diya kyun bujhaya? 🪔 Jis andhere ko woh saza samajh raha tha, wahi uski raksha kar raha tha. Bhagwan par bharosa rakhiye 🙏\n\nUsse bhejiye jo aaj mushkil mein hai\n\nComment karein: “Mera Bhagwan mere saath hai”",
+      "expected": "save_share"
+    },
+    {
+      "id": "18091671608330240",
+      "caption": "Doctor ne kaha ab sirf bhagwan hi aapki maa ko bacha sakte hain… 🙏\n\nReal story",
+      "expected": "none"
+    },
+    {
+      "id": "17981724507152250",
+      "caption": "महादेव का गला नीला क्यों है? नीलकंठ की कथा \n\nआखिर क्यों महादेव ने वो विष पी लिया जिससे सृष्टि जलने लगी थी?",
+      "expected": null
+    },
+    {
+      "id": "18487548544116117",
+      "caption": "What happens if a coconut falls from a 25 m tall tree straight onto your head? Would your skull survive? 🤯",
+      "expected": null
+    }
+  ]
+}

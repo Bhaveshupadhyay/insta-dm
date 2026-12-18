@@ -1,4 +1,5 @@
 import { notify } from "./alerts";
+import { requeueStaleAnalyses } from "./analyze";
 import { EXPIRE_AFTER_MS } from "./consumer";
 import { enabledReelIds, knownCommentIds } from "./db";
 import {
@@ -38,7 +39,9 @@ const REFRESH_WHEN_DAYS_LEFT = 15;
 export async function runCron(cron: string, env: Env, now = Date.now()) {
   switch (cron) {
     case CRON_RECONCILE:
-      return reconcile(env, now);
+      await reconcile(env, now);
+      await requeueStaleAnalyses(env, now);
+      return discover(env, now);
     case CRON_SWEEP:
       return sweep(env, now);
     case CRON_DAILY:
@@ -123,6 +126,21 @@ export async function reconcile(env: Env, now: number) {
   return { expired: expired.meta.changes, unstuck: unstuck.meta.changes, requeued };
 }
 
+/** Every 15 min: new Reels. The webhook drops comments on a Reel until it is known. */
+async function discover(env: Env, now: number) {
+  if (await env.TOKENS.get(PAUSED_KEY)) return;
+  const token = (await getTokenRecord(env))?.access_token;
+  if (token) await discoverSafely(env, token, now);
+}
+
+async function discoverSafely(env: Env, token: string, now: number) {
+  try {
+    await discoverReels(env, token, now);
+  } catch (err) {
+    log("error", "discover.failed", { error: String(err) });
+  }
+}
+
 /**
  * Hourly: catch comments whose webhook never arrived. For each enabled Reel,
  * page through its comments until a page holds a comment we already know
@@ -141,11 +159,7 @@ export async function sweep(env: Env, now: number) {
   }
 
   // New Reels first, so this same sweep picks up their early comments.
-  try {
-    await discoverReels(env, token, now);
-  } catch (err) {
-    log("error", "discover.failed", { error: String(err) });
-  }
+  await discoverSafely(env, token, now);
 
   let queued = 0;
   for (const mediaId of await enabledReelIds(env.DB)) {

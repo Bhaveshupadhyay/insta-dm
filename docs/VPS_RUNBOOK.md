@@ -13,7 +13,7 @@ Meta ─▶ Cloudflare (DNS + Tunnel) ─▶ api ──┐
 | `postgres` | Postgres 18 + pgBackRest (WAL to R2) | `shared_buffers` 2 GB, limit 4 GB, protected from the OOM killer |
 | `migrate` | schema, pg-boss, grants, then exits | — |
 | `api` | `/webhook`, `/admin/*`, `/health` on :8787 | 1 GB |
-| `worker` | queue consumers (`comments-in`, `public-replies`, DLQs) + the three crons | 1.5 GB |
+| `worker` | queue consumers (`comments-in`, `public-replies`, `analyze-reel`, DLQs) + the three crons | 1.5 GB |
 | `cloudflared` | Cloudflare Tunnel (profile `tunnel`) | 256 MB |
 
 ## 1. Prepare the VPS (once)

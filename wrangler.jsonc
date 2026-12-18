@@ -8,7 +8,7 @@
   // Phases 1–4: webhook -> comments-in queue -> claim -> classify (Decisions API,
   // every comment) -> private reply -> public-replies queue (delayed) -> Gemma reply.
   // Phase 5: cron reconciler, polling sweep, token refresh + daily summary, DLQs.
-  // The hourly sweep also finds new Reels and writes their script from the video.
+  // The reconciler cron also finds new Reels and queues their analysis (analyze-reel).
   // Resource ids are left out on purpose: `wrangler deploy` provisions the
   // D1 database and KV namespace and writes the ids back here on first deploy.
   "d1_databases": [
@@ -18,7 +18,8 @@
   "queues": {
     "producers": [
       { "binding": "COMMENTS_Q", "queue": "comments-in" },
-      { "binding": "REPLIES_Q", "queue": "public-replies" }
+      { "binding": "REPLIES_Q", "queue": "public-replies" },
+      { "binding": "ANALYZE_Q", "queue": "analyze-reel" }
     ],
     "consumers": [
       {
@@ -37,6 +38,9 @@
         "max_retries": 10,
         "dead_letter_queue": "replies-dlq"
       },
+      // New Reels for Gemini to watch. No dead letters: the Reel's row holds the
+      // state, and the reconciler requeues it.
+      { "queue": "analyze-reel", "max_batch_size": 1, "max_batch_timeout": 5, "max_concurrency": 3, "max_retries": 3 },
       // Dead letters are copied into D1 (dead_letters) so they can be counted and replayed.
       { "queue": "comments-dlq", "max_batch_size": 10, "max_batch_timeout": 30, "max_retries": 10 },
       { "queue": "replies-dlq", "max_batch_size": 10, "max_batch_timeout": 30, "max_retries": 10 }
@@ -73,19 +77,13 @@
     // Public replies: when Gemma answers 503 "high demand", 429 or times out, these are
     // tried in order, once each (Flash Lite models have a free 500 requests a day).
     "REPLY_BACKUP_MODELS": "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-flash-lite-latest",
-    // Watches each new Reel once to write its script (hourly sweep).
+    // Watches each new Reel once: its script, summary and call to action.
     "GEMINI_VIDEO_MODEL": "gemini-flash-latest"
   }
   // Secrets (wrangler secret put <NAME>):
   //   IG_APP_SECRET, WEBHOOK_VERIFY_TOKEN, IG_USER_ID
   //   GEMINI_API_KEY (required to DM: without it every comment goes to review,
   //   nobody is DM'd, and public replies use the fallback templates)
-  //   SUPADATA_API_KEY (optional: transcribes Reels with copyrighted audio, which
-  //   Instagram gives no media_url for; without it they keep their caption script)
-  //   DOWNLOADER_URL, DOWNLOADER_TOKEN (optional: our yt-dlp service, repo
-  //   video-downloader, downloads those Reels so Gemini can watch them; Supadata
-  //   is the fallback). DOWNLOADER_ACCESS_ID, DOWNLOADER_ACCESS_SECRET (optional:
-  //   Cloudflare Access service token in front of it)
   //   SLACK_WEBHOOK_URL (optional: alerts + daily summary to a Slack channel)
   //   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (optional: alerts + daily summary)
   //   ADMIN_TOKEN (bearer token for /admin/*; long and random)

@@ -102,7 +102,7 @@ Cron jobs ([src/cron.ts](src/cron.ts)). Cron only cleans up; it never sends a DM
 
 | Schedule (UTC) | Job |
 |---|---|
-| `*/15 * * * *` | **Reconciler**: rows older than 6.5 days → `expired`. Rows stuck in `sending` for over 10 min → `pending`. `pending` rows with no message in flight (untouched for 16 min, longer than any retry delay) → requeued, oldest first, no more than the hourly DM budget has room for. Nothing is requeued while paused. |
+| `*/15 * * * *` | **Reconciler**: rows older than 6.5 days → `expired`. Rows stuck in `sending` for over 10 min → `pending`. `pending` rows with no message in flight (untouched for 16 min, longer than any retry delay) → requeued, oldest first, no more than the hourly DM budget has room for. Nothing is requeued while paused. Then it requeues Reel analyses that lost their worker or message, and looks for new Reels. |
 | `0 * * * *` (or `POST /admin/sweep` to run it now) | **Polling sweep**: for each enabled Reel, reads its comments 50 at a time, up to 10 pages, stopping at the first page with a comment already in D1, and queues any it hasn't seen from the last 6.5 days. Catches missed webhooks. |
 | `30 3 * * *` (09:00 IST) | **Token refresh** when under 15 days are left (or the expiry is unknown), saving the new token and expiry in KV. If Meta rejects the token, sending pauses. Then the **daily summary**. |
 
@@ -113,9 +113,6 @@ Cron jobs ([src/cron.ts](src/cron.ts)). Cron only cleans up; it never sends a DM
 - A comment retried after a crash now reuses its own one-DM-per-user reservation, so it is no longer marked `duplicate_user`. `DM_PER_HOUR = "0"` now stops DMs (it used to fall back to 600).
 
 ```bash
-npx wrangler secret put SUPADATA_API_KEY     # optional: scripts of Reels with copyrighted audio
-npx wrangler secret put DOWNLOADER_URL       # optional: https://<downloader host>, no path (video-downloader repo)
-npx wrangler secret put DOWNLOADER_TOKEN     # optional: same value as the downloader's .env
 npx wrangler secret put SLACK_WEBHOOK_URL    # optional
 npx wrangler secret put TELEGRAM_BOT_TOKEN   # optional
 npx wrangler secret put TELEGRAM_CHAT_ID     # optional
@@ -144,14 +141,29 @@ npx wrangler secret put FB_APP_SECRET   # optional
 
 Without `fb_token` comments are still judged, but marked `skipped`. A token Meta rejects stops likes only (KV key `likes_paused`; delete it after storing a new token), never replies. Asking the like question makes each Decisions call about 1.6 times the input tokens, which matters on the free tier's 50,000 tokens per minute only for very busy Reels.
 
-## New Reels and their scripts
+## New Reels and their analysis
 
-Instagram sends no webhook for a new post, so the hourly sweep looks first ([src/discover.ts](src/discover.ts)):
+Instagram sends no webhook for a new post, so the 15-minute cron and the hourly sweep look for them ([src/discover.ts](src/discover.ts)):
 
-1. It lists your latest posts and adds any Reel from the last 6.5 days that isn't in `reels` yet: **public replies on, no DMs** (no link is known yet), and the caption as its script.
-2. Gemini (`GEMINI_VIDEO_MODEL`, default `gemini-flash-latest`) watches the video through the Files API and writes the real script: the voiceover word for word, on-screen text, the story and its lesson ([src/transcribe.ts](src/transcribe.ts)). That takes about a minute; two Reels per run at most. If it fails, the next runs try again for a day. Instagram leaves out `media_url` for Reels with copyrighted audio. For those, our own yt-dlp service on the VPS (the separate `video-downloader` repo; `DOWNLOADER_URL`, `DOWNLOADER_TOKEN`) downloads the Reel from its URL and Gemini watches it as above ([src/downloader.ts](src/downloader.ts)). Every downloader failure is logged as `discover.downloader_failed`. If the downloader says the Reel is gone or too big, or it has been failing for 12 hours (server down; cookies expired, which sends a `downloader.login_required` alert; or a wrong `DOWNLOADER_URL` or `DOWNLOADER_TOKEN`, which sends a `downloader.misconfigured` alert; each alert at most once a day), [Supadata](https://supadata.ai) transcribes the Reel from its public URL (`SUPADATA_API_KEY`; spoken words only, saved as `Voiceover:` plus the caption, `script_source` `transcript`; 1 credit if the Reel has captions, else 2 credits per minute) ([src/supadata.ts](src/supadata.ts)). Once Supadata accepts a job it's paid for, so a poll that fails after that is final too. If there's no speech, the Reel is private, a day of tries got nothing, or neither the downloader nor `SUPADATA_API_KEY` is set, the Reel is marked `caption_only`, keeps its caption script, and you get one alert to push its script yourself.
-3. The same sweep then reads comments the Reel got before it was known.
-4. You get an alert (Telegram, if set up). To DM a link on that Reel, set it: `POST /admin/reels {"media_id": "...", "keywords": [...], "dm_template": "..."}`. Until then a link request gets a public reply like any other comment, and "Part 2 kab?" gets "working on it, coming soon".
+1. Any Reel from the last 6.5 days that isn't in `reels` yet is added with **public replies on, no DMs** (no link is known yet) and the caption as its script. You get an alert. To DM a link on it, set it: `POST /admin/reels {"media_id": "...", "keywords": [...], "dm_template": "..."}`.
+2. Its analysis goes on the `analyze-reel` queue ([src/analyze.ts](src/analyze.ts)). Gemini (`GEMINI_VIDEO_MODEL`) watches the video and answers with JSON ([src/analysis.ts](src/analysis.ts)): voiceover, on-screen text, summary, story, lesson, topics, language, and the **call to action** it found. The script for public replies is built from it.
+3. A "comment X and I'll DM it" call to action is saved in `ctas` as a draft: off, without a DM text. Nothing sends from `ctas` yet (phase 5 of the product plan).
+
+| `analysis_status` | |
+|---|---|
+| `queued`, `fetching`, `analyzing` | On its way. A failed try is repeated after 1 min, 5 min, 30 min, 2 h and 6 h. |
+| `ready` | Analysed from the video, or from a script the Reel already had. |
+| `needs_input` | We can't watch it: Instagram gives no `media_url` for Reels with licensed audio, or the video is too big or unreadable. It is analysed from its caption meanwhile, and you get an alert. Upload the video or push the script (both below). |
+| `failed` | All tries used up (alert). `POST /admin/reels/:media_id/analyze` starts over. |
+
+Videos are streamed to Gemini in 8 MB chunks and deleted there after the analysis; we keep no copy. They only come from Instagram's API or from you: the yt-dlp downloader and Supadata are gone, because Instagram's Terms don't allow collecting content outside the API.
+
+```bash
+curl -X POST "$WORKER/admin/reels/<media_id>/video" -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: video/mp4" --data-binary @reel.mp4
+```
+
+Check the analysis against real Reels (`fixtures/eval-reels.json`) with `node scripts/eval-reels.mjs`; set `IG_TOKEN` to let it watch the videos.
 
 To use your own script instead (never overwritten by Gemini's), push it from your script file. It takes the `## Voiceover` / `## Script` section and `## Caption`, or one part of a series file with `--part N`:
 
@@ -170,7 +182,10 @@ Every request needs `Authorization: Bearer $ADMIN_TOKEN`. Without the secret set
 | Endpoint | What it does |
 |---|---|
 | `GET /admin/stats?hours=24` | Counts by DM and reply status in the window, DMs in the last hour, budget left, dead letters per queue, dry-run flag, and the 24 h summary (token days left, paused, oldest pending). |
-| `GET /admin/reels` | All Reels with parsed keywords and FAQ. |
+| `GET /admin/reels` | All Reels with parsed keywords and FAQ, and where their analysis stands. |
+| `GET /admin/reels/:media_id` | One Reel with its analysis and its call to action. |
+| `POST /admin/reels/:media_id/analyze` | Analyse it (again). |
+| `POST /admin/reels/:media_id/video` | Upload the video of a Reel we can't watch: the file is the body, at most 100 MB, with its `Content-Type` (`video/mp4`). |
 | `POST /admin/reels` | Add a Reel (`media_id`, `keywords`, `dm_template` required; `title`, `faq`, `script`, `public_reply_rate`, `max_thread_replies` (1–50, or null for the default), `enabled` optional) or update one (send only what changes). `dm_template` is at most 1,000 characters, `script` at most 4,000. |
 | `POST /admin/reels/:media_id/disable` · `/enable` | Turn one Reel off or on. |
 | `GET /admin/review` | Comments waiting for your decision, oldest first, with hours left before the 6.5-day DM window closes. |
@@ -266,12 +281,15 @@ npx wrangler queues create comments-in
 npx wrangler queues create comments-dlq
 npx wrangler queues create public-replies
 npx wrangler queues create replies-dlq
+npx wrangler queues create analyze-reel
 npx wrangler secret put IG_APP_SECRET
 npx wrangler secret put WEBHOOK_VERIFY_TOKEN
 npx wrangler secret put IG_USER_ID
 npm run deploy                # provisions the D1 database on first deploy
 npm run db:migrate:remote
 ```
+
+To update a Worker from before Reel analysis v2, create the `analyze-reel` queue and run `npm run db:migrate:remote` **before** `npm run deploy`.
 
 Then add your Reel with `POST /admin/reels` (below). Paste `https://<worker>/webhook` into the Meta app's webhook settings and subscribe to the `comments` field.
 

@@ -1,0 +1,417 @@
+import { env } from "cloudflare:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { handleAdmin } from "../src/admin";
+import { ANALYSIS_SCHEMA, captionScript, parseAnalysis, scriptFromAnalysis, type ReelAnalysis } from "../src/analysis";
+import { analyzeReel, MAX_ATTEMPTS, queueAnalysis, requeueStaleAnalyses, RETRY_DELAYS_MS, RUN_LOST_AFTER_MS } from "../src/analyze";
+import { MAX_VIDEO_BYTES, openVideo, uploadVideo } from "../src/gemini-files";
+import { MAX_SCRIPT_CHARS } from "../src/generate";
+import type { AnalyzeMessage, CtaRow, Env, ReelRow } from "../src/types";
+import { resetDb } from "./helpers";
+
+const COURSE = {
+  summary: "A free course on Notion.",
+  voiceover: "Comment COURSE aur main DM kar dunga",
+  on_screen_text: "FREE",
+  story: "He shows his setup.",
+  lesson: "Plan your day.",
+  topics: ["notion", "notion", "productivity"],
+  language: "Hinglish",
+  cta: {
+    found: true,
+    type: "comment_for_dm",
+    quote: "Comment COURSE aur main DM kar dunga",
+    where: "voiceover",
+    offer: "free Notion course",
+    trigger_phrases: ["COURSE"],
+    confidence: 0.93,
+  },
+};
+const NO_CTA = { ...COURSE, cta: { found: false, type: "none", quote: "", where: "caption", offer: "", trigger_phrases: [], confidence: 0.9 } };
+
+interface World {
+  /** What Instagram answers for the Reel. */
+  media?: Record<string, unknown> | Response;
+  /** What Gemini writes, or its HTTP error. */
+  gemini?: unknown | (() => Response);
+  fileState?: () => Response;
+  video?: () => Response;
+}
+
+/** Fake Instagram, its CDN and Gemini. */
+function fakeWorld(w: World = {}) {
+  const deleted: string[] = [];
+  const asked: Array<{ contents: Array<{ parts: Array<Record<string, any>> }>; generationConfig: Record<string, unknown> }> = [];
+  const uploads: Array<{ command: string; offset: string | null; size: number }> = [];
+  let files = 0;
+  const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    if (url.includes("graph.instagram.com") && url.includes("/r-1?fields="))
+      return w.media instanceof Response
+        ? w.media.clone()
+        : Response.json({ id: "r-1", caption: "Notion tips", media_url: "https://cdn.example/r-1.mp4", permalink: "https://ig/r-1", ...w.media });
+    if (url.startsWith("https://cdn.example/")) return w.video?.() ?? new Response(new Uint8Array(1000), { headers: { "content-type": "video/mp4" } });
+    if (url.endsWith("/upload/v1beta/files")) return new Response("{}", { headers: { "x-goog-upload-url": "https://upload.example/s" } });
+    if (url === "https://upload.example/s") {
+      const command = headers.get("x-goog-upload-command")!;
+      uploads.push({ command, offset: headers.get("x-goog-upload-offset"), size: (init?.body as Uint8Array | undefined)?.byteLength ?? 0 });
+      if (!command.includes("finalize")) return new Response("");
+      const name = `files/f${++files}`;
+      return Response.json({ file: { name, uri: `https://gem/${name}` } });
+    }
+    const file = url.match(/\/v1beta\/(files\/\w+)$/);
+    if (file && init?.method === "DELETE") return void deleted.push(file[1]), new Response("{}");
+    if (file) return w.fileState?.() ?? Response.json({ state: "ACTIVE" });
+    if (url.includes(":generateContent")) {
+      asked.push(JSON.parse(String(init!.body)));
+      if (typeof w.gemini === "function") return (w.gemini as () => Response)();
+      return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify(w.gemini ?? COURSE) }] } }] });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  return { spy, deleted, asked, uploads };
+}
+
+const sent: Array<{ media_id: string; delay?: number }> = [];
+const q = {
+  send: async (m: AnalyzeMessage, o?: { delaySeconds?: number }) => void sent.push({ media_id: m.media_id, delay: o?.delaySeconds }),
+  sendBatch: async (ms: Iterable<{ body: AnalyzeMessage }>) => void [...ms].forEach((m) => sent.push({ media_id: m.body.media_id })),
+};
+const gem = () => ({ ...env, GEMINI_API_KEY: "gem-key", ANALYZE_Q: q }) as unknown as Env;
+const row = async () => (await env.DB.prepare("SELECT * FROM reels WHERE media_id = 'r-1'").first<ReelRow>())!;
+const cta = () => env.DB.prepare("SELECT * FROM ctas WHERE media_id = 'r-1'").first<CtaRow>();
+const analysis = async () => JSON.parse((await row()).analysis!) as ReelAnalysis;
+const set = (sql: string) => env.DB.prepare(`UPDATE reels SET ${sql} WHERE media_id = 'r-1'`).run();
+const alerts = (spy: { mock: { calls: unknown[][] } }, event: string) => spy.mock.calls.filter((c) => String(c[0]).includes(event));
+
+async function addQueued(source = "caption", script = "Caption: Notion tips") {
+  await env.DB.prepare("INSERT INTO reels (media_id, keywords, dm_template, script, script_source, created_at) VALUES ('r-1', '[]', '', ?, ?, ?)")
+    .bind(script, source, Date.now())
+    .run();
+  await queueAnalysis(gem(), "r-1", Date.now());
+  sent.length = 0;
+}
+
+const NO_VIDEO = { media_url: undefined };
+const busy = () => new Response("busy", { status: 503 });
+
+beforeEach(async () => {
+  await resetDb();
+  await env.TOKENS.put("ig_token", JSON.stringify({ access_token: "tok" }));
+  sent.length = 0;
+});
+afterEach(() => vi.restoreAllMocks());
+
+describe("analyzeReel", () => {
+  it("watches the video: saves the analysis, the script and a CTA draft that is off", async () => {
+    await addQueued();
+    const { deleted, asked } = fakeWorld();
+    await analyzeReel(gem(), "r-1");
+    expect(await row()).toMatchObject({ analysis_status: "ready", analysis_error: null, script_source: "video", analysis_claim: null, permalink: "https://ig/r-1" });
+    expect((await row()).script).toBe(
+      "Voiceover: Comment COURSE aur main DM kar dunga\nOn screen: FREE\nStory: He shows his setup.\nLesson: Plan your day.\n\nCaption: Notion tips",
+    );
+    expect(await analysis()).toMatchObject({ basis: "video", language: "hinglish", topics: ["notion", "productivity"], cta: { type: "comment_for_dm" } });
+    expect(await cta()).toMatchObject({
+      source: "detected",
+      offer: "free Notion course",
+      example_phrases: '["COURSE"]',
+      enabled: 0,
+      dm_message: null,
+      dm_link: null,
+    });
+    expect(deleted).toEqual(["files/f1"]);
+    expect(asked[0].contents[0].parts[0]).toEqual({ file_data: { mime_type: "video/mp4", file_uri: "https://gem/files/f1" } });
+    expect(asked[0].contents[0].parts[1].text).toContain("Notion tips");
+    expect(asked[0].generationConfig).toMatchObject({ responseMimeType: "application/json", responseSchema: ANALYSIS_SCHEMA });
+  });
+
+  it("never replaces a script you wrote, or a CTA you saved", async () => {
+    await addQueued("manual", "mine");
+    await env.DB.prepare("INSERT INTO ctas (media_id, source, offer, enabled, updated_at) VALUES ('r-1', 'edited', 'my offer', 1, 1)").run();
+    fakeWorld();
+    await analyzeReel(gem(), "r-1");
+    expect(await row()).toMatchObject({ analysis_status: "ready", script: "mine", script_source: "manual" });
+    expect(await cta()).toMatchObject({ source: "edited", offer: "my offer", enabled: 1 });
+  });
+
+  it("drops its own draft when a new analysis finds no CTA", async () => {
+    await addQueued();
+    fakeWorld();
+    await analyzeReel(gem(), "r-1");
+    expect(await cta()).not.toBeNull();
+    vi.restoreAllMocks();
+    fakeWorld({ gemini: NO_CTA });
+    await queueAnalysis(gem(), "r-1", Date.now());
+    await analyzeReel(gem(), "r-1");
+    expect(await cta()).toBeNull();
+  });
+
+  it("without a media_url asks for the video, and shows what the caption tells meanwhile", async () => {
+    await addQueued();
+    const { asked, uploads } = fakeWorld({ media: NO_VIDEO });
+    const logs = vi.spyOn(console, "log");
+    await analyzeReel(gem(), "r-1");
+    expect(await row()).toMatchObject({ analysis_status: "needs_input", analysis_error: "no_media_url", script: "Caption: Notion tips", script_source: "caption" });
+    // what was "said" can't be known from a caption, whatever the model claims
+    expect(await analysis()).toMatchObject({ basis: "caption", voiceover: "", on_screen_text: "", cta: { where: "caption" } });
+    expect(await cta()).toMatchObject({ source: "detected", enabled: 0 });
+    expect(asked[0].contents[0].parts).toHaveLength(1);
+    expect(uploads).toEqual([]);
+    expect(alerts(logs, "analyze.needs_input")).toHaveLength(1);
+  });
+
+  it("with no media_url and no caption, still asks for the video", async () => {
+    await addQueued("caption", "");
+    const { asked } = fakeWorld({ media: { media_url: undefined, caption: undefined } });
+    await analyzeReel(gem(), "r-1");
+    expect(await row()).toMatchObject({ analysis_status: "needs_input", analysis: null });
+    expect(asked).toEqual([]);
+  });
+
+  it("analyses the script a Reel already has when there is no video", async () => {
+    await addQueued("manual", "Voiceover: meri kahani");
+    const { asked } = fakeWorld({ media: NO_VIDEO });
+    await analyzeReel(gem(), "r-1");
+    expect(await row()).toMatchObject({ analysis_status: "ready", analysis_error: null, script: "Voiceover: meri kahani", script_source: "manual" });
+    expect((await analysis()).basis).toBe("script");
+    expect(asked[0].contents[0].parts[0].text).toContain("Voiceover: meri kahani\n\nCaption: Notion tips");
+  });
+
+  it("keeps an analysis made from the video when the video is gone later", async () => {
+    await addQueued();
+    fakeWorld();
+    await analyzeReel(gem(), "r-1");
+    vi.restoreAllMocks();
+    const { asked } = fakeWorld({ media: NO_VIDEO });
+    await queueAnalysis(gem(), "r-1", Date.now());
+    await analyzeReel(gem(), "r-1");
+    expect((await row()).analysis_status).toBe("ready");
+    expect((await analysis()).basis).toBe("video");
+    expect(asked).toEqual([]);
+  });
+
+  it.each([
+    ["too big", { video: () => new Response("x", { headers: { "content-length": String(MAX_VIDEO_BYTES + 1) } }) }, "too_large"],
+    ["not readable by Gemini", { fileState: () => Response.json({ state: "FAILED" }) }, "file_failed"],
+  ])("asks for input when the video is %s", async (_, world, error) => {
+    await addQueued();
+    fakeWorld(world);
+    await analyzeReel(gem(), "r-1");
+    expect((await row()).analysis_status).toBe("needs_input");
+    expect((await row()).analysis_error).toContain(error);
+  });
+
+  it("retries a temporary failure with growing delays, then fails and alerts once", async () => {
+    await addQueued();
+    const { deleted } = fakeWorld({ gemini: busy });
+    const errors = vi.spyOn(console, "error");
+    for (let i = 0; i < MAX_ATTEMPTS; i++) {
+      await analyzeReel(gem(), "r-1", (await row()).analysis_next_at!);
+      if (i < MAX_ATTEMPTS - 1) expect(await row()).toMatchObject({ analysis_status: "queued", analysis_error: expect.stringContaining("generate_503") });
+    }
+    expect(sent.map((s) => s.delay! * 1000)).toEqual(RETRY_DELAYS_MS);
+    expect((await row()).analysis_status).toBe("failed");
+    expect(alerts(errors, "analyze.failed")).toHaveLength(1);
+    expect(deleted).toHaveLength(MAX_ATTEMPTS); // no video left behind at Gemini
+    expect((await row()).script).toBe("Caption: Notion tips");
+  });
+
+  it.each([
+    ["Instagram is down", { media: new Response("{}", { status: 500 }) }, "instagram_transient"],
+    ["the media_url expired", { video: () => new Response("", { status: 403 }) }, "download_403"],
+    ["the answer is cut off", { gemini: () => Response.json({ candidates: [{ finishReason: "MAX_TOKENS", content: { parts: [{ text: '{"summ' }] } }] }) }, "bad_output:MAX_TOKENS"],
+  ])("tries again when %s", async (_, world, error) => {
+    await addQueued();
+    fakeWorld(world);
+    await analyzeReel(gem(), "r-1");
+    expect((await row()).analysis_status).toBe("queued");
+    expect((await row()).analysis_error).toContain(error);
+  });
+
+  it("drops a duplicate message, an early one, and one for a finished Reel", async () => {
+    await addQueued();
+    const { asked } = fakeWorld();
+    await set(`analysis_next_at = ${Date.now() + 60 * 60_000}`);
+    await analyzeReel(gem(), "r-1");
+    expect(asked).toHaveLength(0);
+    await set(`analysis_next_at = ${Date.now()}`);
+    await Promise.all([analyzeReel(gem(), "r-1"), analyzeReel(gem(), "r-1")]);
+    await analyzeReel(gem(), "r-1");
+    expect(asked).toHaveLength(1);
+  });
+
+  it("an older run doesn't overwrite a Reel that was queued again meanwhile", async () => {
+    await addQueued();
+    fakeWorld({
+      fileState: () => Response.json({ state: "ACTIVE" }),
+      gemini: () => {
+        throw new Error("replaced below");
+      },
+    });
+    const base = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      if (!String(input).includes(":generateContent")) return base(input, init);
+      await queueAnalysis(gem(), "r-1", Date.now());
+      return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify(COURSE) }] } }] });
+    });
+    await analyzeReel(gem(), "r-1");
+    expect(await row()).toMatchObject({ analysis_status: "queued", analysis: null, script_source: "caption" });
+    expect(await cta()).toBeNull();
+  });
+});
+
+describe("requeueStaleAnalyses", () => {
+  it("requeues a run whose worker died and a lost message, and leaves live ones alone", async () => {
+    await addQueued();
+    const now = Date.now();
+    expect(await requeueStaleAnalyses(gem(), now)).toBe(0);
+    expect(await requeueStaleAnalyses(gem(), now + 60 * 60_000)).toBe(1); // lost message
+    await set(`analysis_status = 'analyzing', analysis_updated_at = ${now}, analysis_attempts = 1`);
+    expect(await requeueStaleAnalyses(gem(), now + RUN_LOST_AFTER_MS - 1000)).toBe(0);
+    expect(await requeueStaleAnalyses(gem(), now + RUN_LOST_AFTER_MS + 1000)).toBe(1);
+    expect((await row()).analysis_status).toBe("queued");
+    await set(`analysis_status = 'analyzing', analysis_updated_at = ${now}, analysis_attempts = ${MAX_ATTEMPTS}`);
+    expect(await requeueStaleAnalyses(gem(), now + RUN_LOST_AFTER_MS + 1000)).toBe(0);
+    expect((await row()).analysis_status).toBe("failed");
+  });
+});
+
+describe("admin: a Reel that needs input", () => {
+  const call = (method: string, path: string, body?: BodyInit, type = "application/json") =>
+    handleAdmin(
+      new Request(`https://w.test/admin/reels${path}`, { method, body, headers: { authorization: `Bearer ${env.ADMIN_TOKEN}`, "content-type": type } }),
+      gem(),
+    );
+  const needsInput = async () => {
+    await addQueued();
+    await set("analysis_status = 'needs_input', analysis_error = 'no_media_url', caption = 'Notion tips'");
+  };
+
+  it("takes the creator's video, analyses it and deletes it from Gemini", async () => {
+    await needsInput();
+    const { deleted, uploads, spy } = fakeWorld({ media: NO_VIDEO });
+    const res = await call("POST", "/r-1/video", new Uint8Array(500), "video/quicktime");
+    expect(res.status).toBe(202);
+    expect(uploads).toEqual([{ command: "upload, finalize", offset: "0", size: 500 }]);
+    expect(sent).toHaveLength(1);
+    await analyzeReel(gem(), "r-1");
+    expect(await row()).toMatchObject({ analysis_status: "ready", script_source: "video", analysis_upload: null });
+    expect(deleted).toEqual(["files/f1"]);
+    expect(spy.mock.calls.filter((c) => String(c[0]).includes("graph.instagram.com"))).toHaveLength(0);
+
+    const shown = (await (await call("GET", "/r-1")).json()) as any;
+    expect(shown.reel).toMatchObject({ analysis_status: "ready", analysis: { basis: "video" } });
+    expect(shown.cta).toMatchObject({ example_phrases: ["COURSE"], enabled: false });
+  });
+
+  it("keeps the uploaded video for a retry, and asks again when it has expired", async () => {
+    await needsInput();
+    const world: World = { media: NO_VIDEO, gemini: busy };
+    const { deleted } = fakeWorld(world);
+    await call("POST", "/r-1/video", new Uint8Array(500), "video/mp4");
+    await analyzeReel(gem(), "r-1");
+    expect((await row()).analysis_upload).toContain("files/f1");
+    expect(deleted).toEqual([]);
+    world.gemini = COURSE;
+    world.fileState = () => new Response("", { status: 403 });
+    await analyzeReel(gem(), "r-1", (await row()).analysis_next_at!);
+    expect(await row()).toMatchObject({ analysis_status: "needs_input", analysis_error: "file_expired", analysis_upload: null });
+  });
+
+  it("refuses what isn't a video, is too big, empty, or for an unknown Reel", async () => {
+    await needsInput();
+    fakeWorld();
+    expect((await call("POST", "/r-1/video", "{}")).status).toBe(415);
+    expect((await call("POST", "/r-1/video", undefined, "video/mp4")).status).toBe(400);
+    expect((await call("POST", "/nope/video", new Uint8Array(5), "video/mp4")).status).toBe(404);
+    const big = new Request("https://w.test/admin/reels/r-1/video", {
+      method: "POST",
+      body: "x",
+      headers: { authorization: `Bearer ${env.ADMIN_TOKEN}`, "content-type": "video/mp4", "content-length": String(MAX_VIDEO_BYTES + 1) },
+    });
+    expect((await handleAdmin(big, gem())).status).toBe(413);
+    expect((await row()).analysis_status).toBe("needs_input");
+  });
+
+  it("a pasted script is analysed; without needing input it isn't", async () => {
+    await needsInput();
+    const body = JSON.stringify({ media_id: "r-1", script: "Voiceover: meri kahani" });
+    expect(((await (await call("POST", "", body)).json()) as any).reel).toMatchObject({ analysis_status: "queued", script_source: "manual" });
+    fakeWorld({ media: NO_VIDEO });
+    await analyzeReel(gem(), "r-1");
+    expect((await row()).analysis_status).toBe("ready");
+    sent.length = 0;
+    await call("POST", "", body);
+    expect(sent).toEqual([]);
+  });
+
+  it("analyses a Reel again on request", async () => {
+    await addQueued();
+    await set("analysis_status = 'failed'");
+    expect((await call("POST", "/r-1/analyze")).status).toBe(202);
+    expect(await row()).toMatchObject({ analysis_status: "queued", analysis_attempts: 0 });
+    expect((await call("POST", "/nope/analyze")).status).toBe(404);
+    expect((await call("GET", "/nope")).status).toBe(404);
+  });
+});
+
+describe("uploadVideo", () => {
+  const stream = (...sizes: number[]) =>
+    new ReadableStream<Uint8Array>({ start: (c) => (sizes.forEach((n, i) => c.enqueue(new Uint8Array(n).fill(i + 1))), c.close()) });
+
+  it("sends chunks in order and finalizes with the last one", async () => {
+    const { uploads } = fakeWorld();
+    expect(await uploadVideo("k", stream(7, 9, 4), "video/mp4", fetch, 8)).toMatchObject({ ok: true, file: { name: "files/f1", mime: "video/mp4" } });
+    expect(uploads.map((u) => [u.command, u.offset, u.size])).toEqual([["upload", "0", 8], ["upload", "8", 8], ["upload, finalize", "16", 4]]);
+  });
+
+  it("finalizes with a full chunk when the size is an exact multiple", async () => {
+    const { uploads } = fakeWorld();
+    await uploadVideo("k", stream(16), "video/mp4", fetch, 8);
+    expect(uploads.map((u) => [u.command, u.size])).toEqual([["upload", 8], ["upload, finalize", 8]]);
+  });
+
+  it("cancels a stream that breaks, is empty, or passes the limit without saying so", async () => {
+    const { uploads } = fakeWorld();
+    const broken = new ReadableStream<Uint8Array>({ start: (c) => c.error(new Error("reset")) });
+    expect(await uploadVideo("k", broken, "video/mp4")).toMatchObject({ ok: false, kind: "transient", error: expect.stringContaining("download_body") });
+    expect(await uploadVideo("k", stream(), "video/mp4")).toMatchObject({ ok: false, kind: "unusable", error: "empty_video" });
+    const mb = new Uint8Array(10 * 1024 * 1024);
+    let n = 0;
+    const endless = new ReadableStream<Uint8Array>({ pull: (c) => (n++, c.enqueue(mb)) });
+    expect(await uploadVideo("k", endless, "video/mp4")).toMatchObject({ ok: false, kind: "unusable", error: expect.stringContaining("too_large") });
+    expect(n).toBeLessThan(15);
+    expect(uploads.filter((u) => u.command === "cancel")).toHaveLength(3);
+  });
+
+  it("a download that can't start is worth retrying", async () => {
+    expect(await openVideo("u", async () => Promise.reject(new TypeError("network")))).toMatchObject({ ok: false, kind: "transient" });
+  });
+});
+
+describe("analysis output", () => {
+  it("refuses what isn't an analysis and clamps what is", () => {
+    for (const bad of ["", "null", "[]", "{}", '{"summary":"  "}']) expect(parseAnalysis(bad, "video")).toBeNull();
+    const a = parseAnalysis(JSON.stringify({ ...COURSE, cta: { ...COURSE.cta, confidence: 7, where: "billboard" } }), "video")!;
+    expect(a.cta).toMatchObject({ confidence: 1, where: null });
+  });
+
+  it("treats a type without found, or an unknown type, as no CTA", () => {
+    for (const over of [{ found: false }, { type: "buy_now" }]) {
+      expect(parseAnalysis(JSON.stringify({ ...COURSE, cta: { ...COURSE.cta, ...over } }), "video")!.cta).toMatchObject({ found: false, type: "none", offer: "" });
+    }
+  });
+
+  it("cuts a long voiceover, not the story and lesson", () => {
+    const a = { ...parseAnalysis(JSON.stringify(COURSE), "video")!, voiceover: "शब्द ".repeat(3000) };
+    const script = scriptFromAnalysis(a, "c".repeat(2200))!;
+    expect(script.length).toBeLessThanOrEqual(MAX_SCRIPT_CHARS);
+    expect(script).toContain("Lesson: Plan your day.");
+  });
+
+  it("uses the caption as the script until the video is read", () => {
+    expect(captionScript("  Har pyaar 💔 ")).toBe("Caption: Har pyaar 💔");
+    expect(captionScript("")).toBeNull();
+  });
+});

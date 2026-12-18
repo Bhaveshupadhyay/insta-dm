@@ -34,11 +34,6 @@ const KEYS = [
   "WEBHOOK_VERIFY_TOKEN",
   "IG_USER_ID",
   "GEMINI_API_KEY",
-  "SUPADATA_API_KEY",
-  "DOWNLOADER_URL",
-  "DOWNLOADER_TOKEN",
-  "DOWNLOADER_ACCESS_ID",
-  "DOWNLOADER_ACCESS_SECRET",
   "SLACK_WEBHOOK_URL",
   "TELEGRAM_BOT_TOKEN",
   "TELEGRAM_CHAT_ID",
@@ -70,6 +65,7 @@ export function buildEnv(pool: pg.Pool, boss: PgBoss, vars = readVars()): Env {
     TOKENS: kv(pool),
     COMMENTS_Q: queue(boss, "comments-in"),
     REPLIES_Q: queue(boss, "public-replies"),
+    ANALYZE_Q: queue(boss, "analyze-reel"),
   } as Env;
 }
 

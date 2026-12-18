@@ -1,5 +1,6 @@
 import { handleAdmin } from "./admin";
 import { notify } from "./alerts";
+import { handleAnalyze } from "./analyze";
 import { handleComments } from "./consumer";
 import { handleLegal } from "./legal";
 import { runCron } from "./cron";
@@ -7,7 +8,7 @@ import { handleDeadLetters } from "./dlq";
 import { log } from "./log";
 import { handleOnboarding, isOnboardingPath } from "./onboarding";
 import { handleReplies } from "./replies";
-import type { CommentMessage, Env, ReplyMessage } from "./types";
+import type { AnalyzeMessage, CommentMessage, Env, ReplyMessage } from "./types";
 import { handleEvent, handleVerify } from "./webhook";
 
 export default {
@@ -40,7 +41,7 @@ export default {
       throw err;
     }
   },
-} satisfies ExportedHandler<Env, CommentMessage | ReplyMessage>;
+} satisfies ExportedHandler<Env, CommentMessage | ReplyMessage | AnalyzeMessage>;
 
 /**
  * Shadow run (phase 1 of docs/PRODUCT_PLAN.md): send the same signed webhook,
@@ -103,6 +104,8 @@ async function routeQueue(batch: MessageBatch, env: Env): Promise<void> {
       return handleComments(batch as MessageBatch<CommentMessage>, env);
     case "public-replies":
       return handleReplies(batch as MessageBatch<ReplyMessage>, env);
+    case "analyze-reel":
+      return handleAnalyze(batch as MessageBatch<AnalyzeMessage>, env);
     case "comments-dlq":
     case "replies-dlq":
       return handleDeadLetters(batch, env);
