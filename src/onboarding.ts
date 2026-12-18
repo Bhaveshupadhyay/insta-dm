@@ -27,10 +27,9 @@
  * configuration) never expires. It stops working if they remove the app from their
  * portfolio; then they connect again.
  */
-import { audit, deleteAccountData, isOwnAccount, keepPauseMeanwhile } from "./accounts";
+import { isOwnAccount, removeConnections, restorePause } from "./accounts";
 import { notify } from "./alerts";
 import { importReels } from "./discover";
-import { PAUSED_KEY } from "./instagram";
 import { log } from "./log";
 import type { Env } from "./types";
 import { safeEqual } from "./webhook";
@@ -320,7 +319,10 @@ function accountRow(token: Token, business: Business, profile: Profile, subscrib
 
 /** 5. Saves all the accounts or, if one fails, none: no token stays behind from a login that didn't finish. */
 async function saveAccounts(env: Env, accounts: NewAccount[]): Promise<NewAccount[]> {
-  const saved = await env.DB.batch<{ connected_at: number }>(accounts.map((account) => upsertAccount(env, account)));
+  const saved = await env.DB.batch<{ connected_at: number }>([
+    ...accounts.map((account) => upsertAccount(env, account)),
+    ...accounts.filter((a) => isOwnAccount(env, a.ig_user_id)).map((a) => restorePause(env, a.connected_at)),
+  ]);
   return accounts.map((account, i) => ({ ...account, connected_at: saved[i].results[0]?.connected_at ?? account.connected_at }));
 }
 
@@ -427,36 +429,7 @@ async function deleteAccounts(env: Env, userId: string): Promise<AccountRow[]> {
 
 /** The accounts, their tokens, Reels, comments and settings, all or nothing. */
 async function removeAccounts(env: Env, accounts: AccountRow[]): Promise<void> {
-  if (!accounts.length) return;
-  const own = accounts.find((a) => isOwnAccount(env, a.ig_user_id));
-  await env.DB.batch([
-    // The accounts rows first: an import that holds one's lock ends before its Reels are deleted (addReel).
-    ...accounts.map((a) => env.DB.prepare(`DELETE FROM accounts WHERE ig_user_id = ?${a === own ? " AND paused_at IS NULL" : ""}`).bind(a.ig_user_id)),
-    ...accounts.flatMap((a) => deleteAccountData(env, a.ig_user_id)),
-    ...(own ? [audit(env, own.ig_user_id, "creator", "disconnected")] : []),
-  ]);
-  if (own) await removePausedOwn(env, own);
-}
-
-/**
- * The server's own account goes on answering comments without its accounts row. If
- * it is paused, the row is still there: the kill switch takes over the pause before
- * the row goes, so a sender sees one or the other at any moment. Until every sender
- * sees the kill switch, a note in the database holds the pause (ownSettings).
- */
-async function removePausedOwn(env: Env, own: AccountRow): Promise<void> {
-  // Gone, or a new connection made meanwhile.
-  if ((await getAccount(env, own.ig_user_id))?.connected_at !== own.connected_at) return;
-  await keepPaused(env);
-  await env.DB.batch([
-    env.DB.prepare("DELETE FROM accounts WHERE ig_user_id = ? AND connected_at = ?").bind(own.ig_user_id, own.connected_at),
-    keepPauseMeanwhile(env),
-  ]);
-}
-
-async function keepPaused(env: Env): Promise<void> {
-  if (await env.TOKENS.get(PAUSED_KEY)) return;
-  await env.TOKENS.put(PAUSED_KEY, JSON.stringify({ reason: "disconnected_while_paused", at: Date.now() }));
+  if (accounts.length) await env.DB.batch(removeConnections(env, accounts));
 }
 
 // ── Meta's deauthorize and data deletion callbacks ───────────────────────────

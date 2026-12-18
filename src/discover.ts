@@ -149,7 +149,7 @@ async function addReel(env: Env, m: IgMedia, now: number, owner: string | null =
      ON CONFLICT(media_id) DO NOTHING`,
   ).bind(m.id, titleFrom(m.caption), captionScript(m.caption), owner ? 0 : 1, now, c.permalink, c.caption, c.thumbnail_url, c.posted_at, owner, owner, owner);
   // The update locks the account's row (Postgres): a disconnect runs either before
-  // this, and nothing is added, or after it, and deletes the Reel too (removeAccounts).
+  // this, and nothing is added, or after it, and deletes the Reel too (removeConnections).
   const { meta } = owner
     ? (await env.DB.batch([env.DB.prepare("UPDATE accounts SET updated_at = updated_at WHERE ig_user_id = ?").bind(owner), insert]))[1]
     : await insert.run();

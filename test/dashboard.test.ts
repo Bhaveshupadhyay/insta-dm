@@ -1,10 +1,12 @@
 import { createExecutionContext, createMessageBatch, env, getQueueResult } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ownSettings } from "../src/accounts";
+import { resume } from "../src/admin";
 import { analyzeReel } from "../src/analyze";
 import type { ApiActivity, ApiAdmin, ApiMe, ApiReel, ApiReelDetail } from "../src/api-types";
 import { handleApp } from "../src/app-shell";
 import { handleComments } from "../src/consumer";
-import { reconcile, sweep } from "../src/cron";
+import { buildSummary, reconcile, sweep } from "../src/cron";
 import { ANALYSES_PER_DAY, dmText, ROUTES } from "../src/dashboard";
 import { discoverForConnectedAccounts, importReels } from "../src/discover";
 import { buildGemmaRequest, validateReply } from "../src/generate";
@@ -366,57 +368,56 @@ describe("connected creators' Reels", () => {
     expect(await status("")).toContain("Reels, comments and settings are deleted");
     expect(await getAccount(env, OWN)).toBeNull();
     expect(await reel("own-reel")).not.toBeNull();
-    expect(await env.TOKENS.get(PAUSED_KEY)).toContain("disconnected_while_paused");
+    expect(await ownSettings(env)).toMatchObject({ connected: false, paused: true });
   });
 });
 
-describe("a pause made while the server's own account is being removed", () => {
-  /** Disconnects; the pause comes right before the rows are deleted. `put` stands in for storing the kill switch. */
-  async function pausedMeanwhile(put: (key: string, value: string) => Promise<void>) {
+describe("a disconnect, when something else happens just before the deletion", () => {
+  const sql = (text: string, ...values: unknown[]) => env.DB.prepare(text).bind(...values).run();
+
+  /** Disconnects; `meanwhile` runs after the connection was read and before it is deleted. */
+  async function disconnectAfter(as: string, meanwhile: () => Promise<unknown>) {
     stubFetch(() => Response.json({ success: true }));
-    await env.DB.prepare("UPDATE reels SET dm_template = 'Here: https://x.example' WHERE media_id = 'own-reel'").run();
     const DB = {
-      prepare: (sql: string) => env.DB.prepare(sql),
+      prepare: (text: string) => env.DB.prepare(text),
       batch: async (statements: D1PreparedStatement[]) => {
-        await env.DB.prepare("UPDATE accounts SET paused_at = 5, paused_by = 'creator' WHERE ig_user_id = ?").bind(OWN).run();
+        await meanwhile();
         return env.DB.batch(statements);
       },
     } as unknown as D1Database;
-    const TOKENS = { get: (key: string) => env.TOKENS.get(key), put } as unknown as KVNamespace;
-    return call("POST", "/account/disconnect", { as: OWN }, { ...env, DB, TOKENS });
+    return call("POST", "/account/disconnect", { as }, { ...env, DB });
   }
+  const pause = (by: string) => () => sql("UPDATE accounts SET paused_at = 5, paused_by = ? WHERE ig_user_id = ?", by, OWN);
 
-  it("stops senders before, while and after the kill switch takes it over", async () => {
-    const held: unknown[] = [];
-    const send = async (id: string) => {
-      await consume(comment({ comment_id: id, user_id: id }));
-      const row = (await commentRow(id))!;
-      held.push([row.dm_status, row.last_error]);
-    };
-    await pausedMeanwhile(async (key, value) => {
-      await send("c1");
-      await env.TOKENS.put(key, value);
-    });
-    await send("c2");
-    await env.DB.prepare("UPDATE audit_log SET at = at - 600000").run();
-    await send("c3"); // by now every sender sees the kill switch
-    expect(held).toEqual([["pending", "paused_by_creator"], ["pending", "paused_by_creator"], ["pending", "paused"]]);
+  it.each(["creator", "operator"])("keeps a pause by the %s on the server's own account until the operator resumes", async (by) => {
+    await sql("UPDATE reels SET dm_template = 'Here: https://x.example' WHERE media_id = 'own-reel'");
+    await disconnectAfter(OWN, pause(by));
     expect(await getAccount(env, OWN)).toBeNull();
-    expect(await env.TOKENS.get(PAUSED_KEY)).toContain("disconnected_while_paused");
-  });
-
-  it("holds where the key-value store still says there is no kill switch", async () => {
-    await pausedMeanwhile((key, value) => env.TOKENS.put(key, value));
-    const stale = { get: async (key: string) => (key === PAUSED_KEY ? null : env.TOKENS.get(key)) } as unknown as KVNamespace;
-    await consume(comment(), { ...gemEnv(), TOKENS: stale });
-    expect(await commentRow("c1")).toMatchObject({ dm_status: "pending", last_error: "paused_by_creator" });
-  });
-
-  it("stays on the account when the kill switch can't be stored", async () => {
-    await pausedMeanwhile(() => Promise.reject(new Error("KV down"))).catch(() => null);
-    expect(await getAccount(env, OWN)).toMatchObject({ paused_at: 5 });
+    await sql("UPDATE audit_log SET at = at - 864000000"); // however long ago
     await consume(comment());
     expect(await commentRow("c1")).toMatchObject({ dm_status: "pending", last_error: "paused_by_creator" });
+    expect((await buildSummary(env, Date.now())).paused).toBe("disconnected_while_paused");
+
+    await resume(env);
+    expect((await buildSummary(env, Date.now())).paused).toBeNull();
+    await consume(comment());
+    expect((await commentRow("c1"))!.dm_status).toBe("dry_run");
+  });
+
+  it("goes on answering when it wasn't paused, also after an earlier pause", async () => {
+    await disconnectAfter(OWN, pause("creator"));
+    await addAccount(OWN);
+    await disconnectAfter(OWN, async () => undefined);
+    expect((await ownSettings(env)).paused).toBe(false);
+  });
+
+  it.each([A, OWN])("leaves a new connection of the account and its data alone (%s)", async (id) => {
+    await addComment("c-a", "reel-a");
+    await disconnectAfter(id, () => sql("UPDATE accounts SET connected_at = 2000 WHERE ig_user_id = ?", id));
+    expect(await getAccount(env, id)).toMatchObject({ connected_at: 2000 });
+    expect(await reel("reel-a")).not.toBeNull();
+    expect(await commentRow("c-a")).not.toBeNull();
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM audit_log").first("n")).toBe(0);
   });
 });
 

@@ -283,6 +283,7 @@ export async function buildSummary(env: Env, now: number): Promise<Summary> {
     one("SELECT COUNT(*) AS n FROM dead_letters WHERE replayed_at IS NULL"),
   ]);
   const rec = await getTokenRecord(env);
+  const own = await ownSettings(env);
   return {
     dm_sent_24h: sent,
     dm_dry_run_24h: dry,
@@ -293,7 +294,7 @@ export async function buildSummary(env: Env, now: number): Promise<Summary> {
     oldest_pending_hours: pending > 0 && oldest ? Math.round(((now - oldest) / HOUR_MS) * 10) / 10 : null,
     dead_letters_open: dead,
     token_days_left: rec?.expires_at ? Math.floor((rec.expires_at - now) / DAY) : null,
-    paused: await env.TOKENS.get(PAUSED_KEY),
+    paused: (await env.TOKENS.get(PAUSED_KEY)) ?? (own.paused && !own.connected ? "disconnected_while_paused" : null),
   };
 }
 

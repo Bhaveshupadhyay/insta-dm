@@ -79,10 +79,10 @@ function stubMeta(over: Stub = {}) {
 }
 
 /** Start login, then come back to the callback with Instagram's code. */
-async function login(params = "code=the-code") {
+async function login(params = "code=the-code", e: Env = env) {
   const start = await call("/auth/instagram");
   const state = cookieValue(start, "mdm_state")!;
-  return call(`/auth/instagram/callback?${params}&state=${state}#_`, { cookie: `mdm_state=${state}` });
+  return call(`/auth/instagram/callback?${params}&state=${state}#_`, { cookie: `mdm_state=${state}` }, e);
 }
 
 async function signedRequest(payload: object, secret = env.LOGIN_APP_SECRET!) {
@@ -349,6 +349,34 @@ describe("account session", () => {
     expect(left.results).toEqual([{ username: "someone.else" }]);
     const unsubscribed = spy.mock.calls.filter((c) => c[1]?.method === "DELETE").map((c) => new URL(String(c[0])).pathname);
     expect(unsubscribed.sort()).toEqual([`/v27.0/${IG_ID}/subscribed_apps`, `/v27.0/${SECOND.id}/subscribed_apps`]);
+  });
+});
+
+describe("the server's own account, connected again after a disconnect", () => {
+  const own = { ...env, IG_USER_ID: IG_ID };
+  const disconnected = (detail: string | null) =>
+    env.DB.prepare("INSERT INTO audit_log (ig_user_id, actor, action, detail, at) VALUES (?, 'creator', 'disconnected', ?, 1)").bind(IG_ID, detail).run();
+  const pausedBy = () => env.DB.prepare("SELECT paused_by FROM accounts WHERE ig_user_id = ?").bind(IG_ID).first("paused_by");
+  beforeEach(() => env.DB.prepare("DELETE FROM audit_log").run());
+
+  it.each([['"creator"', "creator"], ['"operator"', "operator"], [null, null]])("has the pause it had (%s)", async (detail, by) => {
+    stubMeta();
+    await disconnected(detail);
+    await login(undefined, own);
+    expect(await pausedBy()).toBe(by);
+  });
+
+  it("isn't paused once someone resumed, nor by logging in again", async () => {
+    stubMeta();
+    await disconnected('"creator"');
+    await login(undefined, own);
+    await env.DB.prepare("UPDATE accounts SET paused_at = NULL, paused_by = NULL, connected_at = 1").run();
+    await login(undefined, own);
+    expect(await pausedBy()).toBeNull();
+    await env.DB.prepare("DELETE FROM accounts").run();
+    await env.DB.prepare("INSERT INTO audit_log (ig_user_id, actor, action, at) VALUES (?, 'operator', 'resume', 2)").bind(IG_ID).run();
+    await login(undefined, own);
+    expect(await pausedBy()).toBeNull();
   });
 });
 

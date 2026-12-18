@@ -28,6 +28,8 @@ export async function accountToken(env: Env, igUserId: string): Promise<string |
 }
 
 export interface OwnSettings {
+  /** False before the own account is connected and after it is disconnected. */
+  connected: boolean;
   /** Paused from the dashboard. The kill switch (KV key "paused") is separate, and stops everything. */
   paused: boolean;
   dmPerHour: number | null;
@@ -39,24 +41,57 @@ export async function ownSettings(env: Env): Promise<OwnSettings> {
   const row = await env.DB.prepare("SELECT paused_at, dm_per_hour, voice FROM accounts WHERE ig_user_id = ?")
     .bind(env.IG_USER_ID)
     .first<{ paused_at: number | null; dm_per_hour: number | null; voice: string | null }>();
-  if (!row) return { paused: await pauseKept(env), dmPerHour: null, voice: null };
-  return { paused: row.paused_at !== null, dmPerHour: row.dm_per_hour, voice: parseVoice(row.voice) };
+  if (!row) return { connected: false, paused: await pauseKept(env), dmPerHour: null, voice: null };
+  return { connected: true, paused: row.paused_at !== null, dmPerHour: row.dm_per_hour, voice: parseVoice(row.voice) };
 }
 
-/** Cloudflare KV can go on saying for a minute or so that a key just stored isn't there. */
-const KV_CATCHES_UP_MS = 5 * 60_000;
-const PAUSE_KEPT = "pause_kept";
+/**
+ * SQL: who paused the server's own account, if it was disconnected while paused and
+ * nobody resumed since; else NULL. It goes on answering comments without its accounts
+ * row, so its "disconnected" record holds the pause. Binds IG_USER_ID.
+ */
+const KEPT_PAUSE = `(SELECT REPLACE(detail, '"', '') FROM audit_log
+  WHERE ig_user_id = ? AND action IN ('disconnected', 'resume') ORDER BY at DESC, id DESC LIMIT 1)`;
 
-/** Goes in one batch with the deletion of the server's own account while it is paused, after the kill switch is stored. */
-export const keepPauseMeanwhile = (env: Env) => audit(env, env.IG_USER_ID, "creator", PAUSE_KEPT);
-
-/** Whether the own account was removed while paused, so recently that a sender may not see the kill switch yet. */
 async function pauseKept(env: Env): Promise<boolean> {
-  const row = await env.DB.prepare("SELECT id FROM audit_log WHERE ig_user_id = ? AND at > ? AND action = ? LIMIT 1")
-    .bind(env.IG_USER_ID, Date.now() - KV_CATCHES_UP_MS, PAUSE_KEPT)
-    .first();
-  return row !== null;
+  const by = await env.DB.prepare(`SELECT ${KEPT_PAUSE} AS paused_by`).bind(env.IG_USER_ID).first<string | null>("paused_by");
+  return by !== null;
 }
+
+/** Puts a kept pause back on the own account, in one batch with its new connection. */
+export const restorePause = (env: Env, connectedAt: number) =>
+  env.DB.prepare(
+    `UPDATE accounts SET paused_at = ?, paused_by = ${KEPT_PAUSE}
+     WHERE ig_user_id = ? AND connected_at = ? AND paused_at IS NULL AND ${KEPT_PAUSE} IS NOT NULL`,
+  ).bind(Date.now(), env.IG_USER_ID, env.IG_USER_ID, connectedAt, env.IG_USER_ID);
+
+type Connection = { ig_user_id: string; connected_at: number };
+/** SQL: this very connection, not a later one of the same account. Binds connectionKey. */
+const CONNECTION = "ig_user_id = ? AND connected_at = ?";
+const connectionKey = (c: Connection) => [c.ig_user_id, c.connected_at] as const;
+
+/**
+ * Removes connections with their data, as one batch. One that was replaced
+ * meanwhile (disconnected and connected again) is left alone.
+ */
+export function removeConnections(env: Env, connections: Connection[]): D1PreparedStatement[] {
+  const forEach = (make: (c: Connection) => D1PreparedStatement[]) => connections.flatMap(make);
+  return [
+    // First lock the rows (Postgres): an import or a pause ends before this, or finds no account after it.
+    ...forEach((c) => [env.DB.prepare(`UPDATE accounts SET updated_at = updated_at WHERE ${CONNECTION}`).bind(...connectionKey(c))]),
+    ...forEach((c) => (isOwnAccount(env, c.ig_user_id) ? [recordDisconnect(env, c)] : deleteAccountData(env, c))),
+    ...forEach((c) => [env.DB.prepare(`DELETE FROM accounts WHERE ${CONNECTION}`).bind(...connectionKey(c))]),
+  ];
+}
+
+/** The own account's Reels and comments stay; its pause goes into the record (KEPT_PAUSE). */
+const recordDisconnect = (env: Env, c: Connection) =>
+  env.DB.prepare(
+    `INSERT INTO audit_log (ig_user_id, actor, action, detail, at)
+     SELECT ig_user_id, 'creator', 'disconnected',
+       CASE WHEN paused_at IS NULL THEN NULL ELSE '"' || COALESCE(paused_by, 'creator') || '"' END, CAST(? AS BIGINT)
+     FROM accounts WHERE ${CONNECTION}`,
+  ).bind(Date.now(), ...connectionKey(c));
 
 export function audit(env: Env, igUserId: string, actor: "creator" | "operator", action: string, detail?: unknown): D1PreparedStatement {
   return env.DB.prepare("INSERT INTO audit_log (ig_user_id, actor, action, detail, at) VALUES (?, ?, ?, ?, ?)").bind(
@@ -68,16 +103,13 @@ export function audit(env: Env, igUserId: string, actor: "creator" | "operator",
   );
 }
 
-/**
- * Everything stored for a connected account except its accounts row. Nothing for
- * the server's own account: its Reels run without a connection.
- */
-export function deleteAccountData(env: Env, igUserId: string): D1PreparedStatement[] {
-  if (isOwnAccount(env, igUserId)) return [];
-  const reels = "media_id IN (SELECT media_id FROM reels WHERE ig_user_id = ?)";
+/** Everything stored for a connected account except its accounts row. */
+function deleteAccountData(env: Env, c: Connection): D1PreparedStatement[] {
+  const still = `EXISTS (SELECT 1 FROM accounts WHERE ${CONNECTION})`;
+  const remove = (from: string) => env.DB.prepare(`DELETE FROM ${from} AND ${still}`).bind(c.ig_user_id, ...connectionKey(c));
   return [
-    ...["comments", "dm_recipients", "threads", "ctas"].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE ${reels}`).bind(igUserId)),
-    env.DB.prepare("DELETE FROM reels WHERE ig_user_id = ?").bind(igUserId),
-    env.DB.prepare("DELETE FROM audit_log WHERE ig_user_id = ?").bind(igUserId),
+    ...["comments", "dm_recipients", "threads", "ctas"].map((t) => remove(`${t} WHERE media_id IN (SELECT media_id FROM reels WHERE ig_user_id = ?)`)),
+    remove("reels WHERE ig_user_id = ?"),
+    remove("audit_log WHERE ig_user_id = ?"),
   ];
 }
