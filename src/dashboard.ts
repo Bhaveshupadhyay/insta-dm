@@ -262,7 +262,7 @@ async function writePause(env: Env, id: string, by: "creator" | "operator" | nul
   const at = by ? now : null;
   const [updated] = await env.DB.batch([
     env.DB.prepare(`UPDATE accounts SET paused_at = ?, paused_by = ?, updated_at = ? WHERE ig_user_id = ?${guard}`).bind(at, by, now, id),
-    // Only what took effect: a record of a resume ends the pause of a disconnected account (KEPT_PAUSE).
+    // Only what took effect.
     env.DB.prepare(
       `INSERT INTO audit_log (ig_user_id, actor, action, at)
        SELECT ig_user_id, CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS BIGINT) FROM accounts WHERE ig_user_id = ? AND COALESCE(paused_at, 0) = ?`,

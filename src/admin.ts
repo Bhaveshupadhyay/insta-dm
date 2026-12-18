@@ -15,7 +15,7 @@
  */
 import { queueAnalysis } from "./analyze";
 import { EXPIRE_AFTER_MS } from "./consumer";
-import { audit, ownSettings } from "./accounts";
+import { endKeptPause } from "./accounts";
 import { buildSummary, sweep } from "./cron";
 import { deleteFile, MAX_VIDEO_BYTES, uploadVideo, type GeminiFile } from "./gemini-files";
 import { MAX_SCRIPT_CHARS } from "./generate";
@@ -442,9 +442,7 @@ export async function pause(env: Env, b: Record<string, unknown>) {
 export async function resume(env: Env) {
   const was = await env.TOKENS.get(PAUSED_KEY);
   await env.TOKENS.delete(PAUSED_KEY);
-  // The own account was disconnected while paused: nobody else can resume it.
-  const own = await ownSettings(env);
-  if (own.paused && !own.connected) await audit(env, env.IG_USER_ID, "operator", "resume").run();
+  await endKeptPause(env);
   log("warn", "admin.resumed", { was });
   return { resumed: true, was: was ? safeParse(was, was) : null };
 }

@@ -48,15 +48,30 @@ export async function ownSettings(env: Env): Promise<OwnSettings> {
 /**
  * SQL: who paused the server's own account, if it was disconnected while paused and
  * nobody resumed since; else NULL. It goes on answering comments without its accounts
- * row, so its "disconnected" record holds the pause. The newest record has the highest
- * id, given while its batch holds the account's lock; "at" is from before. Binds IG_USER_ID.
+ * row, so its last "disconnected" record holds the pause. The last one has the highest
+ * id, given while its batch holds the account's lock. A resume names the record it ends
+ * by its time, which an import keeps, so a late one can't end a newer pause. Binds IG_USER_ID.
  */
-const KEPT_PAUSE = `(SELECT REPLACE(detail, '"', '') FROM audit_log
-  WHERE ig_user_id = ? AND action IN ('disconnected', 'resume') ORDER BY id DESC LIMIT 1)`;
+const KEPT_PAUSE = `(SELECT CASE
+    WHEN EXISTS (SELECT 1 FROM audit_log r WHERE r.ig_user_id = d.ig_user_id AND r.action = 'resume' AND r.detail = CAST(d.at AS TEXT)) THEN NULL
+    ELSE REPLACE(d.detail, '"', '') END
+  FROM audit_log d WHERE d.ig_user_id = ? AND d.action = 'disconnected' ORDER BY d.id DESC LIMIT 1)`;
 
 async function pauseKept(env: Env): Promise<boolean> {
   const by = await env.DB.prepare(`SELECT ${KEPT_PAUSE} AS paused_by`).bind(env.IG_USER_ID).first<string | null>("paused_by");
   return by !== null;
+}
+
+/** The operator resumes the own account while it is disconnected: nobody else can. */
+export async function endKeptPause(env: Env): Promise<void> {
+  await env.DB.prepare(
+    `INSERT INTO audit_log (ig_user_id, actor, action, detail, at)
+     SELECT ig_user_id, 'operator', 'resume', CAST(at AS TEXT), CAST(? AS BIGINT) FROM audit_log
+     WHERE id = (SELECT MAX(id) FROM audit_log WHERE ig_user_id = ? AND action = 'disconnected')
+       AND ${KEPT_PAUSE} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM accounts WHERE ig_user_id = ?)`,
+  )
+    .bind(Date.now(), env.IG_USER_ID, env.IG_USER_ID, env.IG_USER_ID)
+    .run();
 }
 
 /** Puts a kept pause back on the own account, in one batch with its new connection. */

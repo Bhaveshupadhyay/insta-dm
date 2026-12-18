@@ -374,7 +374,7 @@ describe("the server's own account, connected again after a disconnect", () => {
     await login(undefined, own);
     expect(await pausedBy()).toBeNull();
     await env.DB.prepare("DELETE FROM accounts").run();
-    await env.DB.prepare("INSERT INTO audit_log (ig_user_id, actor, action, at) VALUES (?, 'operator', 'resume', 2)").bind(IG_ID).run();
+    await env.DB.prepare("INSERT INTO audit_log (ig_user_id, actor, action, detail, at) VALUES (?, 'operator', 'resume', '1', 2)").bind(IG_ID).run();
     await login(undefined, own);
     expect(await pausedBy()).toBeNull();
   });

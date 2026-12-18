@@ -408,6 +408,28 @@ describe("a disconnect, when something else happens at the same time", () => {
     expect(await ownSettings(env)).toMatchObject({ connected: false, paused: true });
   });
 
+  it("the operator's resume ends only the pause it was for, however late it is stored", async () => {
+    await disconnectOwn(racing(pausedBy("creator")));
+    await env.DB.prepare("UPDATE audit_log SET at = 1000").run();
+    await resume(env);
+    const late = await env.DB.prepare("SELECT detail FROM audit_log WHERE action = 'resume'").first("detail");
+    await env.DB.prepare("DELETE FROM audit_log WHERE action = 'resume'").run();
+
+    await addAccount(OWN);
+    await disconnectOwn(racing(pausedBy("creator")));
+    await env.DB.prepare("INSERT INTO audit_log (ig_user_id, actor, action, detail, at) VALUES (?, 'operator', 'resume', ?, ?)").bind(OWN, late, Date.now()).run();
+    expect((await ownSettings(env)).paused).toBe(true);
+    await resume(env);
+    expect((await ownSettings(env)).paused).toBe(false);
+  });
+
+  it("the operator's resume of the server leaves a connected account's pause alone", async () => {
+    await disconnectOwn(racing(pausedBy("creator")));
+    await addAccount(OWN);
+    await resume(env);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'resume'").first("n")).toBe(0);
+  });
+
   it("a resume that comes too late fails and doesn't end the pause", async () => {
     await pausedBy("creator")();
     const res = await call("POST", "/api/resume", { as: OWN }, racing(() => disconnectOwn(env)));
