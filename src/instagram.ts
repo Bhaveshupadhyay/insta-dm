@@ -237,9 +237,10 @@ export async function getMedia(env: Env, token: string, mediaId: string): Promis
   return media?.id ? { result: res.result, media } : { result: unusableBody(res.result), media: null };
 }
 
-/** Bounds one look at an account: 4 pages of 25 also stay within D1's 100 values per statement. */
-const MEDIA_PAGE = 25;
-const MEDIA_PAGES_MAX = 4;
+/** The first page is usually enough; an account that posts a lot gets the largest pages Instagram gives. */
+const mediaLimit = (after: string) => (after ? 100 : 25);
+/** A stop for a listing that never ends: over 900 posts, more than Instagram lets anyone post in the week we look at. */
+const MEDIA_PAGES_MAX = 10;
 
 /**
  * The account's posts since a time, newest first, with maybe some older ones.
@@ -248,11 +249,11 @@ const MEDIA_PAGES_MAX = 4;
  * When a later page fails, the posts read so far come with that page's result.
  */
 export async function listRecentMedia(env: Env, token: string, since: number): Promise<{ result: IgResult; media: IgMedia[] }> {
-  const url = `${graphBase(env)}/${encodeURIComponent(env.IG_USER_ID)}/media?fields=${MEDIA_FIELDS}&limit=${MEDIA_PAGE}`;
+  const url = `${graphBase(env)}/${encodeURIComponent(env.IG_USER_ID)}/media?fields=${MEDIA_FIELDS}`;
   const media: IgMedia[] = [];
   let after = "";
   for (let page = 1; ; page++) {
-    const res = await igGet(after ? `${url}&after=${encodeURIComponent(after)}` : url, token);
+    const res = await igGet(`${url}&limit=${mediaLimit(after)}${after && `&after=${encodeURIComponent(after)}`}`, token);
     const body = (res.data ?? {}) as { data?: IgMedia[]; paging?: { next?: string; cursors?: { after?: string } } };
     media.push(...(body.data ?? []));
     const oldest = parseIgTime(body.data?.at(-1)?.timestamp);

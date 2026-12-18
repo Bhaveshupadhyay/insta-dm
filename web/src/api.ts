@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { newestOnly } from "./newest";
 
 export class ApiError extends Error {
   constructor(
@@ -35,7 +36,7 @@ async function answer<T>(res: Response): Promise<T> {
 
 export interface Loaded<T> {
   data: T | null;
-  error: ApiError | null;
+  error: Error | null;
   reload: () => Promise<void>;
   /** Like reload, after a change: throws when the page still shows what was there before it. */
   refresh: () => Promise<void>;
@@ -45,7 +46,7 @@ export interface Loaded<T> {
 interface Shown<T> {
   path: string;
   data: T | null;
-  error: ApiError | null;
+  error: Error | null;
 }
 
 /** What is loaded, if it is for this path. */
@@ -54,22 +55,13 @@ const shownFor = <T,>(s: Shown<T>, path: string): Shown<T> => (s.path === path ?
 /** GET, again every 5 s while `poll` says so. An answer that arrives after a newer one, or after set(), is dropped. */
 export function useApi<T>(path: string, poll?: (data: T) => boolean): Loaded<T> {
   const [state, setState] = useState<Shown<T>>({ path, data: null, error: null });
-  const turn = useRef(0);
+  const [loads] = useState(() => newestOnly<T>());
 
-  const latest = useRef<Promise<ApiError | null>>(Promise.resolve(null));
-
-  /** The error, if it failed. A dropped answer gives the outcome of the newer one that replaced it. */
-  const load = useCallback(() => {
-    const mine = ++turn.current;
-    const run = async (): Promise<ApiError | null> => {
-      // A failed refresh keeps what is on screen.
-      const got = await api<T>("GET", path).then((data) => ({ data, error: null }), (error: ApiError) => ({ error }));
-      if (mine !== turn.current) return latest.current;
-      setState((s) => ({ ...shownFor(s, path), ...got }));
-      return got.error;
-    };
-    return (latest.current = run());
-  }, [path]);
+  /** The error, if it failed. A failed refresh keeps what is on screen. */
+  const load = useCallback(
+    () => loads.load(() => api<T>("GET", path), (got) => setState((s) => ({ ...shownFor(s, path), ...got }))),
+    [loads, path],
+  );
 
   const reload = useCallback(async () => void (await load()), [load]);
   const refresh = useCallback(async () => {
@@ -77,11 +69,10 @@ export function useApi<T>(path: string, poll?: (data: T) => boolean): Loaded<T> 
   }, [load]);
   const set = useCallback(
     (data: T) => {
-      turn.current++;
-      latest.current = Promise.resolve(null);
+      loads.replace();
       setState({ path, data, error: null });
     },
-    [path],
+    [loads, path],
   );
 
   useEffect(() => void reload(), [reload]);

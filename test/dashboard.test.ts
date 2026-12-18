@@ -360,6 +360,10 @@ describe("connected creators' Reels", () => {
     await ok("POST", "/api/pause", { as: OWN });
     const res = await call("POST", "/account/disconnect", { as: OWN });
     expect(await (await call("GET", res.headers.get("location")!, {}, env)).text()).toContain("keeps its Reels and comments");
+    const status = async (query: string) => (await call("GET", `/connect/deletion?id=x${query}`)).text();
+    expect(await status("&own=1")).toContain("keeps its Reels and comments");
+    expect(await status("&own=1")).not.toContain("Reels, comments and settings are deleted");
+    expect(await status("")).toContain("Reels, comments and settings are deleted");
     expect(await getAccount(env, OWN)).toBeNull();
     expect(await reel("own-reel")).not.toBeNull();
     expect(await env.TOKENS.get(PAUSED_KEY)).toContain("disconnected_while_paused");

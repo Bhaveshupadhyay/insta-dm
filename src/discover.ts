@@ -63,12 +63,7 @@ export async function discoverReels(env: Env, token: string, now: number, owner:
   const reels = media.filter((m) => isNewReel(m, now));
   if (reels.length === 0) return out;
 
-  const { results } = await env.DB.prepare(
-    `SELECT media_id, analysis_status FROM reels WHERE media_id IN (${reels.map(() => "?").join(",")})`,
-  )
-    .bind(...reels.map((m) => m.id))
-    .all<Pick<ReelRow, "media_id" | "analysis_status">>();
-  const known = new Map(results.map((r) => [r.media_id, r.analysis_status]));
+  const known = await knownReels(env, reels.map((m) => m.id));
 
   for (const m of reels) {
     if (!known.has(m.id) && (await addReel(env, m, now, owner))) out.added.push(m.id);
@@ -77,6 +72,20 @@ export async function discoverReels(env: Env, token: string, now: number, owner:
   }
   log("info", "discover.done", { ...out, owner });
   return out;
+}
+
+/** The analysis status of those we have. */
+async function knownReels(env: Env, ids: string[]): Promise<Map<string, ReelRow["analysis_status"]>> {
+  const known = new Map<string, ReelRow["analysis_status"]>();
+  // D1 takes at most 100 values per statement.
+  for (let i = 0; i < ids.length; i += 100) {
+    const some = ids.slice(i, i + 100);
+    const { results } = await env.DB.prepare(`SELECT media_id, analysis_status FROM reels WHERE media_id IN (${some.map(() => "?").join(",")})`)
+      .bind(...some)
+      .all<Pick<ReelRow, "media_id" | "analysis_status">>();
+    for (const r of results) known.set(r.media_id, r.analysis_status);
+  }
+  return known;
 }
 
 /**

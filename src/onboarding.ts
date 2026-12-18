@@ -599,7 +599,11 @@ function deletionStatusPage(url: URL): Response {
   return page(
     "Data deletion",
     `<h1>Data deletion</h1>
-    <p>${id ? `Request <code>${esc(id)}</code>: ` : ""}we received your request. The Instagram account, its access token, Reels, comments and settings are deleted from Makable DM right away, or within 30 days if we have to find the account by hand.${url.searchParams.get("own") ? ` ${OWN_DATA_KEPT}` : ""}</p>
+    <p>${id ? `Request <code>${esc(id)}</code>: ` : ""}we received your request. ${
+      url.searchParams.get("own")
+        ? `The Instagram account's connection, access token and settings are deleted. ${OWN_DATA_KEPT}`
+        : "The Instagram account, its access token, Reels, comments and settings are deleted from Makable DM right away, or within 30 days if we have to find the account by hand."
+    }</p>
     <p>For anything else, see our <a href="${DELETION_INFO_URL}">data deletion page</a>.</p>`,
   );
 }

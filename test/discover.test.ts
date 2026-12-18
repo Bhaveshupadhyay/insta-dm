@@ -85,6 +85,19 @@ describe("discoverReels", () => {
     expect(await discoverReels(withKey().e, "tok", Date.now())).toMatchObject({ added: ["r-1"], failed: true });
   });
 
+  it("finds a Reel behind more than 100 recent posts, and looks up more than 100 at once", async () => {
+    const many = Array.from({ length: 130 }, (_, i) => reel(`m-${i}`));
+    const list = many.map((m) => env.DB.prepare("INSERT INTO reels (media_id, keywords, dm_template, created_at, analysis_status) VALUES (?, '[]', '', 1, 'ready')").bind(m.id));
+    await env.DB.batch(list);
+    const all = [...many, reel("r-last")];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const from = Number(new URL(String(input)).searchParams.get("after") ?? 0);
+      const to = from + 25;
+      return Response.json({ data: all.slice(from, to), ...(to < all.length && { paging: { next: "x", cursors: { after: String(to) } } }) });
+    });
+    expect(await discoverReels(withKey().e, "tok", Date.now())).toEqual({ added: ["r-last"], queued: ["r-last"] });
+  });
+
   it("queues a known Reel that was never analysed, keeping your script", async () => {
     await env.DB.prepare(
       "INSERT INTO reels (media_id, keywords, dm_template, script, script_source, created_at) VALUES ('r-known', '[]', 'x', 'mine', 'manual', ?)",

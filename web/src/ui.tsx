@@ -1,6 +1,5 @@
 import { useId, type ReactNode } from "react";
 import type { AnalysisStatus } from "../../src/statuses";
-import type { ApiError } from "./api";
 
 const STATUS: Record<AnalysisStatus, { text: string; tone: string }> = {
   queued: { text: "Processing", tone: "busy" },
@@ -67,7 +66,7 @@ export function Outcome({ action, done }: { action: { error: string | null; done
   );
 }
 
-export function LoadState({ error, retry }: { error: ApiError | null; retry: () => void }) {
+export function LoadState({ error, retry }: { error: Error | null; retry: () => void }) {
   if (!error) return <p className="loading"><span className="spinner" aria-hidden /> Loading…</p>;
   return (
     <div className="card">
