@@ -11,10 +11,10 @@ const CTA_TEXT: Record<ApiReel["cta"], string | null> = {
 };
 
 export function ReelsPage({ me }: { me: ApiMe }) {
-  const { data, error, reload } = useApi<{ reels: ApiReel[] }>("/reels", (d) => d.reels.some((r) => isBusy(r.status)));
+  const { data, error, reload, refresh } = useApi<{ reels: ApiReel[] }>("/reels", (d) => d.reels.some((r) => isBusy(r.status)));
   const look = useAction(async () => {
     await api("POST", "/reels/import");
-    await reload();
+    await refresh();
   });
   if (!data) return <LoadState error={error} retry={reload} />;
   return (

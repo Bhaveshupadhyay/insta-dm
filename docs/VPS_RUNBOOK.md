@@ -143,7 +143,7 @@ docker compose run --rm --no-deps -T worker node dist/main.js kv-put ig_token < 
 rm -r ../d1-export ../ig_token.json
 ```
 
-Both are safe to repeat. The import keeps rows already in Postgres as they are; at cutover it runs with `--refresh`, which overwrites every row the Worker also has with the Worker's version (its settings, like a Reel you disabled, and its real sent/dry-run states win over the shadow run's). Rows only on the VPS are kept.
+Both are safe to repeat. The import keeps rows already in Postgres as they are; at cutover it runs with `--refresh`, which overwrites every row the Worker also has with the Worker's version (its settings, like a Reel you disabled, and its real sent/dry-run states win over the shadow run's). `--refresh` also removes connected accounts, their Reels and their data that the Worker no longer has, so what a creator deleted there doesn't stay on the VPS, and replaces `audit_log` with the Worker's. Other rows only on the VPS are kept.
 
 ## 6. Shadow run (3 days)
 
@@ -188,7 +188,7 @@ Only one side may post at any moment. So both sides stop processing first, the V
      "SELECT comment_id, dm_status, reply_status FROM comments WHERE dm_status = 'sending' OR reply_status = 'posting'"
    ```
    A row here was cut off mid-send (it may or may not have gone out); look at it on Instagram and settle it with the admin API before going on.
-4. **Final import with `--refresh`:** export D1 and the token as in step 5, then run `scripts/import-d1.mjs --refresh /import` (the token command there uses a one-off container, so the worker stays stopped). Every row the Worker has now carries the Worker's settings and real sent states. Then give the replies the Worker had queued (their messages stay in its paused queue) a job on the VPS:
+4. **Final import with `--refresh`:** export D1 and the token as in step 5, then run `scripts/import-d1.mjs --refresh /import` (the token command there uses a one-off container, so the worker stays stopped). Every row the Worker has now carries the Worker's settings and real sent states, and what creators deleted on the Worker since the first import is gone here too. The Worker also decides whether the server's own account is paused: a pause or resume made on the VPS before this import doesn't count, so make it again afterwards. **Never run `--refresh` once the VPS has started (step 6):** it would remove creators who connected there. Then give the replies the Worker had queued (their messages stay in its paused queue) a job on the VPS:
    ```bash
    docker compose run --rm --no-deps -T worker node dist/main.js requeue-replies
    ```
@@ -206,12 +206,15 @@ Only one side may post at any moment. So both sides stop processing first, the V
      "SELECT comment_id, dm_status, reply_status FROM comments WHERE dm_status = 'sending' OR reply_status = 'posting'"
    ```
    The export below writes such a DM as `failed` (never sent again automatically); a `posting` reply blocks any other reply to that comment.
-3. **Copy the VPS's comments, DM recipients and thread summaries into D1**, from the cutover time you noted in step 6 (or 0 for everything):
+3. **Copy the VPS's state into D1.** Comments, DM recipients and thread summaries from the cutover time you noted in step 6 (or 0 for everything); accounts, Reels, calls to action and the audit log whole. It also removes from D1 the connected accounts (with their tokens), Reels and data that creators deleted on the VPS, so don't let the Worker post, or move `insta.makable.tech` back, before this is done. The Worker needs the VPS's `TOKEN_ENC_KEY` to read the tokens, and D1 the latest migrations (`npm run db:migrate:remote`):
    ```bash
    # on the VPS, from deploy/
    docker compose run --rm --no-deps -T migrate node scripts/export-vps-to-d1.mjs <cutover_ms> > ~/vps-to-d1.sql
    # on the laptop
-   scp insta@<vps>:~/vps-to-d1.sql . && npx wrangler d1 execute insta-dm --remote --file vps-to-d1.sql
+   scp insta@<vps>:~/vps-to-d1.sql .
+   tail -1 vps-to-d1.sql     # must be "-- end"; if not, the file was cut off: export again
+   npx wrangler d1 execute insta-dm --remote --file vps-to-d1.sql
+   rm vps-to-d1.sql && ssh insta@<vps> rm vps-to-d1.sql     # it holds access tokens (encrypted)
    ```
    A VPS row replaces the D1 row when it records a real send (a DM sent or attempted, a reply sent or being posted) or is newer, so D1 ends with the VPS's final state for every comment it answered.
 4. **Retire replies queued before cutover.** Their messages may still be in the Worker's paused `public-replies` queue and would post on resume, days late. The replies consumer posts only a row still `queued`, so skip those rows first:
@@ -220,7 +223,7 @@ Only one side may post at any moment. So both sides stop processing first, the V
      "UPDATE comments SET reply_status = 'skipped', last_error = 'rollback:stale_reply' WHERE reply_status = 'queued'"
    ```
    Queued DMs need nothing: a DM is only sent for a row still `pending`, and the export settled the VPS's own.
-5. **Let the Worker post again:** `DRY_RUN = "false"` + `npm run deploy`, then `npx wrangler queues resume-delivery comments-in` and `public-replies`. The messages that waited are processed now; a comment already in D1 is stored once and only a still-`pending` DM is retried, so nothing the VPS answered is answered again. (Messages older than the queue's retention, 4 days by default, have expired; the hourly sweep picks those comments up again.)
+5. **Let the Worker post again:** if sending was stopped for the whole server on the VPS (`paused` in `/admin/stats`, or "Stop all sending"), stop it on the Worker first, with `POST /admin/pause`: that switch isn't in D1. If you had moved `insta.makable.tech`, point it back at the `makable-insta-proxy` Worker now. Then `DRY_RUN = "false"` + `npm run deploy`, then `npx wrangler queues resume-delivery comments-in` and `public-replies`. The messages that waited are processed now; a comment already in D1 is stored once and only a still-`pending` DM is retried, so nothing the VPS answered is answered again. (Messages older than the queue's retention, 4 days by default, have expired; the hourly sweep picks those comments up again.)
 
 ## Day to day
 

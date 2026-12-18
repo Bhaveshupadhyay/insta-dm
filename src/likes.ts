@@ -138,12 +138,12 @@ export async function processLike(msg: Message<ReplyMessage>, env: Env) {
     await setLikeStatus(env, comment_id, "skipped");
     return msg.ack();
   }
-  if ((await env.TOKENS.get(PAUSED_KEY)) || (await env.TOKENS.get(LIKES_PAUSED_KEY))) {
-    return msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
-  }
   if ((await loadAccount(env, null))!.paused) {
     await setLikeStatus(env, comment_id, "skipped");
     return msg.ack();
+  }
+  if ((await env.TOKENS.get(PAUSED_KEY)) || (await env.TOKENS.get(LIKES_PAUSED_KEY))) {
+    return msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
   }
   if (isDryRun(env)) {
     await setLikeStatus(env, comment_id, "dry_run");

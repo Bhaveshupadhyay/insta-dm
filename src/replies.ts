@@ -181,16 +181,16 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
     return msg.ack();
   }
 
-  if (await stopped(env, acct.id)) {
-    log("warn", "replies.paused", { comment_id });
-    return msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
-  }
-
   // Paused in the dashboard, or by a token error: skipped, not held. Nobody wants days of replies at once on resume.
   if (acct.paused) {
     await setReplyStatus(env.DB, comment_id, "skipped", now);
     log("info", "replies.paused_by_creator", { comment_id });
     return msg.ack();
+  }
+
+  if (await stopped(env, acct.id)) {
+    log("warn", "replies.paused", { comment_id });
+    return msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
   }
 
   const models = [env.GEMMA_MODEL, ...parseModelList(env.REPLY_BACKUP_MODELS)];

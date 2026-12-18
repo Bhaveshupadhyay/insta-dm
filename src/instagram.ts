@@ -237,15 +237,32 @@ export async function getMedia(env: Env, token: string, mediaId: string): Promis
   return media?.id ? { result: res.result, media } : { result: unusableBody(res.result), media: null };
 }
 
+/** The first page is usually enough; an account that posts a lot gets the largest pages Instagram gives. */
+const mediaLimit = (after: string) => (after ? 100 : 25);
+
 /**
- * The account's latest posts, newest first.
+ * All the account's posts since a time, newest first, with maybe some older ones.
+ * Pages can hold fewer posts than asked for, or none, so only the time, the end of
+ * the list or a cursor we already followed ends it.
  * GET /{ig_user_id}/media?fields=…
  * media_url is left out for media with copyrighted audio.
+ * When a later page fails, the posts read so far come with that page's result.
  */
-export async function listRecentMedia(env: Env, token: string, limit = 10): Promise<{ result: IgResult; media: IgMedia[] }> {
-  const url = `${graphBase(env)}/${encodeURIComponent(env.IG_USER_ID)}/media?fields=${MEDIA_FIELDS}&limit=${limit}`;
-  const res = await igGet(url, token);
-  return { result: res.result, media: ((res.data ?? {}) as { data?: IgMedia[] }).data ?? [] };
+export async function listRecentMedia(env: Env, token: string, since: number): Promise<{ result: IgResult; media: IgMedia[] }> {
+  const url = `${graphBase(env)}/${encodeURIComponent(env.IG_USER_ID)}/media?fields=${MEDIA_FIELDS}`;
+  const media: IgMedia[] = [];
+  const followed = new Set<string>();
+  let after = "";
+  while (true) {
+    followed.add(after);
+    const res = await igGet(`${url}&limit=${mediaLimit(after)}${after && `&after=${encodeURIComponent(after)}`}`, token);
+    const body = (res.data ?? {}) as { data?: IgMedia[]; paging?: { next?: string; cursors?: { after?: string } } };
+    media.push(...(body.data ?? []));
+    const oldest = parseIgTime(body.data?.at(-1)?.timestamp);
+    after = (body.paging?.next && body.paging.cursors?.after) || "";
+    const done = followed.has(after) || (oldest !== null && oldest <= since);
+    if (res.result.outcome !== "ok" || done) return { result: res.result, media };
+  }
 }
 
 /** Parse Meta's "2026-12-12T10:00:00+0000" timestamps. */

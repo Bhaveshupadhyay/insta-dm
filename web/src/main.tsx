@@ -26,8 +26,8 @@ function App() {
     <>
       <Header me={data} path={path} />
       <main>
-        <Notices me={data} reload={me.reload} />
-        <Page path={path} me={data} reload={me.reload} />
+        <Notices me={data} refresh={me.refresh} />
+        <Page path={path} me={data} refresh={me.refresh} />
       </main>
     </>
   );
@@ -36,15 +36,15 @@ function App() {
 const welcomeKey = (id: string) => `welcome-skipped:${id}`;
 const skippedWelcome = (id: string) => localStorage.getItem(welcomeKey(id)) !== null;
 
-function Page({ path, me, reload }: { path: string; me: ApiMe; reload: () => Promise<void> }) {
+function Page({ path, me, refresh }: { path: string; me: ApiMe; refresh: () => Promise<void> }) {
   const reel = /^\/reels\/([\w-]+)$/.exec(path);
   if (reel) return <ReelPage key={reel[1]} id={reel[1]} me={me} />;
   if (path === "/") return <ReelsPage me={me} />;
-  if (path === "/settings") return <SettingsPage me={me} reload={reload} />;
+  if (path === "/settings") return <SettingsPage me={me} refresh={refresh} />;
   if (path === "/admin" && me.operator) return <AdminPage />;
   if (path === "/welcome") {
     const leave = () => (localStorage.setItem(welcomeKey(me.account.id), "1"), navigate("/"));
-    return <WelcomePage me={me} saved={async () => (await reload(), leave())} skip={leave} />;
+    return <WelcomePage me={me} saved={async () => (await refresh(), leave())} skip={leave} />;
   }
   return (
     <div className="empty">
@@ -82,10 +82,10 @@ function Header({ me, path }: { me: ApiMe; path: string }) {
   );
 }
 
-function Notices({ me, reload }: { me: ApiMe; reload: () => Promise<void> }) {
+function Notices({ me, refresh }: { me: ApiMe; refresh: () => Promise<void> }) {
   const resume = useAction(async () => {
     await api("POST", "/resume");
-    await reload();
+    await refresh();
   });
   const by = me.settings.paused_by;
   return (

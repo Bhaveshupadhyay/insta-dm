@@ -14,14 +14,21 @@ const HEADERS = {
 };
 
 export async function handleApp(request: Request, env: Env): Promise<Response> {
-  if (request.method !== "GET" && request.method !== "HEAD") return new Response("method not allowed", { status: 405, headers: { allow: "GET, HEAD" } });
+  if (!["GET", "HEAD"].includes(request.method)) return new Response("method not allowed", { status: 405, headers: { allow: "GET, HEAD" } });
   const url = new URL(request.url);
   const isFile = url.pathname.startsWith("/app/assets/");
   const res = await env.ASSETS?.fetch(new Request(new URL(isFile ? url.pathname : "/app/", url)));
-  if (!res?.ok) return new Response(isFile ? "not found" : "The dashboard isn't built: run npm run build:web.", { status: isFile ? 404 : 503 });
+  if (!res?.ok) return missing(isFile);
+  return new Response(request.method === "HEAD" ? null : res.body, { status: 200, headers: headersFor(res, isFile) });
+}
+
+function headersFor(res: Response, isFile: boolean): Headers {
   const headers = new Headers(res.headers);
   for (const [k, v] of Object.entries(HEADERS)) headers.set(k, v);
   // File names carry a hash of their content; index.html points to the current ones.
   headers.set("cache-control", isFile ? "public, max-age=31536000, immutable" : "no-cache");
-  return new Response(request.method === "HEAD" ? null : res.body, { status: 200, headers });
+  return headers;
 }
+
+const missing = (isFile: boolean) =>
+  isFile ? new Response("not found", { status: 404 }) : new Response("The dashboard isn't built: run npm run build:web.", { status: 503 });

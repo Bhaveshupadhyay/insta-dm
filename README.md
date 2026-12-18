@@ -284,7 +284,7 @@ A React app in [web/](web/), served under `/app` by [src/app-shell.ts](src/app-s
 
 - **Whose data:** `reels.ig_user_id` is the owner; `NULL` is the server's own account. Every `/api/reels/:id` route starts from `ownedReel()`, and `test/dashboard.test.ts` runs every route against another account's data. A new route in `ROUTES` is covered by that test automatically.
 - **Saving a call to action** writes `ctas` and the Reel's `dm_template` (message + link), which is what the consumer sends, and only while `DMS_ENABLED` is on.
-- **Pausing in the dashboard** holds DMs as `pending` rows (the reconciler requeues them after resume) and skips public replies. The kill switch (KV `paused`) is separate.
+- **Pausing in the dashboard** holds DMs as `pending` rows (the reconciler requeues them after resume) and skips public replies. The kill switch (KV `paused`) is separate. If the server's own account is disconnected while paused, it stays paused until it is connected again and resumed, or until `POST /admin/resume`.
 - A creator can start at most 30 analyses a day.
 
 ```bash

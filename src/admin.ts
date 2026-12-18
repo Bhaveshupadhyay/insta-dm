@@ -13,7 +13,7 @@
  *   POST /admin/replay-dlq {limit?}      POST /admin/discard-dlq {limit?}
  *   POST /admin/sweep                    run the hourly sweep now (new Reels + missed comments)
  */
-import { isOwnAccount } from "./accounts";
+import { endKeptPause, isOwnAccount } from "./accounts";
 import { queueAnalysis } from "./analyze";
 import { EXPIRE_AFTER_MS } from "./consumer";
 import { buildSummary, sweep } from "./cron";
@@ -128,6 +128,7 @@ export async function stats(env: Env, url: URL) {
   const dmsLastHour = await env.DB.prepare("SELECT COUNT(*) AS n FROM comments WHERE dm_sent_at > ?")
     .bind(now - HOUR_MS)
     .first<{ n: number }>();
+  const dmsSent = await env.DB.prepare("SELECT COUNT(*) AS n FROM comments WHERE dm_sent_at > ?").bind(since).first<{ n: number }>();
   const deadByQueue = await env.DB.prepare(
     "SELECT queue, COUNT(*) AS n FROM dead_letters WHERE replayed_at IS NULL GROUP BY queue",
   ).all<{ queue: string; n: number }>();
@@ -137,6 +138,7 @@ export async function stats(env: Env, url: URL) {
     dm_status: await counts("dm_status"),
     reply_status: await counts("reply_status"),
     like_status: await counts("like_status"),
+    dms_sent: dmsSent?.n ?? 0, // in the window; dm_status counts comments touched in it
     dms_last_hour: dmsLastHour?.n ?? 0,
     dm_budget_left: Math.max(0, await dmBudgetLeft(env, now)),
     dead_letters: Object.fromEntries(deadByQueue.results.map((r) => [r.queue, r.n])),
@@ -330,13 +332,16 @@ async function upsertReel(env: Env, b: Record<string, unknown>) {
   return { created: !existing, reel: reelOut(saved!) };
 }
 
+/** A script saved now would start an analysis. */
+export const waitsForScript = (env: Env, reel: ReelRow) =>
+  Boolean(env.GEMINI_API_KEY) && (reel.analysis_status === "needs_input" || reel.analysis_status === "failed");
+
 /**
  * The script we asked for: analyse it instead of a video that didn't work, so
  * the Reel leaves needs_input (or failed). False when we weren't waiting for one.
  */
 export async function analyseGivenScript(env: Env, reel: ReelRow): Promise<boolean> {
-  const asked = reel.analysis_status === "needs_input" || reel.analysis_status === "failed";
-  if (!asked || !env.GEMINI_API_KEY || !(await queueAnalysis(env, reel.media_id, Date.now(), { upload: null }))) return false;
+  if (!waitsForScript(env, reel) || !env.GEMINI_API_KEY || !(await queueAnalysis(env, reel.media_id, Date.now(), { upload: null }))) return false;
   await dropUpload(env.GEMINI_API_KEY, reel);
   return true;
 }
@@ -439,6 +444,7 @@ export async function pause(env: Env, b: Record<string, unknown>) {
 export async function resume(env: Env) {
   const was = await env.TOKENS.get(PAUSED_KEY);
   await env.TOKENS.delete(PAUSED_KEY);
+  await endKeptPause(env);
   log("warn", "admin.resumed", { was });
   return { resumed: true, was: was ? safeParse(was, was) : null };
 }

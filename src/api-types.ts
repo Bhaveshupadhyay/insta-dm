@@ -16,6 +16,8 @@ export interface ApiMe {
   others: ApiAccount[];
   /** You run this server: the Admin page is yours. */
   operator: boolean;
+  /** Username of the server's own account, if it is part of this connection. A disconnect keeps its Reels. */
+  own_username: string | null;
   /** Comments on this account are answered: every connected account's are, once its Reels are switched on. */
   live: boolean;
   /** Link DMs are switched on for this server. */
@@ -108,6 +110,8 @@ export interface ApiAdmin {
   >;
   stats: {
     dms_last_hour: number;
+    /** In the last 24 hours, as are dm_status and reply_status (by last change). */
+    dms_sent: number;
     dm_budget_left: number;
     dm_status: Record<string, number>;
     reply_status: Record<string, number>;

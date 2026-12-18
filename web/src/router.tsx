@@ -19,7 +19,8 @@ export function navigate(path: string) {
 
 export function Link({ to, ...rest }: { to: string } & AnchorHTMLAttributes<HTMLAnchorElement>) {
   const onClick = (e: MouseEvent) => {
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return; // a new tab
+    const newTab = [e.metaKey, e.ctrlKey, e.shiftKey, e.button !== 0].includes(true);
+    if (newTab) return;
     e.preventDefault();
     navigate(to);
   };

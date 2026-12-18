@@ -4,26 +4,27 @@ import { api, useAction, useDraft } from "./api";
 import { date, Field, Outcome, SaveBar } from "./ui";
 import { blankExamplesRemoved, VoiceForm } from "./voice-form";
 
-export function SettingsPage({ me, reload }: { me: ApiMe; reload: () => Promise<void> }) {
+export function SettingsPage({ me, refresh }: { me: ApiMe; refresh: () => Promise<void> }) {
   return (
     <div className="narrow">
       <h1>Settings</h1>
-      <VoiceCard me={me} reload={reload} />
-      <LimitCard me={me} reload={reload} />
-      <PauseCard me={me} reload={reload} />
+      <VoiceCard me={me} refresh={refresh} />
+      <LimitCard me={me} refresh={refresh} />
+      <PauseCard me={me} refresh={refresh} />
       <DisconnectCard me={me} />
     </div>
   );
 }
 
-type Props = { me: ApiMe; reload: () => Promise<void> };
+type Props = { me: ApiMe; refresh: () => Promise<void> };
 
-function VoiceCard({ me, reload }: Props) {
+function VoiceCard({ me, refresh }: Props) {
   const form = useDraft(me.settings.voice ?? me.settings.voice_default);
   const save = useAction(async () => {
-    await api("PUT", "/settings", { voice: blankExamplesRemoved(form.value) });
-    await reload();
-    form.reset();
+    const sent = form.value;
+    await api("PUT", "/settings", { voice: blankExamplesRemoved(sent) });
+    await refresh();
+    form.saved(sent);
   });
   return (
     <section className="card">
@@ -34,15 +35,16 @@ function VoiceCard({ me, reload }: Props) {
   );
 }
 
-function LimitCard({ me, reload }: Props) {
+function LimitCard({ me, refresh }: Props) {
   const s = me.settings;
   const form = useDraft({ limit: String(s.dm_per_hour) });
   const save = useAction(async () => {
-    const n = Number(form.value.limit);
-    if (!form.value.limit.trim() || !Number.isInteger(n)) throw new Error("Please enter a whole number.");
+    const sent = form.value;
+    const n = Number(sent.limit);
+    if (!sent.limit.trim() || !Number.isInteger(n)) throw new Error("Please enter a whole number.");
     await api("PUT", "/settings", { dm_per_hour: n });
-    await reload();
-    form.reset();
+    await refresh();
+    form.saved(sent);
   });
   return (
     <section className="card">
@@ -55,11 +57,11 @@ function LimitCard({ me, reload }: Props) {
   );
 }
 
-function PauseCard({ me, reload }: Props) {
+function PauseCard({ me, refresh }: Props) {
   const by = me.settings.paused_by;
   const act = useAction(async () => {
     await api("POST", by ? "/resume" : "/pause");
-    await reload();
+    await refresh();
   });
   return (
     <section className="card">
@@ -70,14 +72,21 @@ function PauseCard({ me, reload }: Props) {
   );
 }
 
+/** The server's own account goes on without a connection, so its Reels stay. */
+function deletedBy({ own_username: own, account, others }: ApiMe): string {
+  if (!own) return "the access token, Reels, comments, messages and settings.";
+  const rest = [account, ...others].filter((a) => a.username !== own).map((a) => `@${a.username}`);
+  const deleted = rest.length ? `the access token, the settings, and the Reels, comments and messages of ${rest.join(", ")}.` : "the access token and settings.";
+  return `${deleted} @${own} is this server's own account: its Reels, comments and messages stay, and it goes on answering with the server's token. Pause it first to stop that.`;
+}
+
 function DisconnectCard({ me }: { me: ApiMe }) {
   const [typed, setTyped] = useState("");
   const names = [me.account, ...me.others].map((a) => `@${a.username}`).join(", ");
   return (
     <section className="card">
       <h2>Disconnect and delete my data</h2>
-      <p className="muted">Connected on {date(me.account.connected_at)}. This disconnects {names} and deletes the access token, Reels, comments, messages and settings. It can't be undone.</p>
-      {me.operator && <p className="hint">@{me.account.username} is this server's own account: its Reels and comments stay, and it keeps answering with the server's token. Use Pause to stop it.</p>}
+      <p className="muted">Connected on {date(me.account.connected_at)}. This disconnects {names} and deletes {deletedBy(me)} Disconnecting can't be undone.</p>
       <form method="post" action="/account/disconnect">
         <Field label={`Type ${me.account.username} to confirm`}>{(p) => <input {...p} autoComplete="off" autoCapitalize="none" value={typed} onChange={(e) => setTyped(e.target.value)} />}</Field>
         <button className="danger" disabled={typed.trim().replace(/^@/, "") !== me.account.username}>Disconnect and delete</button>

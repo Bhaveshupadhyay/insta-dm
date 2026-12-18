@@ -19,7 +19,7 @@
  * Disconnecting (which deletes the account's data) is POST /account/disconnect.
  */
 import { audit, isOwnAccount, REEL_OF, stopped } from "./accounts";
-import { analyseGivenScript, body, HttpError, MAX_DM_CHARS, parseMaxThreadReplies, pause, reanalyze, replayDlq, resume, safeParse, stats, uploadReelVideo } from "./admin";
+import { analyseGivenScript, body, HttpError, MAX_DM_CHARS, parseMaxThreadReplies, pause, reanalyze, replayDlq, resume, safeParse, stats, uploadReelVideo, waitsForScript } from "./admin";
 import type { ActivityFilter, ApiAccount, ApiActivity, ApiAdmin, ApiComment, ApiCta, ApiMe, ApiReel, ApiReelDetail } from "./api-types";
 import { discoverReels, importReels } from "./discover";
 import { MAX_SCRIPT_CHARS } from "./generate";
@@ -78,15 +78,16 @@ export const ROUTES: Record<string, Handler> = {
   "POST /admin/replay-dlq": async (c) => json(await replayDlq(c.env, {})),
 };
 
+/** The pattern's part, or anything that looks like an ID for :id. */
+const fits = (want: string, part: string) => (want === ":id" ? /^[\w-]{1,64}$/.test(part) : want === part);
+
 function match(method: string, path: string): { handler: Handler; route: string; id: string } | null {
   const parts = path.split("/").slice(2);
   for (const [route, handler] of Object.entries(ROUTES)) {
     const [m, pattern] = route.split(" ");
     const want = pattern.split("/").slice(1);
     if (m !== method || want.length !== parts.length) continue;
-    if (want.every((w, i) => w === parts[i] || (w === ":id" && /^[\w-]{1,64}$/.test(parts[i])))) {
-      return { handler, route, id: parts[want.indexOf(":id")] ?? "" };
-    }
+    if (want.every((w, i) => fits(w, parts[i]))) return { handler, route, id: parts[want.indexOf(":id")] ?? "" };
   }
   return null;
 }
@@ -95,11 +96,8 @@ export async function handleDashboard(request: Request, env: Env): Promise<Respo
   const url = new URL(request.url);
   const found = match(request.method, url.pathname);
   if (!found) return json({ error: "not found" }, 404);
-  if (request.method !== "GET" && !sameOrigin(request, url)) return json({ error: "forbidden" }, 403);
-  const account = loginConfigured(env) ? await sessionAccount(request, env) : null;
-  if (!account) return json({ error: "Please sign in again." }, 401);
-  if (found.route.includes(" /admin") && !isOwnAccount(env, account.ig_user_id)) return json({ error: "not found" }, 404);
   try {
+    const account = await signedIn(request, env, url, found.route);
     const tenant = found.route.includes(" /admin") || !env.tenantDb ? env : { ...env, DB: env.tenantDb(account.ig_user_id) };
     return await found.handler({ request, env: tenant, server: env, url, account, id: found.id });
   } catch (err) {
@@ -107,6 +105,21 @@ export async function handleDashboard(request: Request, env: Env): Promise<Respo
     log("error", "dashboard.error", { route: found.route, error: String(err) });
     return json({ error: "Something went wrong on our side. Please try again." }, 500);
   }
+}
+
+/** Only our own pages may change something. */
+const originOk = (request: Request, url: URL) => request.method === "GET" || sameOrigin(request, url);
+
+/** The /admin routes are for the operator. */
+const mayUse = (env: Env, account: AccountRow, route: string) => !route.includes(" /admin") || isOwnAccount(env, account.ig_user_id);
+
+/** The session's account, if it may use this route. */
+async function signedIn(request: Request, env: Env, url: URL, route: string): Promise<AccountRow> {
+  if (!originOk(request, url)) throw new HttpError(403, "forbidden");
+  const account = loginConfigured(env) ? await sessionAccount(request, env) : null;
+  if (!account) throw new HttpError(401, "Please sign in again.");
+  if (!mayUse(env, account, route)) throw new HttpError(404, "not found");
+  return account;
 }
 
 // ---------- account ----------
@@ -130,6 +143,7 @@ async function me({ env, server, account }: Ctx): Promise<ApiMe> {
     },
     others: others.map(accountOut),
     operator: own,
+    own_username: [account, ...others].find((a) => isOwnAccount(env, a.ig_user_id))?.username ?? null,
     live: true,
     dms_live: dmsEnabled(env),
     dry_run: isDryRun(env),
@@ -160,11 +174,8 @@ async function saveSettings({ request, env, account }: Ctx): Promise<Response> {
     values.push(JSON.stringify(checkVoice(b.voice)));
   }
   if (b.dm_per_hour !== undefined) {
-    const max = serverDmLimit(env);
-    const n = b.dm_per_hour;
-    if (typeof n !== "number" || !Number.isInteger(n) || n < 0 || n > max) throw new HttpError(400, `The hourly DM limit must be a whole number from 0 to ${max}.`);
     sets.push("dm_per_hour = ?");
-    values.push(n);
+    values.push(numberIn(b.dm_per_hour, { what: "The hourly DM limit", min: 0, max: serverDmLimit(env), whole: true }));
   }
   if (!sets.length) throw new HttpError(400, "Nothing to save.");
   await env.DB.batch([
@@ -174,13 +185,47 @@ async function saveSettings({ request, env, account }: Ctx): Promise<Response> {
   return json({ ok: true });
 }
 
-function text(v: unknown, what: string, max: number, required = false): string {
-  if (v === undefined || v === null) v = "";
+function asText(v: unknown, what: string): string {
+  if (v === undefined || v === null) return "";
   if (typeof v !== "string") throw new HttpError(400, `${what} must be text.`);
-  const t = v.trim();
+  return v.trim();
+}
+
+interface TextRule {
+  what: string;
+  max: number;
+  required?: boolean;
+}
+
+function text(v: unknown, { what, max, required }: TextRule): string {
+  const t = asText(v, what);
   if (required && !t) throw new HttpError(400, `${what} can't be empty.`);
   if (t.length > max) throw new HttpError(400, `${what} can be at most ${max} characters (it has ${t.length}).`);
   return t;
+}
+
+interface NumberRule {
+  what: string;
+  min: number;
+  max: number;
+  whole?: boolean;
+}
+
+function numberIn(v: unknown, { what, min, max, whole }: NumberRule): number {
+  const n = v as number;
+  const ok = [whole ? Number.isInteger(v) : Number.isFinite(v), n >= min, n <= max].every(Boolean);
+  if (!ok) throw new HttpError(400, `${what} must be a ${whole ? "whole " : ""}number from ${min} to ${max}.`);
+  return n;
+}
+
+function bool(v: unknown, what: string): boolean {
+  if (typeof v !== "boolean") throw new HttpError(400, `${what} must be true or false.`);
+  return v;
+}
+
+function list(v: unknown, { what, max }: { what: string; max: number }): unknown[] {
+  if (!Array.isArray(v) || v.length > max) throw new HttpError(400, `You can give up to ${max} ${what}.`);
+  return v;
 }
 
 function oneOf<T extends string>(v: unknown, options: readonly T[], what: string): T {
@@ -191,15 +236,19 @@ function oneOf<T extends string>(v: unknown, options: readonly T[], what: string
 function checkVoice(v: unknown): Voice {
   if (!v || typeof v !== "object") throw new HttpError(400, "voice must be an object.");
   const { language, forms, tone, examples } = v as Record<string, unknown>;
-  if (!Array.isArray(examples) || examples.length > 10) throw new HttpError(400, "You can give up to 10 example replies.");
   return {
     language: oneOf(language, VOICE_LANGUAGES, "language"),
     forms: oneOf(forms, VOICE_FORMS, "forms"),
-    tone: text(tone, "The tone", 500, true),
-    examples: examples.map((e: { comment?: unknown; reply?: unknown } | null) => ({
-      comment: text(e?.comment, "An example comment", 200, true),
-      reply: text(e?.reply, "An example reply", 120, true),
-    })),
+    tone: text(tone, { what: "The tone", max: 500, required: true }),
+    examples: list(examples, { what: "example replies", max: 10 }).map(checkExample),
+  };
+}
+
+function checkExample(e: unknown): Voice["examples"][number] {
+  const { comment, reply } = (e ?? {}) as Record<string, unknown>;
+  return {
+    comment: text(comment, { what: "An example comment", max: 200, required: true }),
+    reply: text(reply, { what: "An example reply", max: 120, required: true }),
   };
 }
 
@@ -214,10 +263,16 @@ async function writePause(env: Env, id: string, by: "creator" | "operator" | nul
   const now = Date.now();
   // The creator's own change must not undo an operator's pause made a moment ago.
   const guard = actor === "creator" ? " AND (paused_at IS NULL OR paused_by IS NULL OR paused_by <> 'operator')" : "";
-  await env.DB.batch([
-    env.DB.prepare(`UPDATE accounts SET paused_at = ?, paused_by = ?, pause_reason = NULL, updated_at = ? WHERE ig_user_id = ?${guard}`).bind(by ? now : null, by, now, id),
-    audit(env, id, actor, by ? "pause" : "resume"),
+  const at = by ? now : null;
+  const [updated] = await env.DB.batch([
+    env.DB.prepare(`UPDATE accounts SET paused_at = ?, paused_by = ?, pause_reason = NULL, updated_at = ? WHERE ig_user_id = ?${guard}`).bind(at, by, now, id),
+    // Only what took effect.
+    env.DB.prepare(
+      `INSERT INTO audit_log (ig_user_id, actor, action, at)
+       SELECT ig_user_id, CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS BIGINT) FROM accounts WHERE ig_user_id = ? AND COALESCE(paused_at, 0) = ?`,
+    ).bind(actor, by ? "pause" : "resume", now, id, at ?? 0),
   ]);
+  if (!updated.meta.changes) throw new HttpError(409, "The account changed in the meantime. Please reload the page and try again.");
   log("info", by ? "dashboard.paused" : "dashboard.resumed", { ig_user_id: id, actor });
 }
 
@@ -226,7 +281,16 @@ async function writePause(env: Env, id: string, by: "creator" | "operator" | nul
 type Counts = { comments: number; dms: number; replies: number };
 type ReelWithCta = ReelRow & { cta_source: string | null };
 
-function reelOut(r: ReelWithCta, n: Counts | undefined): ApiReel {
+const NO_COUNTS: Counts = { comments: 0, dms: 0, replies: 0 };
+
+/** dm_template is what the consumer sends, so it decides whether a DM is on. */
+function ctaState(r: ReelWithCta): ApiReel["cta"] {
+  if (r.dm_template.trim()) return "on";
+  if (!r.cta_source) return "none";
+  return r.cta_source === "detected" ? "detected" : "off";
+}
+
+function reelOut(r: ReelWithCta, n: Counts = NO_COUNTS): ApiReel {
   return {
     id: r.media_id,
     title: r.title,
@@ -236,11 +300,10 @@ function reelOut(r: ReelWithCta, n: Counts | undefined): ApiReel {
     posted_at: r.posted_at ?? r.created_at,
     status: r.analysis_status,
     automation_on: Boolean(r.enabled),
-    // dm_template is what the consumer sends, so it decides whether a DM is on.
-    cta: r.dm_template.trim() ? "on" : r.cta_source === "detected" ? "detected" : r.cta_source ? "off" : "none",
-    comments: n?.comments ?? 0,
-    dms: n?.dms ?? 0,
-    replies: n?.replies ?? 0,
+    cta: ctaState(r),
+    comments: n.comments,
+    dms: n.dms,
+    replies: n.replies,
   };
 }
 
@@ -305,17 +368,21 @@ async function reelDetail(c: Ctx): Promise<ApiReelDetail> {
 function ctaOut(r: ReelRow, cta: CtaRow | null): ApiCta | null {
   const live = r.dm_template.trim();
   if (!cta && !live) return null;
-  const out: ApiCta = {
-    source: cta?.source ?? "manual",
-    offer: cta?.offer ?? "",
-    intent: cta?.intent ?? "",
-    example_phrases: cta ? strings(cta.example_phrases) : strings(r.keywords),
-    dm_message: cta?.dm_message ?? "",
-    dm_link: cta?.dm_link ?? "",
-    enabled: Boolean(live),
-  };
+  const out = { ...(cta ? savedCta(cta) : { ...NO_CTA, example_phrases: strings(r.keywords) }), enabled: Boolean(live) };
   return live && live !== dmText(out.dm_message, out.dm_link) ? { ...out, dm_message: live, dm_link: "" } : out;
 }
+
+const NO_CTA: ApiCta = { source: "manual", offer: "", intent: "", example_phrases: [], dm_message: "", dm_link: "", enabled: false };
+
+const savedCta = (c: CtaRow): ApiCta => ({
+  ...NO_CTA,
+  source: c.source,
+  offer: c.offer ?? "",
+  intent: c.intent ?? "",
+  example_phrases: strings(c.example_phrases),
+  dm_message: c.dm_message ?? "",
+  dm_link: c.dm_link ?? "",
+});
 
 /** The DM exactly as it is sent: the creator's words, then their link. */
 export function dmText(message: string, link: string): string {
@@ -327,61 +394,69 @@ async function importNow(c: Ctx): Promise<Response> {
   const now = Date.now();
   const token = isOwnAccount(env, account.ig_user_id) ? (await getTokenRecord(env))?.access_token : null;
   const found = token ? await discoverReels(env, token, now) : await importReels(env, account.ig_user_id, now);
-  if (!found) throw new HttpError(502, "We couldn't reach Instagram. Please try again in a minute.");
+  if (!found || found.failed) throw new HttpError(502, "We couldn't reach Instagram. Please try again in a minute.");
   return json({ added: found.added.length });
 }
+
+/** What PATCH /reels/:id may change: field → columns. */
+const REEL_FIELDS: Record<string, (v: unknown) => Record<string, unknown>> = {
+  automation_on: (v) => ({ enabled: bool(v, "automation_on") ? 1 : 0 }),
+  reply_rate: (v) => ({ public_reply_rate: numberIn(v, { what: "reply_rate", min: 0, max: 1 }) }),
+  max_thread_replies: (v) => ({ max_thread_replies: parseMaxThreadReplies(v) }),
+  faq: (v) => ({ faq: text(v, { what: "The FAQ", max: 3000 }) || null }),
+  // "manual" is never overwritten by an analysis.
+  script: (v) => ({ script: text(v, { what: "The script", max: MAX_SCRIPT_CHARS, required: true }), script_source: "manual" }),
+};
 
 async function patchReel(c: Ctx): Promise<Response> {
   const { env, account } = c;
   const reel = await ownedReel(c);
   const b = await body(c.request);
-  const set: Record<string, unknown> = {};
-  if (b.automation_on !== undefined) {
-    if (typeof b.automation_on !== "boolean") throw new HttpError(400, "automation_on must be true or false.");
-    set.enabled = b.automation_on ? 1 : 0;
-  }
-  if (b.reply_rate !== undefined) {
-    if (typeof b.reply_rate !== "number" || !(b.reply_rate >= 0 && b.reply_rate <= 1)) throw new HttpError(400, "reply_rate must be from 0 to 1.");
-    set.public_reply_rate = b.reply_rate;
-  }
-  if (b.max_thread_replies !== undefined) set.max_thread_replies = parseMaxThreadReplies(b.max_thread_replies);
-  if (b.faq !== undefined) set.faq = text(b.faq, "The FAQ", 3000) || null;
-  if (b.script !== undefined) {
-    set.script = text(b.script, "The script", MAX_SCRIPT_CHARS, true);
-    set.script_source = "manual"; // never overwritten by an analysis
-  }
+  const given = Object.keys(REEL_FIELDS).filter((k) => b[k] !== undefined);
+  if (!given.length) throw new HttpError(400, "Nothing to save.");
+  const set: Record<string, unknown> = Object.assign({}, ...given.map((k) => REEL_FIELDS[k](b[k])));
+  // Before saving, so that a refusal changes nothing.
+  const analyse = given.includes("script") && waitsForScript(env, reel);
+  if (analyse) await spendAnalysis(c);
+
   const columns = Object.keys(set);
-  if (!columns.length) throw new HttpError(400, "Nothing to save.");
   const sql = `UPDATE reels SET ${columns.map((k) => `${k} = ?`).join(", ")} WHERE media_id = ? AND ${REEL_OF}`;
   await env.DB.batch([
     env.DB.prepare(sql).bind(...Object.values(set), reel.media_id, env.IG_USER_ID, account.ig_user_id),
     audit(env, account.ig_user_id, "creator", "reel", { media_id: reel.media_id, changed: columns }),
   ]);
   resetReelCache();
-  if (set.script) await analyseGivenScript(env, reel);
+  if (analyse) await analyseGivenScript(env, reel);
   return json(await reelDetail(c));
+}
+
+/** The checked call to action. `dm` is the text to send. */
+function checkCta(b: Record<string, unknown>) {
+  const enabled = bool(b.enabled, "enabled");
+  const phrases = list(b.example_phrases ?? [], { what: "example comments", max: 20 }).map((p) => text(p, { what: "An example comment", max: 60, required: true }));
+  const message = text(b.dm_message, { what: "The message", max: MAX_DM_CHARS, required: enabled });
+  const link = text(b.dm_link, { what: "The link", max: 500 });
+  if (link && !isWebLink(link)) throw new HttpError(400, "The link must be a full address, like https://example.com/course.");
+  const dm = dmText(message, link);
+  if (dm.length > MAX_DM_CHARS) throw new HttpError(400, `The message and link together can be at most ${MAX_DM_CHARS} characters (they have ${dm.length}).`);
+  return {
+    enabled,
+    offer: text(b.offer, { what: "The offer", max: 200 }),
+    intent: text(b.intent, { what: "Who should get it", max: 300 }),
+    phrases: JSON.stringify([...new Set(phrases)]),
+    message,
+    link,
+    dm: enabled ? dm : "",
+  };
 }
 
 async function saveCta(c: Ctx): Promise<Response> {
   const { env, account } = c;
   const reel = await ownedReel(c);
-  const b = await body(c.request);
-  const phrases = b.example_phrases ?? [];
-  if (!Array.isArray(phrases) || phrases.length > 20) throw new HttpError(400, "You can give up to 20 example comments.");
-  if (typeof b.enabled !== "boolean") throw new HttpError(400, "enabled must be true or false.");
-  const cta = {
-    offer: text(b.offer, "The offer", 200),
-    intent: text(b.intent, "Who should get it", 300),
-    phrases: JSON.stringify([...new Set(phrases.map((p) => text(p, "An example comment", 60, true)))]),
-    message: text(b.dm_message, "The message", MAX_DM_CHARS, b.enabled),
-    link: text(b.dm_link, "The link", 500),
-  };
-  if (cta.link && !isWebLink(cta.link)) throw new HttpError(400, "The link must be a full address, like https://example.com/course.");
-  const dm = dmText(cta.message, cta.link);
-  if (dm.length > MAX_DM_CHARS) throw new HttpError(400, `The message and link together can be at most ${MAX_DM_CHARS} characters (they have ${dm.length}).`);
+  const cta = checkCta(await body(c.request));
+  const orNull = [cta.offer, cta.intent, cta.phrases, cta.message, cta.link].map((s) => s || null);
 
   // The consumer sends dm_template and gives the phrases to the model as context.
-  const now = Date.now();
   await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO ctas (media_id, source, offer, intent, example_phrases, dm_message, dm_link, enabled, updated_at)
@@ -390,9 +465,9 @@ async function saveCta(c: Ctx): Promise<Response> {
        ON CONFLICT(media_id) DO UPDATE SET source = CASE WHEN ctas.source = 'manual' THEN 'manual' ELSE 'edited' END,
          offer = excluded.offer, intent = excluded.intent, example_phrases = excluded.example_phrases,
          dm_message = excluded.dm_message, dm_link = excluded.dm_link, enabled = excluded.enabled, updated_at = excluded.updated_at`,
-    ).bind("manual", cta.offer || null, cta.intent || null, cta.phrases, cta.message || null, cta.link || null, b.enabled ? 1 : 0, now, reel.media_id, env.IG_USER_ID, account.ig_user_id),
-    env.DB.prepare(`UPDATE reels SET dm_template = ?, keywords = ? WHERE media_id = ? AND ${REEL_OF}`).bind(b.enabled ? dm : "", cta.phrases, reel.media_id, env.IG_USER_ID, account.ig_user_id),
-    audit(env, account.ig_user_id, "creator", "cta", { media_id: reel.media_id, enabled: b.enabled }),
+    ).bind("manual", ...orNull, Number(cta.enabled), Date.now(), reel.media_id, env.IG_USER_ID, account.ig_user_id),
+    env.DB.prepare(`UPDATE reels SET dm_template = ?, keywords = ? WHERE media_id = ? AND ${REEL_OF}`).bind(cta.dm, cta.phrases, reel.media_id, env.IG_USER_ID, account.ig_user_id),
+    audit(env, account.ig_user_id, "creator", "cta", { media_id: reel.media_id, enabled: cta.enabled }),
   ]);
   return json(await reelDetail(c));
 }
@@ -477,7 +552,8 @@ async function adminOverview({ env, url }: Ctx): Promise<ApiAdmin> {
   )
     .bind(env.IG_USER_ID)
     .all<{ owner: string; reels: number; needs_input: number; failed: number }>();
-  const byOwner = new Map(reels.map((r) => [r.owner, r]));
+  const none = { reels: 0, needs_input: 0, failed: 0 };
+  const byOwner = new Map(reels.map(({ owner, ...n }) => [owner, n]));
   const s = await stats(env, url);
   return {
     accounts: await Promise.all(
@@ -489,14 +565,13 @@ async function adminOverview({ env, url }: Ctx): Promise<ApiAdmin> {
         webhooks: Boolean(a.webhooks_subscribed),
         paused_by: a.paused_at ? (a.paused_by ?? "creator") : null,
         dm_per_hour: dmLimit(env, a.ig_user_id, a.dm_per_hour),
-        reels: byOwner.get(a.ig_user_id)?.reels ?? 0,
-        needs_input: byOwner.get(a.ig_user_id)?.needs_input ?? 0,
-        failed: byOwner.get(a.ig_user_id)?.failed ?? 0,
+        ...(byOwner.get(a.ig_user_id) ?? none),
         analyses_today: await analysesToday(env, a.ig_user_id),
       })),
     ),
     stats: {
       dms_last_hour: s.dms_last_hour,
+      dms_sent: s.dms_sent,
       dm_budget_left: s.dm_budget_left,
       dm_status: s.dm_status,
       reply_status: s.reply_status,

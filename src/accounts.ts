@@ -12,7 +12,8 @@
  *   - a token error: that account only. A connected account's row gets
  *     paused_by 'token' (connecting again lifts it); for the server's own account
  *     it is the same KV key, with `account` in the value;
- *   - accounts.paused_at, from the dashboard.
+ *   - accounts.paused_at, from the dashboard. The server's own account goes on without
+ *     its row, so a pause it was disconnected with is kept in audit_log (KEPT_PAUSE).
  */
 import { notify } from "./alerts";
 import { getAccessToken, PAUSED_KEY } from "./instagram";
@@ -50,7 +51,7 @@ export interface Account {
    * this account's, so never ask it what is the server's own.
    */
   api: Env;
-  /** Paused in its row: by the creator, by you, or by a token error. The kill switch is separate (stopped()). */
+  /** By the creator, by you, or by a token error; for the own account also since before it was disconnected. The kill switch is separate (stopped()). */
   paused: boolean;
   /** Set in the dashboard; null = the default (src/ratelimit.ts, dmLimit). */
   dmPerHour: number | null;
@@ -58,7 +59,7 @@ export interface Account {
   voice: Voice | null;
   /** null: there is none. Throws when the stored one can't be decrypted. */
   token(): Promise<string | null>;
-  /** accounts.access_token as stored. */
+  /** accounts.access_token as stored; null when the server's own account isn't connected. */
   storedToken: string | null;
 }
 
@@ -76,7 +77,7 @@ export async function loadAccount(env: Env, owner: string | null | undefined): P
     own,
     username: own ? env.IG_USERNAME : row!.username,
     api: own ? env : { ...envFor(env, id), IG_USERNAME: row!.username },
-    paused: row?.paused_at != null,
+    paused: row ? row.paused_at !== null : await pauseKept(env),
     dmPerHour: row?.dm_per_hour ?? null,
     voice: own ? voice : (voice ?? DEFAULT_VOICE),
     token: () => (own ? getAccessToken(env) : decryptToken(env, id, row!.access_token)),
@@ -149,6 +150,74 @@ export const alertFor = (acct: Account, event: string) => ({
   throttleKey: acct.own ? event : `${event}:${acct.id}`,
 });
 
+// ---------- disconnecting ----------
+
+/**
+ * SQL: who paused the server's own account, if it was disconnected while paused and
+ * nobody resumed since; else NULL. It goes on answering comments without its accounts
+ * row, so its last "disconnected" record holds the pause. The last one has the highest
+ * id, given while its batch holds the account's lock. Its detail is unique (recordDisconnect)
+ * and a resume repeats it, so a late resume can't end a newer pause. Binds IG_USER_ID.
+ */
+const KEPT_PAUSE = `(SELECT CASE
+    WHEN d.detail IS NULL
+      OR EXISTS (SELECT 1 FROM audit_log r WHERE r.ig_user_id = d.ig_user_id AND r.action = 'resume' AND r.detail = d.detail) THEN NULL
+    WHEN d.detail LIKE '"operator%' THEN 'operator'
+    ELSE 'creator' END
+  FROM audit_log d WHERE d.ig_user_id = ? AND d.action = 'disconnected' ORDER BY d.id DESC LIMIT 1)`;
+
+async function pauseKept(env: Env): Promise<boolean> {
+  const by = await env.DB.prepare(`SELECT ${KEPT_PAUSE} AS paused_by`).bind(env.IG_USER_ID).first<string | null>("paused_by");
+  return by !== null;
+}
+
+/** The operator resumes the own account while it is disconnected: nobody else can. */
+export async function endKeptPause(env: Env): Promise<void> {
+  await env.DB.prepare(
+    `INSERT INTO audit_log (ig_user_id, actor, action, detail, at)
+     SELECT ig_user_id, 'operator', 'resume', detail, CAST(? AS BIGINT) FROM audit_log
+     WHERE id = (SELECT MAX(id) FROM audit_log WHERE ig_user_id = ? AND action = 'disconnected')
+       AND ${KEPT_PAUSE} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM accounts WHERE ig_user_id = ?)`,
+  )
+    .bind(Date.now(), env.IG_USER_ID, env.IG_USER_ID, env.IG_USER_ID)
+    .run();
+}
+
+/** Puts a kept pause back on the own account, in one batch with its new connection. */
+export const restorePause = (env: Env, connectedAt: number) =>
+  env.DB.prepare(
+    `UPDATE accounts SET paused_at = ?, paused_by = ${KEPT_PAUSE}
+     WHERE ig_user_id = ? AND connected_at = ? AND paused_at IS NULL AND ${KEPT_PAUSE} IS NOT NULL`,
+  ).bind(Date.now(), env.IG_USER_ID, env.IG_USER_ID, connectedAt, env.IG_USER_ID);
+
+type Connection = { ig_user_id: string; connected_at: number };
+/** SQL: this very connection, not a later one of the same account. Binds connectionKey. */
+const CONNECTION = "ig_user_id = ? AND connected_at = ?";
+const connectionKey = (c: Connection) => [c.ig_user_id, c.connected_at] as const;
+
+/**
+ * Removes connections with their data, as one batch. One that was replaced
+ * meanwhile (disconnected and connected again) is left alone.
+ */
+export function removeConnections(env: Env, connections: Connection[]): D1PreparedStatement[] {
+  const forEach = (make: (c: Connection) => D1PreparedStatement[]) => connections.flatMap(make);
+  return [
+    // First lock the rows (Postgres): an import or a pause ends before this, or finds no account after it.
+    ...forEach((c) => [env.DB.prepare(`UPDATE accounts SET updated_at = updated_at WHERE ${CONNECTION}`).bind(...connectionKey(c))]),
+    ...forEach((c) => (isOwnAccount(env, c.ig_user_id) ? [recordDisconnect(env, c)] : deleteAccountData(env, c))),
+    ...forEach((c) => [env.DB.prepare(`DELETE FROM accounts WHERE ${CONNECTION}`).bind(...connectionKey(c))]),
+  ];
+}
+
+/** The own account's Reels and comments stay; its pause goes into the record, as "<who>:<unique id>" (KEPT_PAUSE). */
+const recordDisconnect = (env: Env, c: Connection) =>
+  env.DB.prepare(
+    `INSERT INTO audit_log (ig_user_id, actor, action, detail, at)
+     SELECT ig_user_id, 'creator', 'disconnected',
+       CASE WHEN paused_at IS NULL THEN NULL ELSE '"' || COALESCE(paused_by, 'creator') || ':' || CAST(? AS TEXT) || '"' END, CAST(? AS BIGINT)
+     FROM accounts WHERE ${CONNECTION}`,
+  ).bind(crypto.randomUUID(), Date.now(), ...connectionKey(c));
+
 export function audit(env: Env, igUserId: string, actor: "creator" | "operator" | "system", action: string, detail?: unknown): D1PreparedStatement {
   return env.DB.prepare("INSERT INTO audit_log (ig_user_id, actor, action, detail, at) VALUES (?, ?, ?, ?, ?)").bind(
     igUserId,
@@ -159,16 +228,13 @@ export function audit(env: Env, igUserId: string, actor: "creator" | "operator" 
   );
 }
 
-/**
- * Everything stored for a connected account except its accounts row. Nothing for
- * the server's own account: its Reels run without a connection.
- */
-export function deleteAccountData(env: Env, igUserId: string): D1PreparedStatement[] {
-  if (isOwnAccount(env, igUserId)) return [];
-  const reels = "media_id IN (SELECT media_id FROM reels WHERE ig_user_id = ?)";
+/** Everything stored for a connected account except its accounts row. */
+function deleteAccountData(env: Env, c: Connection): D1PreparedStatement[] {
+  const still = `EXISTS (SELECT 1 FROM accounts WHERE ${CONNECTION})`;
+  const remove = (from: string) => env.DB.prepare(`DELETE FROM ${from} AND ${still}`).bind(c.ig_user_id, ...connectionKey(c));
   return [
-    ...["comments", "dm_recipients", "threads", "ctas"].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE ${reels}`).bind(igUserId)),
-    env.DB.prepare("DELETE FROM reels WHERE ig_user_id = ?").bind(igUserId),
-    env.DB.prepare("DELETE FROM audit_log WHERE ig_user_id = ?").bind(igUserId),
+    ...["comments", "dm_recipients", "threads", "ctas"].map((t) => remove(`${t} WHERE media_id IN (SELECT media_id FROM reels WHERE ig_user_id = ?)`)),
+    remove("reels WHERE ig_user_id = ?"),
+    remove("audit_log WHERE ig_user_id = ?"),
   ];
 }
