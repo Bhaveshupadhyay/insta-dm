@@ -13,13 +13,23 @@ import { Ctx } from "./env";
 import type { PgKV } from "./kv";
 import { CRON_QUEUE, CRONS, startConsumers, type PgMessageBatch } from "./queues";
 
+/**
+ * Caddy ends HTTPS in front of the api (deploy/Caddyfile), so Node sees plain
+ * http. Give the app the URL the visitor used: the login callback URL and the
+ * same-origin check are built from it.
+ */
+function asVisited(req: Request): Request {
+  if (req.headers.get("x-forwarded-proto") !== "https") return req;
+  return new Request(req.url.replace(/^http:/, "https:"), req);
+}
+
 export function startApi(env: Env, port: number): { server: ServerType; ctx: Ctx; ready: Promise<number> } {
   const ctx = new Ctx();
   let resolve!: (port: number) => void;
   const ready = new Promise<number>((r) => (resolve = r));
   const server = serve(
     {
-      fetch: (req) => worker.fetch!(req as Request<unknown, IncomingRequestCfProperties>, env, ctx as unknown as ExecutionContext),
+      fetch: (req) => worker.fetch!(asVisited(req) as Request<unknown, IncomingRequestCfProperties>, env, ctx as unknown as ExecutionContext),
       port,
     },
     (info) => {

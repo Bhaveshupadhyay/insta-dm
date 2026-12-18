@@ -4,20 +4,25 @@
  *
  *   GET  /admin/stats?hours=24
  *   GET  /admin/reels                    POST /admin/reels
+ *   GET  /admin/reels/:media_id          one Reel with its analysis and call to action
+ *   POST /admin/reels/:media_id/analyze  analyse it (again)
+ *   POST /admin/reels/:media_id/video    the body is the video file (Content-Type: video/*)
  *   POST /admin/reels/:media_id/disable  POST /admin/reels/:media_id/enable
  *   GET  /admin/review                   POST /admin/review/:comment_id  {action: "dm" | "skip"}
  *   POST /admin/pause {reason?}          POST /admin/resume
  *   POST /admin/replay-dlq {limit?}      POST /admin/discard-dlq {limit?}
  *   POST /admin/sweep                    run the hourly sweep now (new Reels + missed comments)
  */
+import { queueAnalysis } from "./analyze";
 import { EXPIRE_AFTER_MS } from "./consumer";
 import { buildSummary, sweep } from "./cron";
+import { deleteFile, MAX_VIDEO_BYTES, uploadVideo, type GeminiFile } from "./gemini-files";
 import { MAX_SCRIPT_CHARS } from "./generate";
 import { MAX_THREAD_REPLIES_LIMIT } from "./thread";
 import { PAUSED_KEY } from "./instagram";
 import { log } from "./log";
 import { dmBudgetLeft, HOUR_MS } from "./ratelimit";
-import type { CommentMessage, Env, ReelRow, ReplyMessage } from "./types";
+import type { CommentMessage, CtaRow, Env, ReelRow, ReplyMessage } from "./types";
 import { safeEqual, resetReelCache } from "./webhook";
 
 const MAX_DM_CHARS = 1000; // Instagram's message text limit
@@ -56,6 +61,12 @@ export async function handleAdmin(request: Request, env: Env): Promise<Response>
         return json(await listReels(env));
       case "POST /reels":
         return json(await upsertReel(env, await body(request)));
+      case "GET /reels/:id":
+        return json(await showReel(env, id));
+      case "POST /reels/:id/analyze":
+        return json(await reanalyze(env, id), 202);
+      case "POST /reels/:id/video":
+        return json(await uploadReelVideo(env, id, request), 202);
       case "POST /reels/:id/disable":
         return json(await setReelEnabled(env, id, false));
       case "POST /reels/:id/enable":
@@ -149,6 +160,11 @@ function reelOut(r: ReelRow) {
     max_thread_replies: r.max_thread_replies ?? null,
     enabled: Boolean(r.enabled),
     created_at: r.created_at,
+    permalink: r.permalink ?? null,
+    thumbnail_url: r.thumbnail_url ?? null,
+    posted_at: r.posted_at ?? null,
+    analysis_status: r.analysis_status ?? null,
+    analysis_error: r.analysis_error ?? null,
   };
 }
 
@@ -163,6 +179,68 @@ function safeParse<T>(s: string, fallback: T): unknown {
 async function listReels(env: Env) {
   const { results } = await env.DB.prepare("SELECT * FROM reels ORDER BY created_at DESC").all<ReelRow>();
   return { reels: results.map(reelOut) };
+}
+
+async function findReel(env: Env, mediaId: string): Promise<ReelRow> {
+  const row = await env.DB.prepare("SELECT * FROM reels WHERE media_id = ?").bind(mediaId).first<ReelRow>();
+  if (!row) throw new HttpError(404, "no such Reel");
+  return row;
+}
+
+async function showReel(env: Env, mediaId: string) {
+  const r = await findReel(env, mediaId);
+  const cta = await env.DB.prepare("SELECT * FROM ctas WHERE media_id = ?").bind(mediaId).first<CtaRow>();
+  return {
+    reel: { ...reelOut(r), caption: r.caption ?? null, analysis: r.analysis ? safeParse(r.analysis, null) : null },
+    cta: cta && {
+      ...cta,
+      example_phrases: safeParse(cta.example_phrases, []),
+      strict_keywords: safeParse(cta.strict_keywords, []),
+      enabled: Boolean(cta.enabled),
+    },
+  };
+}
+
+// ---------- analysis ----------
+
+function geminiKey(env: Env): string {
+  if (!env.GEMINI_API_KEY) throw new HttpError(503, "GEMINI_API_KEY is not set");
+  return env.GEMINI_API_KEY;
+}
+
+async function reanalyze(env: Env, mediaId: string) {
+  geminiKey(env);
+  if (!(await queueAnalysis(env, mediaId, Date.now()))) throw new HttpError(404, "no such Reel");
+  log("info", "admin.reel_reanalyze", { media_id: mediaId });
+  return { media_id: mediaId, analysis_status: "queued" };
+}
+
+/** Delete the video the Reel was waiting on from Gemini, once the row no longer points to it. */
+async function dropUpload(apiKey: string, before: ReelRow) {
+  if (before.analysis_upload) await deleteFile(apiKey, (JSON.parse(before.analysis_upload) as GeminiFile).name);
+}
+
+/** The creator's own video, for a Reel we can't watch. Streamed to Gemini; we keep no copy. */
+async function uploadReelVideo(env: Env, mediaId: string, request: Request) {
+  const apiKey = geminiKey(env);
+  const before = await findReel(env, mediaId);
+  const mime = (request.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  if (!/^video\/[\w.+-]+$/.test(mime)) throw new HttpError(415, "send the video file as the body, with its Content-Type (e.g. video/mp4)");
+  const tooLarge = () => new HttpError(413, `the video must be at most ${MAX_VIDEO_BYTES / 1024 / 1024} MB`);
+  if (Number(request.headers.get("content-length") ?? 0) > MAX_VIDEO_BYTES) throw tooLarge();
+  if (!request.body) throw new HttpError(400, "the video is empty");
+
+  const up = await uploadVideo(apiKey, request.body as ReadableStream<Uint8Array>, mime);
+  if (!up.ok) {
+    if (up.error.startsWith("too_large")) throw tooLarge();
+    if (up.error === "empty_video") throw new HttpError(400, "the video is empty");
+    log("warn", "admin.video_upload_failed", { media_id: mediaId, error: up.error });
+    throw new HttpError(502, "the upload failed; try again");
+  }
+  if (!(await queueAnalysis(env, mediaId, Date.now(), { upload: up.file }))) throw new HttpError(404, "no such Reel");
+  await dropUpload(apiKey, before);
+  log("info", "admin.video_uploaded", { media_id: mediaId });
+  return { media_id: mediaId, analysis_status: "queued" };
 }
 
 /**
@@ -247,6 +325,13 @@ async function upsertReel(env: Env, b: Record<string, unknown>) {
     .first<ReelRow>();
   resetReelCache();
   log("info", "admin.reel_saved", { media_id: mediaId, created: !existing });
+  // The script we asked for: analyse it instead of a video that didn't work, so
+  // the Reel leaves needs_input (or failed).
+  const asked = saved!.analysis_status === "needs_input" || saved!.analysis_status === "failed";
+  if (script && asked && env.GEMINI_API_KEY && (await queueAnalysis(env, mediaId, Date.now(), { upload: null }))) {
+    await dropUpload(env.GEMINI_API_KEY, saved!);
+    Object.assign(saved!, { analysis_status: "queued", analysis_error: null });
+  }
   return { created: !existing, reel: reelOut(saved!) };
 }
 

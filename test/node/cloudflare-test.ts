@@ -41,6 +41,7 @@ const TEST_BINDINGS: Record<string, string> = {
   TELEGRAM_BOT_TOKEN: "",
   TELEGRAM_CHAT_ID: "",
   SLACK_WEBHOOK_URL: "",
+  REEL_FALLBACKS_ENABLED: "",
   SUPADATA_API_KEY: "",
   DOWNLOADER_URL: "",
   DOWNLOADER_TOKEN: "",
@@ -82,7 +83,7 @@ export const env = {
 // Workers tests get fresh storage for each test (isolated storage); so do these.
 beforeEach(async () => {
   // DELETE, not TRUNCATE: insta_app has no TRUNCATE grant, on purpose.
-  for (const t of ["comments", "reels", "dm_recipients", "dead_letters", "threads", "kv", "accounts"]) await pool.query(`DELETE FROM ${t}`);
+  for (const t of ["comments", "reels", "dm_recipients", "dead_letters", "threads", "kv", "accounts", "ctas"]) await pool.query(`DELETE FROM ${t}`);
   await pool.query(`DELETE FROM ${BOSS_SCHEMA}.job`);
 });
 

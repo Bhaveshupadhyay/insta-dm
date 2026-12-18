@@ -18,7 +18,7 @@ Not really. Workers, Queues (5,000 msg/s, 25 GB backlog per queue) would carry 1
 - **Long video jobs**: a Worker has 128 MB of memory, and video analysis runs ~1–2 min per Reel. It's done two per cron run today.
 - **Cost predictability and one place to debug**, now that the downloader already lives on the VPS.
 
-So moving is a reasonable choice, not a forced one. **Decision: move to the VPS, keep Cloudflare in front of it** (DNS, TLS, DDoS protection, and a Cloudflare Tunnel so the VPS opens no inbound ports).
+So moving is a reasonable choice, not a forced one. **Decision: move to the VPS, keep Cloudflare in front of it** (proxied DNS, TLS, DDoS protection; the VPS opens only 443, and only to Cloudflare's addresses).
 
 ### 1.2 How big a queue? No, you don't need GBs
 
@@ -61,7 +61,7 @@ Disk: one comment row with indexes ≈ 2 KB → 100k/day ≈ 200 MB/day. With **
 | Queue + cron | **pg-boss** | Replaces Cloudflare Queues, DLQs and cron triggers |
 | Dashboard | **React + Vite** SPA, served by the same Hono app | One deploy; Next.js isn't needed for a logged-in dashboard |
 | Process manager | Docker Compose: `api`, `worker`, `postgres`, `downloader` (optional, see 6.2) | Restarts, logs, one-command deploys |
-| Edge | Cloudflare DNS + Tunnel | TLS, DDoS, no open ports |
+| Edge | Cloudflare proxied DNS → Caddy on the VPS | TLS, DDoS; only 443 open, and only to Cloudflare's addresses (to our own zone with origin pulls: runbook, 4.1). No Tunnel for now |
 | Errors | Sentry (free tier) + the existing Slack/Telegram alerts | |
 | Backups | **pgBackRest** to Cloudflare R2: continuous WAL archiving + weekly full backup, kept 14 days; test a restore monthly | Minutes of data at risk, not a day (1.5) |
 
@@ -90,7 +90,7 @@ Disk: one comment row with indexes ≈ 2 KB → 100k/day ≈ 200 MB/day. With **
 | `downloader` (if kept for your own account) | `mem_limit: 1g` |
 | host | 2 GB swap file; Postgres gets `oom_score_adj = -500` so the kernel kills a Node container first |
 
-Video uploads (the `needs_input` fallback) are **streamed** to disk and then to Gemini's Files API, never held in memory, and capped at 100 MB.
+Video uploads (the `needs_input` fallback) are **streamed** straight to Gemini's Files API in 8 MB chunks, never stored on the VPS or held whole in memory, and capped at 100 MB.
 
 **Tenant isolation in the database**, on top of `WHERE account_id = $1` in the code:
 - Three roles: `migrator` owns the tables and runs migrations; `app_api` and `app_worker` are non-superusers with only the grants they need.
@@ -109,7 +109,7 @@ Video uploads (the `needs_input` fallback) are **streamed** to disk and then to 
 ## 2. Architecture
 
 ```
-Instagram ──webhook──▶ Cloudflare (DNS/Tunnel) ──▶ api (Hono)
+Instagram ──webhook──▶ Cloudflare (DNS) ─▶ caddy ─▶ api (Hono)
                                                     ├─ POST /webhook: verify signature, route by entry.id → account, insert, enqueue
                                                     ├─ /auth/instagram/*: Instagram Login (connect = sign in)
                                                     ├─ /api/*: dashboard API (session cookie, scoped to one account)
@@ -326,7 +326,7 @@ Webhook field: `comments`. Not needed for the pilot: content publishing, insight
 
 | Today | Problem | Fix |
 |---|---|---|
-| yt-dlp downloader with Instagram cookies, Supadata from the public URL | Both collect Instagram content outside the API. Instagram's Terms forbid automated collection without permission, and it puts the app (and your cookies account) at risk. With 1,000 creators it would also be our scraping, on their behalf | **Remove both for the product.** Use `media_url` from the API. When it's missing (licensed audio), state `needs_input`: the creator uploads the video file or pastes the script. Their own file, their consent |
+| yt-dlp downloader with Instagram cookies, Supadata from the public URL (both kept, switched off by default) | Both collect Instagram content outside the API. Instagram's Terms forbid automated collection without permission, and it puts the app (and your cookies account) at risk. With 1,000 creators it would also be our scraping, on their behalf | **Neither for the product.** They stay in the code for your own account only, behind `REEL_FALLBACKS_ENABLED`, which is off. Use `media_url` from the API. When it's missing (licensed audio), state `needs_input`: the creator uploads the video file or pastes the script. Their own file, their consent |
 | Free-tier Gemini | Google may use free-tier prompts to improve its products; that's other people's comments | Paid tier for everything. List Google as a subprocessor in the privacy policy |
 | Bearer-token admin, secrets in env | fine for one person | sessions, per-account scoping, encrypted tokens, audit log |
 
@@ -366,9 +366,9 @@ Rough effort for one developer. Meta's review time is outside our control, so st
 | # | Phase | Done when | Effort |
 |---|---|---|---|
 | 0 | **Meta setup (start today, runs in parallel)**: Business Verification, Instagram Login product, privacy/terms pages, tester accounts | business verified; a tester can complete OAuth on a staging URL | days of work, weeks of waiting |
-| 1 | **Port to the VPS, single tenant** (built; shadow run next, see [VPS_RUNBOOK.md](VPS_RUNBOOK.md)): Docker Compose with memory limits, Postgres 18 with roles and autovacuum settings (1.5), pg-boss, adapters (4.1), tests green, Cloudflare Tunnel, pgBackRest to R2 | your account runs on the VPS in `DRY_RUN` and matches the Worker's decisions for 3 days; one restore drill passed; then switch the webhook over | 1–1.5 weeks |
+| 1 | **Port to the VPS, single tenant** (built; shadow run next, see [VPS_RUNBOOK.md](VPS_RUNBOOK.md)): Docker Compose with memory limits, Postgres 18 with roles and autovacuum settings (1.5), pg-boss, adapters (4.1), tests green, proxied DNS + Caddy, pgBackRest to R2 | your account runs on the VPS in `DRY_RUN` and matches the Worker's decisions for 3 days; one restore drill passed; then switch the webhook over | 1–1.5 weeks |
 | 2 | **Multi-tenancy + Instagram Login** (4.2–4.4): accounts, encrypted tokens, sessions, row-level security, webhook routing, per-account budgets, deauth + deletion callbacks | 3 tester accounts connect, each gets only its own comments, the cross-account test passes, a deauthorize removes one cleanly | 1.5 weeks |
-| 3 | **Reel analysis v2** (5.1–5.2): structured output, CTA detection, states, upload/paste fallback, downloader and Supadata removed | 30 real Reels analysed; CTA found correctly on ≥ 90% of those that have one | 1 week |
+| 3 | **Reel analysis v2** (5.1–5.2; built, single-tenant: `reels` and `ctas` get `account_id` with the rest of phase 2; CTA eval so far 12/12 on captions, real videos still to label): structured output, CTA detection, states, upload/paste fallback, downloader and Supadata kept but switched off | 30 real Reels analysed; CTA found correctly on ≥ 90% of those that have one | 1 week |
 | 4 | **Dashboard** (5.3) | a new tester goes from login to a working CTA without help | 2 weeks |
 | 5 | **DMs on + closed alpha**: intent CTA question (4.5), review queue, "Try it", 10–20 friendly creators as Instagram testers | a week of real traffic with no wrong DMs in a manual check of 200; no spam blocks | 1 week + 1 week running |
 | 6 | **App Review**: screencasts, test account, submission; fix and resubmit if asked | Advanced Access granted for the three permissions | 1–4 weeks waiting |
@@ -383,7 +383,7 @@ Rough total: ~8 weeks of building, with App Review overlapping phase 5–6.
 | Item | Estimate | Notes |
 |---|---|---|
 | Hostinger KVM 2 | ~$10–15 | check current price |
-| Cloudflare (DNS, Tunnel) | $0 | R2 for backups: cents |
+| Cloudflare (DNS, proxy) | $0 | R2 for backups: cents |
 | Sentry | $0 | free tier |
 | Gemini: classification | ~100k comments/day × ~300 tokens ≈ **30M tokens/day** | batched 10 per call |
 | Gemini: public replies | ~50k replies/day × ~2.5K tokens ≈ **125M tokens/day** | the biggest line. Cut it with context caching of the Reel script, a smaller prompt, and per-account daily caps |
@@ -414,4 +414,4 @@ At an illustrative $0.10 per million input tokens, ~175M tokens/day is ~$17/day,
 1. Is Business Verification already complete on the Meta Business account that owns this app, or only the documents ready?
 2. Pilot pricing: free, or paid from day one? (Changes whether billing is in phase 4.)
 3. Pilot audience: Hinglish creators only, or English too? (Affects default voice and the eval set.)
-4. OK to drop the yt-dlp downloader and Supadata for the product (keep them only for your own account, outside the product)?
+4. ~~OK to drop the yt-dlp downloader and Supadata?~~ Answered 2026-12-18: keep both, switched off for now (`REEL_FALLBACKS_ENABLED`). Only for your own account, when Instagram gives no `media_url`.

@@ -14,8 +14,8 @@
  *   into play when the worker process dies mid-batch and the job expires.
  *
  * The settings mirror the consumers in wrangler.jsonc. Concurrency stays at 1
- * per queue (localConcurrency 1, one worker process): the hourly DM budget
- * relies on it, as it did with max_concurrency = 1.
+ * per queue (one worker process): the hourly DM budget relies on it, as it did
+ * with max_concurrency = 1. Only analyze-reel, which sends nothing, runs more.
  */
 import type { Job, PgBoss } from "pg-boss";
 import { log } from "../src/log";
@@ -27,11 +27,15 @@ export interface QueueConfig {
   pollSeconds: number;
   maxRetries: number;
   deadLetter?: string;
+  /** Batches handled at once; 1 unless set. */
+  concurrency?: number;
 }
 
 export const QUEUES: QueueConfig[] = [
   { name: "comments-in", batchSize: 10, pollSeconds: 5, maxRetries: 5, deadLetter: "comments-dlq" },
   { name: "public-replies", batchSize: 1, pollSeconds: 2, maxRetries: 10, deadLetter: "replies-dlq" },
+  // No dead letters: the Reel's row holds the state, and the reconciler requeues it.
+  { name: "analyze-reel", batchSize: 1, pollSeconds: 5, maxRetries: 3, concurrency: 3 },
   { name: "comments-dlq", batchSize: 10, pollSeconds: 30, maxRetries: 10 },
   { name: "replies-dlq", batchSize: 10, pollSeconds: 30, maxRetries: 10 },
 ];
@@ -221,7 +225,7 @@ export async function startConsumers(boss: PgBoss, handle: BatchHandler): Promis
   for (const cfg of QUEUES) {
     const id = await boss.work<Envelope>(
       cfg.name,
-      { batchSize: cfg.batchSize, pollingIntervalSeconds: cfg.pollSeconds, localConcurrency: 1 },
+      { batchSize: cfg.batchSize, pollingIntervalSeconds: cfg.pollSeconds, localConcurrency: cfg.concurrency ?? 1 },
       (jobs) => consume(boss, cfg, handle, jobs),
     );
     ids.push({ name: cfg.name, id });

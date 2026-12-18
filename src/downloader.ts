@@ -1,6 +1,7 @@
 /**
  * A Reel's video from our own yt-dlp service (the video-downloader repo, on the
- * VPS), for Reels Instagram gives no media_url for (copyrighted audio).
+ * VPS), for Reels Instagram gives no media_url for (copyrighted audio). Off by
+ * default, and for our own account only: see fallbacksOn in fallbacks.ts.
  *
  *   POST <DOWNLOADER_URL>/v1/fetch {url}   Authorization: Bearer <DOWNLOADER_TOKEN>
  *     200  the video bytes
@@ -8,14 +9,14 @@
  *
  * With DOWNLOADER_ACCESS_ID/SECRET it also sends a Cloudflare Access service token.
  */
-import { MAX_VIDEO_BYTES } from "./transcribe";
+import { MAX_VIDEO_BYTES } from "./gemini-files";
 import type { Env } from "./types";
 
-/** yt-dlp may take 90 s, plus the transfer. */
-const TIMEOUT_MS = 150_000;
+/** yt-dlp may take 90 s, plus the transfer (as fast as Gemini takes the video). */
+const TIMEOUT_MS = 4 * 60_000;
 
 export type DownloaderResult =
-  | { ok: true; bytes: ArrayBuffer; mime: string }
+  | { ok: true; body: ReadableStream<Uint8Array>; mime: string }
   /** `retryable`: the same request may work later (server down, cookies expired, rate-limited). */
   | { ok: false; error: string; retryable: boolean };
 
@@ -23,7 +24,7 @@ export type DownloaderResult =
  * The Worker's own settings are wrong (DOWNLOADER_URL, DOWNLOADER_TOKEN or the
  * Access token), not the Reel: a wrong token gets "unauthorized", a wrong host
  * or path gets a plain 404/405, and Cloudflare Access answers with its login
- * page. Retrying won't help and neither will Supadata: you have to fix it.
+ * page. You have to fix it.
  */
 export function isSetupError(error: string): boolean {
   return (
@@ -38,7 +39,7 @@ export function downloaderOn(env: Env): boolean {
   return Boolean(env.DOWNLOADER_URL && env.DOWNLOADER_TOKEN);
 }
 
-/** Never throws. */
+/** Opens the video; uploadVideo reads it and checks its size again. Never throws. */
 export async function fetchFromDownloader(env: Env, reelUrl: string, fetchImpl: typeof fetch = fetch): Promise<DownloaderResult> {
   const headers: Record<string, string> = {
     authorization: `Bearer ${env.DOWNLOADER_TOKEN}`,
@@ -79,13 +80,8 @@ export async function fetchFromDownloader(env: Env, reelUrl: string, fetchImpl: 
     await cancel(res);
     return { ok: false, error: `too_large:${length}`, retryable: false };
   }
-  try {
-    const bytes = await res.arrayBuffer();
-    if (bytes.byteLength > MAX_VIDEO_BYTES) return { ok: false, error: `too_large:${bytes.byteLength}`, retryable: false };
-    return { ok: true, bytes, mime: type };
-  } catch (err) {
-    return { ok: false, error: `read: ${String(err)}`, retryable: true };
-  }
+  if (!res.body) return { ok: false, error: "empty_video", retryable: true };
+  return { ok: true, body: res.body as ReadableStream<Uint8Array>, mime: type };
 }
 
 /** Drop an unread body; a body that already broke can't be cancelled, which is fine. */

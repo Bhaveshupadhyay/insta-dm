@@ -14,6 +14,7 @@ export const VAR_DEFAULTS: Record<string, string> = {
   DRY_RUN: "true",
   DMS_ENABLED: "false",
   LIKES_ENABLED: "false",
+  REEL_FALLBACKS_ENABLED: "false",
   FB_API_VERSION: "v27.0",
   IG_GRAPH_HOST: "graph.facebook.com",
   FB_APP_ID: "2220175388567330",
@@ -70,6 +71,7 @@ export function buildEnv(pool: pg.Pool, boss: PgBoss, vars = readVars()): Env {
     TOKENS: kv(pool),
     COMMENTS_Q: queue(boss, "comments-in"),
     REPLIES_Q: queue(boss, "public-replies"),
+    ANALYZE_Q: queue(boss, "analyze-reel"),
   } as Env;
 }
 

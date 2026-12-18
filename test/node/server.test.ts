@@ -3,13 +3,14 @@
  * Node suite (vitest.node.config.ts).
  */
 import { createHmac } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import payload from "../../fixtures/comment-webhook.json";
 import { requeueQueuedReplies, startApi, startWorker } from "../../server/app";
 import { toPgPlaceholders } from "../../server/d1";
 import { PgKV } from "../../server/kv";
 import { BOSS_SCHEMA } from "../../server/migrate";
 import { overBudget, PgMessage, QUEUES, reschedule, toBatch } from "../../server/queues";
+import { queueAnalysis } from "../../src/analyze";
 import { addReel } from "../helpers";
 import { boss, env, pool } from "./cloudflare-test";
 
@@ -138,6 +139,43 @@ describe("api + worker on Postgres", () => {
   const stops: (() => Promise<void>)[] = [];
   afterEach(async () => {
     for (const s of stops.splice(0)) await s();
+  });
+
+  it("behind the HTTPS proxy, builds https login URLs and still reads signed bodies", async () => {
+    const { server, ready } = startApi(env, 0);
+    stops.push(() => new Promise((r) => server.close(() => r())));
+    const base = `http://localhost:${await ready}`;
+    const callback = async (headers: Record<string, string>) => {
+      const res = await fetch(`${base}/auth/instagram`, { headers, redirect: "manual" });
+      return new URL(new URL(res.headers.get("location")!).searchParams.get("redirect_uri")!).protocol;
+    };
+    expect(await callback({ "x-forwarded-proto": "https" })).toBe("https:");
+    expect(await callback({})).toBe("http:");
+
+    const body = JSON.stringify({ object: "instagram", entry: [] });
+    const sig = "sha256=" + createHmac("sha256", env.IG_APP_SECRET).update(body).digest("hex");
+    const headers = { "content-type": "application/json", "x-hub-signature-256": sig, "x-forwarded-proto": "https" };
+    expect((await fetch(`${base}/webhook`, { method: "POST", body, headers })).status).toBe(200);
+    expect((await fetch(`${base}/webhook`, { method: "POST", body: body + " ", headers })).status).toBe(401);
+  });
+
+  it("analyses a queued Reel through the pg-boss consumer", async () => {
+    await addReel("reel-1");
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (String(input).includes("/reel-1?fields=")) return Response.json({ id: "reel-1", caption: "Comment COURSE" });
+      const cta = { found: true, type: "comment_for_dm", offer: "course", trigger_phrases: ["COURSE"], confidence: 1 };
+      return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ summary: "A course", cta }) }] } }] });
+    });
+    stops.push(async () => spy.mockRestore());
+    await env.TOKENS.put("ig_token", JSON.stringify({ access_token: "tok" }));
+    const ids = await startWorker({ ...env, GEMINI_API_KEY: "k" }, boss, undefined, { cron: false });
+    stops.push(async () => {
+      for (const w of ids) await boss.offWork(w.name, { id: w.id, wait: true });
+    });
+    expect(await queueAnalysis(env, "reel-1", Date.now())).toBe(true);
+    const status = async () => (await pool.query("SELECT analysis_status AS s FROM reels")).rows[0].s;
+    await vi.waitUntil(async () => (await status()) === "needs_input", { timeout: 18_000, interval: 250 });
+    expect((await pool.query("SELECT source, offer, enabled FROM ctas")).rows).toEqual([{ source: "detected", offer: "course", enabled: 0 }]);
   });
 
   it("stores each comment once when Meta delivers the webhook twice, through HTTP and the pg-boss consumer", async () => {

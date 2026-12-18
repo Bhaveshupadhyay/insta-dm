@@ -3,9 +3,9 @@
 Phase 1 of [PRODUCT_PLAN.md](PRODUCT_PLAN.md): the same single-account bot, on a Hostinger VPS with Postgres 18, pg-boss and pgBackRest instead of D1, KV and Queues. The code in `src/` is shared: the Worker keeps running unchanged until cutover.
 
 ```
-Meta ─▶ Cloudflare (DNS + Tunnel) ─▶ api ──┐
-                                           ├─▶ postgres (insta_app role) ─▶ pgBackRest ─▶ R2
-                                  worker ──┘     pg-boss queues + cron
+Meta ─▶ Cloudflare (proxied DNS) ─▶ caddy ─▶ api ──┐
+                                                   ├─▶ postgres (insta_app role) ─▶ pgBackRest ─▶ R2
+                                          worker ──┘     pg-boss queues + cron
 ```
 
 | Container | Runs | Memory |
@@ -13,8 +13,8 @@ Meta ─▶ Cloudflare (DNS + Tunnel) ─▶ api ──┐
 | `postgres` | Postgres 18 + pgBackRest (WAL to R2) | `shared_buffers` 2 GB, limit 4 GB, protected from the OOM killer |
 | `migrate` | schema, pg-boss, grants, then exits | — |
 | `api` | `/webhook`, `/admin/*`, `/health` on :8787 | 1 GB |
-| `worker` | queue consumers (`comments-in`, `public-replies`, DLQs) + the three crons | 1.5 GB |
-| `cloudflared` | Cloudflare Tunnel (profile `tunnel`) | 256 MB |
+| `worker` | queue consumers (`comments-in`, `public-replies`, `analyze-reel`, DLQs) + the three crons | 1.5 GB |
+| `caddy` | HTTPS on :443, for Cloudflare's addresses only | 256 MB |
 
 ## 1. Prepare the VPS (once)
 
@@ -23,7 +23,7 @@ Ubuntu 24.04 on a KVM 2 (2 vCPU, 8 GB, 100 GB NVMe).
 ```bash
 # a user for the app, ssh keys only
 adduser --disabled-password insta && usermod -aG sudo insta
-# firewall: ssh only; the app is reached through the tunnel
+# firewall: ssh only (Docker opens 443 for caddy by itself, see below)
 ufw default deny incoming && ufw allow OpenSSH && ufw enable
 apt-get update && apt-get install -y unattended-upgrades git curl
 # Docker Engine + compose plugin: https://docs.docker.com/engine/install/ubuntu/
@@ -34,12 +34,14 @@ echo '/swapfile none swap sw 0 0' >> /etc/fstab
 echo 'vm.swappiness=10' > /etc/sysctl.d/99-swappiness.conf && sysctl --system
 ```
 
-Docker publishes ports past `ufw`; the compose file binds the api to `127.0.0.1` only, and nothing else is published.
+Docker publishes ports past `ufw`; the compose file binds the api to `127.0.0.1` only and publishes just caddy's 443, where anyone not on a Cloudflare address is cut off ([Caddyfile](../deploy/Caddyfile)). Other Cloudflare customers use those addresses too; section 4.1 closes that gap. If Hostinger's own firewall is on, allow TCP 443 there.
 
 ## 2. Cloudflare (once)
 
 - **R2**: create bucket `insta-dm-backups`, then an R2 API token with *Object Read & Write* on that bucket only. Note the account's S3 endpoint (`<account-id>.r2.cloudflarestorage.com`).
-- **Tunnel**: Zero Trust → Networks → Tunnels → create a tunnel (Docker), copy its token. Add a public hostname, e.g. `ig.<your-domain>`, service `http://api:8787`.
+- **DNS**: in the `makable.tech` zone add an `A` record, name `ig`, content the VPS's IPv4 address, **Proxied** (orange cloud). No `AAAA` record. `insta.makable.tech` stays on the Worker until cutover.
+- **Certificate**: SSL/TLS → Origin Server → Create Certificate, for `*.makable.tech` and `makable.tech`. Keep the page open: the private key is shown once, and goes into `deploy/certs/` in section 3.
+- **SSL mode: Full (strict)** for `ig.makable.tech`. Set it with a Configuration Rule for that hostname if other sites on `makable.tech` need a different mode.
 
 ## 3. Configure
 
@@ -52,7 +54,10 @@ chmod 600 .env postgres.env migrate.env app.env
 - `postgres.env`: three different passwords (`openssl rand -hex 24` each), the R2 values, and `PGBR_CIPHER_PASS` (`openssl rand -base64 48`).
 - `migrate.env` / `app.env`: the same migrator / app passwords inside the URLs.
 - `app.env`: the Worker's secrets (`IG_APP_SECRET`, `WEBHOOK_VERIFY_TOKEN`, `IG_USER_ID`, `GEMINI_API_KEY`, `ADMIN_TOKEN`, Slack/Telegram…). **Keep `DRY_RUN=true`.**
-- `.env`: `CLOUDFLARE_TUNNEL_TOKEN`.
+- `certs/`: the origin certificate and its key from section 2:
+  ```bash
+  mkdir -m 700 certs && nano certs/origin.pem && nano certs/origin.key && chmod 600 certs/*
+  ```
 
 One `VAR=value` per line, no comment after a value.
 
@@ -61,10 +66,9 @@ One `VAR=value` per line, no comment after a value.
 ## 4. Start
 
 ```bash
-docker compose up -d --build                 # postgres, migrate, api, worker
-docker compose --profile tunnel up -d         # + cloudflared
+docker compose up -d --build                 # postgres, migrate, api, worker, caddy
 docker compose ps                             # api healthy, migrate exited 0
-curl -s https://ig.<your-domain>/health       # ok
+curl -s https://ig.makable.tech/health       # ok
 ```
 
 Backups, right after the first start:
@@ -85,6 +89,40 @@ Host crontab (`crontab -e` as `insta`), times in the VPS's zone:
 ```
 
 A failed backup or check alerts Slack/Telegram with the settings in `app.env`. WAL is archived continuously (at least every 5 minutes), so a lost disk loses minutes of data, not a day.
+
+### 4.1 Only answer our own Cloudflare zone (recommended, before cutover)
+
+Caddy drops connections from outside Cloudflare, but any Cloudflare customer could point a domain of theirs at the VPS's IP and skip our zone's firewall rules. The webhook and `/admin` still check their own credentials. To close it, Cloudflare shows Caddy a certificate only our zone has ([Authenticated Origin Pulls](https://developers.cloudflare.com/ssl/origin-configuration/authenticated-origin-pull/set-up/per-hostname/), free plan included).
+
+1. In `deploy/certs`, make a CA used for nothing else, and a client certificate signed by it. The names carry the month, so a renewal never touches the files in use:
+   ```bash
+   N=$(date +%Y-%m)
+   openssl req -x509 -newkey rsa:4096 -nodes -sha256 -days 1826 -subj "/CN=makable.tech origin pull CA $N" -keyout client-ca-$N.key -out client-ca-$N.pem
+   openssl req -newkey rsa:2048 -nodes -subj "/CN=ig.makable.tech" -keyout client-$N.key -out client-$N.csr
+   echo "basicConstraints=CA:FALSE" > client-$N.ext
+   openssl x509 -req -in client-$N.csr -CA client-ca-$N.pem -CAkey client-ca-$N.key -CAcreateserial -days 1826 -sha256 -extfile client-$N.ext -out client-$N.pem
+   ```
+2. Cloudflare: SSL/TLS → Origin Server → Authenticated Origin Pulls → **Per-hostname** → Upload certificate: `client-<month>.pem` and `client-<month>.key`. Add the hostname `ig.makable.tech`, save, and wait until its status is **Active**.
+3. Uncomment the `client_auth` block in `deploy/Caddyfile` and put the CA's file name in it, then, from `deploy/`:
+   ```bash
+   docker compose up -d --force-recreate caddy
+   ```
+4. Check that `https://ig.makable.tech/health` still answers. If it doesn't, comment the block out again and recreate caddy: the certificate isn't active at Cloudflare yet.
+5. Keep only the CA certificate, `client-ca-<month>.pem`. From `deploy/certs`, with `N` as in step 1:
+   ```bash
+   rm client-ca-$N.key client-ca-$N.srl client-$N.key client-$N.csr client-$N.ext client-$N.pem
+   ```
+
+Both certificates expire after 5 years, and then the site stops answering. Have Cloudflare warn you 30 and 14 days before: Notifications → Add → *Hostname-level Authenticated Origin Pulls Certificate Expiration Alert*.
+
+**Renewing.** Caddy trusts both CAs until Cloudflare has switched every hostname. It restarts twice, and requests fail for the second or two that takes, so pick a quiet moment.
+
+1. Run step 1 above again. It makes new files; the ones in use stay as they are.
+2. In `deploy/Caddyfile`, trust both: `trust_pool file /certs/client-ca-<old>.pem /certs/client-ca-<new>.pem`. Then `docker compose up -d --force-recreate caddy`, and check each hostname's `/health`.
+3. Cloudflare: upload the new certificate as in step 2 above, and associate **every hostname the old one has**: `ig.makable.tech`, and `insta.makable.tech` if it has moved (section 7, step 5). One you leave out stops answering at step 5.
+4. Wait until every hostname's status is **Active** with the new certificate. Until then Cloudflare may still show the old one, and `/health` can't tell you, because Caddy accepts both.
+5. Remove the old CA from the Caddyfile, recreate caddy and check each `/health` again. If one fails, put it back: that hostname still uses the old certificate.
+6. Delete the old certificate in Cloudflare and the old CA file, then clean up as in step 5 above.
 
 ## 5. Copy the Worker's data and token
 
@@ -112,7 +150,7 @@ The Worker stays live and copies every webhook to the VPS, which decides in `DRY
 
 ```bash
 # on the laptop
-npx wrangler secret put SHADOW_WEBHOOK_URL     # https://ig.<your-domain>/webhook
+npx wrangler secret put SHADOW_WEBHOOK_URL     # https://ig.makable.tech/webhook
 ```
 
 Note the time you set it (ms: `date +%s000`). Both sides call Gemini during the shadow run, so Decisions and Gemma usage doubles for those days. Both also refresh the Instagram token on their own; that's harmless.
@@ -154,7 +192,7 @@ Only one side may post at any moment. So both sides stop processing first, the V
    docker compose run --rm --no-deps -T worker node dist/main.js requeue-replies
    ```
    It only adds jobs; the worker still isn't running. A row that already has a VPS job still gets one reply: the replies consumer claims a `queued` row once.
-5. **Move webhooks.** Meta app → Webhooks → Instagram: callback URL `https://ig.<your-domain>/webhook`, same verify token (Meta calls `GET /webhook` to check it). Then `npx wrangler secret delete SHADOW_WEBHOOK_URL`.
+5. **Move webhooks.** Meta app → Webhooks → Instagram: callback URL `https://ig.makable.tech/webhook`, same verify token (Meta calls `GET /webhook` to check it). To move `insta.makable.tech` (login and legal pages) too, take it off the `makable-insta-proxy` Worker and add a proxied `A` record like `ig`'s; the certificate already covers it. **Before moving it**, give `insta.makable.tech` the same Full (strict) SSL mode as `ig` (section 2), and add it to the origin-pull certificate if you did section 4.1; after, check `https://insta.makable.tech/health`. Then `npx wrangler secret delete SHADOW_WEBHOOK_URL`.
 6. **Start the VPS posting.** Note the cutover time first, `date +%s000` (rollback needs it, and it must be taken before the worker starts). In `app.env` set `DRY_RUN=false` (keep `DMS_ENABLED=false`, as on the Worker now), then `docker compose up -d api worker`. The jobs that waited since step 1 run now: comments the Worker already decided are skipped, the rest are answered once.
 7. Watch `docker compose logs -f worker` and `curl -s localhost:8787/admin/stats -H "Authorization: Bearer $ADMIN_TOKEN"` for the first hours. Keep the Worker deployed for a week as the way back, **in `DRY_RUN` with both queues still paused**: its hourly sweep still finds comments, but nothing processes them, so D1 doesn't fill with dry-run rows for comments the VPS answers.
 

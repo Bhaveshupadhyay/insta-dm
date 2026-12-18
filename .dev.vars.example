@@ -3,11 +3,14 @@ IG_APP_SECRET=replace-me
 WEBHOOK_VERIFY_TOKEN=replace-me
 IG_USER_ID=replace-me
 GEMINI_API_KEY=
-SUPADATA_API_KEY=
+# Reels Instagram gives no video for: the yt-dlp downloader, then Supadata. Off unless
+# "true", even with the keys set. Our own account only (docs/PRODUCT_PLAN.md, 6.2).
+REEL_FALLBACKS_ENABLED=false
 DOWNLOADER_URL=
 DOWNLOADER_TOKEN=
 DOWNLOADER_ACCESS_ID=
 DOWNLOADER_ACCESS_SECRET=
+SUPADATA_API_KEY=
 SLACK_WEBHOOK_URL=
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_CHAT_ID=
