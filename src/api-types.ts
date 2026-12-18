@@ -108,6 +108,8 @@ export interface ApiAdmin {
   >;
   stats: {
     dms_last_hour: number;
+    /** In the last 24 hours, as are dm_status and reply_status (by last change). */
+    dms_sent: number;
     dm_budget_left: number;
     dm_status: Record<string, number>;
     reply_status: Record<string, number>;

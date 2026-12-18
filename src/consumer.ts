@@ -284,20 +284,21 @@ async function finish(p: Prepared, env: Env) {
       return msg.ack();
     }
 
+    // Paused in the dashboard, maybe for days: the row waits, and the reconciler
+    // requeues it after resume. A retried message would end in the DLQ instead, so this
+    // comes before the kill switch.
+    if ((await ownSettings(env)).paused) {
+      await setDmStatus(env.DB, c.comment_id, "pending", now, "paused_by_creator");
+      log("info", "consumer.paused_by_creator", { comment_id: c.comment_id });
+      return msg.ack();
+    }
+
     // Kill switch / paused after an auth or permission error
     const paused = await env.TOKENS.get(PAUSED_KEY);
     if (paused) {
       await setDmStatus(env.DB, c.comment_id, "pending", now, "paused");
       log("warn", "consumer.paused", { comment_id: c.comment_id, paused });
       return msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
-    }
-
-    // Paused in the dashboard, maybe for days: the row waits, and the reconciler
-    // requeues it after resume. A retried message would end in the DLQ instead.
-    if ((await ownSettings(env)).paused) {
-      await setDmStatus(env.DB, c.comment_id, "pending", now, "paused_by_creator");
-      log("info", "consumer.paused_by_creator", { comment_id: c.comment_id });
-      return msg.ack();
     }
 
     // One DM per user per Reel

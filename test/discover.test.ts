@@ -69,6 +69,22 @@ describe("discoverReels", () => {
     expect(await reelRow("r-old")).toBeNull();
   });
 
+  it("reads on until posts are too old, and keeps what it read when a later page fails", async () => {
+    const photo = (id: string, ago: number) => reel(id, { media_product_type: "FEED", media_type: "IMAGE", timestamp: iso(ago) });
+    const pages: Record<string, unknown> = {
+      "": { data: [photo("p-1", HOUR)], paging: { next: "x", cursors: { after: "two" } } },
+      two: { data: [reel("r-2"), photo("p-2", 8 * DAY)], paging: { next: "x", cursors: { after: "three" } } },
+    };
+    const after = (input: unknown) => new URL(String(input)).searchParams.get("after") ?? "";
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => Response.json(pages[after(input)]));
+    expect((await discoverReels(withKey().e, "tok", Date.now())).added).toEqual(["r-2"]);
+    expect(spy.mock.calls.map(([u]) => after(u))).toEqual(["", "two"]);
+
+    pages[""] = { data: [reel("r-1")], paging: { next: "x", cursors: { after: "two" } } };
+    spy.mockImplementation(async (input) => (after(input) ? Response.json({ error: { code: 190 } }, { status: 400 }) : Response.json(pages[""])));
+    expect(await discoverReels(withKey().e, "tok", Date.now())).toMatchObject({ added: ["r-1"], failed: true });
+  });
+
   it("queues a known Reel that was never analysed, keeping your script", async () => {
     await env.DB.prepare(
       "INSERT INTO reels (media_id, keywords, dm_template, script, script_source, created_at) VALUES ('r-known', '[]', 'x', 'mine', 'manual', ?)",

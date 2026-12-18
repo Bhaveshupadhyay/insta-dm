@@ -27,7 +27,7 @@
  * configuration) never expires. It stops working if they remove the app from their
  * portfolio; then they connect again.
  */
-import { audit, deleteAccountData, isOwnAccount } from "./accounts";
+import { audit, deleteAccountData, isOwnAccount, ownSettings } from "./accounts";
 import { notify } from "./alerts";
 import { importReels } from "./discover";
 import { PAUSED_KEY } from "./instagram";
@@ -399,12 +399,15 @@ async function accountPage(request: Request, env: Env): Promise<Response> {
 async function disconnect(request: Request, env: Env, url: URL): Promise<Response> {
   if (!sameOrigin(request, url)) return new Response("forbidden", { status: 403 });
   const account = await sessionAccount(request, env);
-  if (account) await forgetConnection(env, account);
-  return redirect("/connect?disconnected=1", [clearCookie(SESSION_COOKIE)]);
+  const removed = account ? await forgetConnection(env, account) : [];
+  return redirect(`/connect?disconnected=${hasOwn(env, removed) ? "own" : "1"}`, [clearCookie(SESSION_COOKIE)]);
 }
 
+const hasOwn = (env: Env, accounts: AccountRow[]) => accounts.some((a) => isOwnAccount(env, a.ig_user_id));
+const OWN_DATA_KEPT = "This server's own account keeps its Reels and comments, and goes on answering with the server's token.";
+
 /** Disconnects every account of the connection and deletes its data, so no copy of its tokens stays behind. */
-async function forgetConnection(env: Env, account: AccountRow): Promise<void> {
+async function forgetConnection(env: Env, account: AccountRow): Promise<AccountRow[]> {
   const accounts = await connectionAccounts(env, account);
   // Best effort: stop the webhooks before the tokens are forgotten.
   await Promise.all(
@@ -412,13 +415,14 @@ async function forgetConnection(env: Env, account: AccountRow): Promise<void> {
   );
   await removeAccounts(env, accounts);
   log("info", "onboarding.disconnected", { ig_user_ids: accounts.map((a) => a.ig_user_id) });
+  return accounts;
 }
 
 /** Meta's callbacks: userId is an app_user_id or, in case Meta sends it, an Instagram account ID. */
-async function deleteAccounts(env: Env, userId: string): Promise<number> {
+async function deleteAccounts(env: Env, userId: string): Promise<AccountRow[]> {
   const { results } = await env.DB.prepare("SELECT * FROM accounts WHERE ig_user_id = ? OR app_user_id = ?").bind(userId, userId).all<AccountRow>();
   await removeAccounts(env, results);
-  return results.length;
+  return results;
 }
 
 /** The accounts, their tokens, Reels, comments and settings, all or nothing. */
@@ -426,14 +430,16 @@ async function removeAccounts(env: Env, accounts: AccountRow[]): Promise<void> {
   if (!accounts.length) return;
   // The server's own account goes on answering comments without its accounts row,
   // which held its pause: keep it paused with the kill switch.
-  const own = accounts.find((a) => isOwnAccount(env, a.ig_user_id));
-  if (own?.paused_at && !(await env.TOKENS.get(PAUSED_KEY))) {
+  // Read again: it may have been paused since `accounts` was read.
+  const own = hasOwn(env, accounts);
+  if (own && (await ownSettings(env)).paused && !(await env.TOKENS.get(PAUSED_KEY))) {
     await env.TOKENS.put(PAUSED_KEY, JSON.stringify({ reason: "disconnected_while_paused", at: Date.now() }));
   }
   await env.DB.batch([
-    ...accounts.flatMap((a) => deleteAccountData(env, a.ig_user_id)),
-    ...(own ? [audit(env, own.ig_user_id, "creator", "disconnected")] : []),
+    // The accounts rows first: an import that holds one's lock ends before its Reels are deleted (addReel).
     ...accounts.map((a) => env.DB.prepare("DELETE FROM accounts WHERE ig_user_id = ?").bind(a.ig_user_id)),
+    ...accounts.flatMap((a) => deleteAccountData(env, a.ig_user_id)),
+    ...(own ? [audit(env, env.IG_USER_ID, "creator", "disconnected")] : []),
   ]);
 }
 
@@ -451,9 +457,9 @@ async function metaCallback(request: Request, env: Env, url: URL, kind: "deautho
   // user_id is the app-scoped ID Meta knows the connection by; we match it against /me's id from the
   // token (app_user_id) and, in case Meta sends it, an Instagram account ID.
   const deleted = await deleteAccounts(env, userId);
-  log("info", `onboarding.${kind}`, { user_id: userId, deleted });
+  log("info", `onboarding.${kind}`, { user_id: userId, deleted: deleted.length });
   // Either it was disconnected here before, or Meta sent an ID we don't store: someone has to check.
-  if (!deleted) {
+  if (!deleted.length) {
     const what = kind === "deauthorize" ? "app removal" : "data deletion request";
     await notify(
       env,
@@ -464,7 +470,7 @@ async function metaCallback(request: Request, env: Env, url: URL, kind: "deautho
   }
   if (kind === "deauthorize") return Response.json({ success: true });
   const code = randomToken().slice(0, 16);
-  return Response.json({ url: `${url.origin}/connect/deletion?id=${code}`, confirmation_code: code });
+  return Response.json({ url: `${url.origin}/connect/deletion?id=${code}${hasOwn(env, deleted) ? "&own=1" : ""}`, confirmation_code: code });
 }
 
 /** Meta's signed_request: base64url(HMAC-SHA256(payload)) + "." + base64url(JSON). */
@@ -518,8 +524,9 @@ const signSession = async (env: Env, body: string) => toBase64Url(await hmac(env
 async function connectPage(request: Request, env: Env, url: URL): Promise<Response> {
   if (!loginConfigured(env)) return page("Not set up", notSetUp(), 503);
   const signedIn = (await readSession(request, env)) !== null;
-  const notice = url.searchParams.get("disconnected")
-    ? `<p class="notice">Your Instagram account is disconnected. Its access token and data are deleted.</p>`
+  const disconnected = url.searchParams.get("disconnected");
+  const notice = disconnected
+    ? `<p class="notice">Your Instagram account is disconnected. Its access token and ${disconnected === "own" ? `settings are deleted. ${OWN_DATA_KEPT}` : "data are deleted."}</p>`
     : "";
   return page(
     "Connect your Instagram account",
@@ -587,7 +594,7 @@ function deletionStatusPage(url: URL): Response {
   return page(
     "Data deletion",
     `<h1>Data deletion</h1>
-    <p>${id ? `Request <code>${esc(id)}</code>: ` : ""}we received your request. The Instagram account, its access token, Reels, comments and settings are deleted from Makable DM right away, or within 30 days if we have to find the account by hand.</p>
+    <p>${id ? `Request <code>${esc(id)}</code>: ` : ""}we received your request. The Instagram account, its access token, Reels, comments and settings are deleted from Makable DM right away, or within 30 days if we have to find the account by hand.${url.searchParams.get("own") ? ` ${OWN_DATA_KEPT}` : ""}</p>
     <p>For anything else, see our <a href="${DELETION_INFO_URL}">data deletion page</a>.</p>`,
   );
 }

@@ -6,7 +6,7 @@ import { handleApp } from "../src/app-shell";
 import { handleComments } from "../src/consumer";
 import { reconcile, sweep } from "../src/cron";
 import { ANALYSES_PER_DAY, dmText, ROUTES } from "../src/dashboard";
-import { discoverForConnectedAccounts } from "../src/discover";
+import { discoverForConnectedAccounts, importReels } from "../src/discover";
 import { buildGemmaRequest, validateReply } from "../src/generate";
 import worker from "../src/index";
 import { PAUSED_KEY } from "../src/instagram";
@@ -115,7 +115,7 @@ describe("access", () => {
     const id = path.startsWith("/admin") ? B : "reel-b";
     const body = method === "GET" ? undefined : (bodies[`${method} ${path}`] ?? {});
     const res = await call(method, `/api${path.replace(":id", id)}`, { as: A, body }, gemEnv());
-    if (path.includes(":id") || path.startsWith("/admin") || path === "/switch") expect(res.status).toBe(404);
+    if (/:id|^\/admin|^\/switch$/.test(path)) expect(res.status).toBe(404);
     const text = await res.text();
     for (const secret of ["reel-b", "user.2", "secret.fan", B]) expect(text).not.toContain(secret);
     expect(res.headers.get("set-cookie")).toBeNull();
@@ -171,6 +171,13 @@ describe("account", () => {
     expect(await pausedBy()).toBe("operator");
     await ok("POST", `/api/admin/accounts/${A}/resume`, { as: OWN });
     expect(await pausedBy()).toBeNull();
+  });
+
+  it("counts DMs by when they were sent, not by later changes to the comment", async () => {
+    const now = Date.now();
+    await addComment("old", "own-reel", { dm_status: "sent", dm_sent_at: now - 25 * 3600_000, updated_at: now });
+    await addComment("new", "own-reel", { dm_status: "sent", dm_sent_at: now - 3600_000 * 2 });
+    expect((await ok<ApiAdmin>("GET", "/api/admin", { as: OWN })).stats.dms_sent).toBe(1);
   });
 
   it("gives the operator every account, and the kill switch", async () => {
@@ -230,6 +237,19 @@ describe("a Reel", () => {
     expect(d.reel.status).toBe("queued");
   });
 
+  it("counts a pasted script's analysis toward the daily limit, and other script edits not", async () => {
+    const key = `analyses:${A}:${new Date().toISOString().slice(0, 10)}`;
+    await env.TOKENS.put(key, String(ANALYSES_PER_DAY));
+    await ok("PATCH", "/api/reels/reel-a", { as: A, body: { script: "An edit" } }, gemEnv());
+    await env.DB.prepare("UPDATE reels SET analysis_status = 'failed' WHERE media_id = 'reel-a'").run();
+    expect((await call("PATCH", "/api/reels/reel-a", { as: A, body: { script: "What I say" } }, gemEnv())).status).toBe(429);
+    expect(await reel("reel-a")).toMatchObject({ script: "An edit", analysis_status: "failed" });
+    await env.TOKENS.put(key, "1");
+    await ok("PATCH", "/api/reels/reel-a", { as: A, body: { script: "What I say" } }, gemEnv());
+    expect(await env.TOKENS.get(key)).toBe("2");
+    await env.TOKENS.delete(key);
+  });
+
   it("analyses on request, once at a time and up to a daily limit", async () => {
     expect((await call("POST", "/api/reels/reel-a/analyze", { as: A }, gemEnv())).status).toBe(202);
     expect((await call("POST", "/api/reels/reel-a/analyze", { as: A }, gemEnv())).status).toBe(409);
@@ -267,6 +287,22 @@ describe("connected creators' Reels", () => {
     expect(spy).toHaveBeenCalledTimes(1); // not for the server's own account
     expect(String(spy.mock.calls[0][0])).toContain(`graph.facebook.com/v27.0/${A}/media`);
     expect((spy.mock.calls[0][1]!.headers as Record<string, string>).authorization).toBe(`Bearer token-${A}`);
+  });
+
+  it("says so when Instagram can't be read, instead of finding nothing", async () => {
+    stubFetch(() => Response.json({ error: { code: 190, message: "expired" } }, { status: 400 }));
+    expect((await call("POST", "/api/reels/import", { as: A })).status).toBe(502);
+    stubFetch(() => Response.json({ data: [] }));
+    expect(await ok("POST", "/api/reels/import", { as: A })).toEqual({ added: 0 });
+  });
+
+  it("aren't added once the creator has disconnected, even by an import that had started", async () => {
+    stubFetch(async () => {
+      await env.DB.prepare("DELETE FROM accounts WHERE ig_user_id = ?").bind(A).run();
+      return Response.json({ data: [media] });
+    });
+    expect(await importReels(gemEnv(), A, Date.now())).toEqual({ added: [], queued: [] });
+    expect(await reel("new-reel")).toBeNull();
   });
 
   it("are analysed with their own token, and never through the fallbacks", async () => {
@@ -322,7 +358,8 @@ describe("connected creators' Reels", () => {
   it("the server's own Reels survive a disconnect, and a pause does too", async () => {
     stubFetch(() => Response.json({ success: true }));
     await ok("POST", "/api/pause", { as: OWN });
-    await call("POST", "/account/disconnect", { as: OWN });
+    const res = await call("POST", "/account/disconnect", { as: OWN });
+    expect(await (await call("GET", res.headers.get("location")!, {}, env)).text()).toContain("keeps its Reels and comments");
     expect(await getAccount(env, OWN)).toBeNull();
     expect(await reel("own-reel")).not.toBeNull();
     expect(await env.TOKENS.get(PAUSED_KEY)).toContain("disconnected_while_paused");
@@ -350,9 +387,18 @@ describe("what the creator set, in the pipeline", () => {
     expect((await commentRow("c1"))!.dm_status).toBe("dry_run");
   });
 
-  it("skips public replies while paused", async () => {
+  it("holds DMs without retries also when the kill switch is on", async () => {
+    stubFetch();
+    await ok("POST", "/api/pause", { as: OWN });
+    await env.TOKENS.put(PAUSED_KEY, "auth:190");
+    expect((await consume(comment())).retryMessages).toHaveLength(0);
+    expect((await commentRow("c1"))!.last_error).toBe("paused_by_creator");
+  });
+
+  it.each([null, "auth:190"])("skips public replies while paused (kill switch: %s)", async (killSwitch) => {
     await addComment("c1", "own-reel", { dm_status: "skipped", label: "other", reply_status: "queued" });
     await ok("POST", "/api/pause", { as: OWN });
+    if (killSwitch) await env.TOKENS.put(PAUSED_KEY, killSwitch);
     const batch = createMessageBatch("public-replies", [{ id: "m", timestamp: new Date(), attempts: 1, body: { comment_id: "c1" } }]);
     await handleReplies(batch as Parameters<typeof handleReplies>[0], gemEnv());
     expect((await commentRow("c1"))!.reply_status).toBe("skipped");
@@ -372,6 +418,7 @@ describe("what the creator set, in the pipeline", () => {
     expect(prompt(voice)).toContain("Reply: I know");
     expect(prompt(voice)).toContain("Always reply in English");
     expect(prompt(voice)).not.toContain("You are a man");
+    expect(prompt({ ...voice, examples: [] })).not.toContain("Reply: ");
     expect(prompt()).toContain("You are a man");
     expect(validateReply("Main bataunga yaar", [], "other", voice)).toEqual({ ok: false, reason: "off_voice" });
     expect(validateReply("Main bataungi yaar", [], "other", voice)).toEqual({ ok: true });

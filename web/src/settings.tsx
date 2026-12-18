@@ -4,26 +4,27 @@ import { api, useAction, useDraft } from "./api";
 import { date, Field, Outcome, SaveBar } from "./ui";
 import { blankExamplesRemoved, VoiceForm } from "./voice-form";
 
-export function SettingsPage({ me, reload }: { me: ApiMe; reload: () => Promise<void> }) {
+export function SettingsPage({ me, refresh }: { me: ApiMe; refresh: () => Promise<void> }) {
   return (
     <div className="narrow">
       <h1>Settings</h1>
-      <VoiceCard me={me} reload={reload} />
-      <LimitCard me={me} reload={reload} />
-      <PauseCard me={me} reload={reload} />
+      <VoiceCard me={me} refresh={refresh} />
+      <LimitCard me={me} refresh={refresh} />
+      <PauseCard me={me} refresh={refresh} />
       <DisconnectCard me={me} />
     </div>
   );
 }
 
-type Props = { me: ApiMe; reload: () => Promise<void> };
+type Props = { me: ApiMe; refresh: () => Promise<void> };
 
-function VoiceCard({ me, reload }: Props) {
+function VoiceCard({ me, refresh }: Props) {
   const form = useDraft(me.settings.voice ?? me.settings.voice_default);
   const save = useAction(async () => {
-    await api("PUT", "/settings", { voice: blankExamplesRemoved(form.value) });
-    await reload();
-    form.reset();
+    const sent = form.value;
+    await api("PUT", "/settings", { voice: blankExamplesRemoved(sent) });
+    await refresh();
+    form.saved(sent);
   });
   return (
     <section className="card">
@@ -34,15 +35,16 @@ function VoiceCard({ me, reload }: Props) {
   );
 }
 
-function LimitCard({ me, reload }: Props) {
+function LimitCard({ me, refresh }: Props) {
   const s = me.settings;
   const form = useDraft({ limit: String(s.dm_per_hour) });
   const save = useAction(async () => {
-    const n = Number(form.value.limit);
-    if (!form.value.limit.trim() || !Number.isInteger(n)) throw new Error("Please enter a whole number.");
+    const sent = form.value;
+    const n = Number(sent.limit);
+    if (!sent.limit.trim() || !Number.isInteger(n)) throw new Error("Please enter a whole number.");
     await api("PUT", "/settings", { dm_per_hour: n });
-    await reload();
-    form.reset();
+    await refresh();
+    form.saved(sent);
   });
   return (
     <section className="card">
@@ -55,11 +57,11 @@ function LimitCard({ me, reload }: Props) {
   );
 }
 
-function PauseCard({ me, reload }: Props) {
+function PauseCard({ me, refresh }: Props) {
   const by = me.settings.paused_by;
   const act = useAction(async () => {
     await api("POST", by ? "/resume" : "/pause");
-    await reload();
+    await refresh();
   });
   return (
     <section className="card">
