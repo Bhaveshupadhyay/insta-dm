@@ -174,6 +174,7 @@ class Run {
       if (res.final) {
         errors.push(FINAL);
         this.settled = errors.join("; ");
+        await this.write("analysis_error = ?", this.settled); // now, in case this worker dies
       }
     }
     const why = errors.join("; ");
@@ -449,7 +450,7 @@ export async function requeueStaleAnalyses(env: Env, now: number): Promise<numbe
   // A run that keeps killing its worker stops at the same number of tries.
   const { results: lost } = await env.DB.prepare(
     `UPDATE reels SET analysis_status = CASE WHEN analysis_attempts >= ? THEN 'failed' ELSE 'queued' END,
-       analysis_error = 'worker_lost', analysis_claim = NULL, analysis_next_at = ?, analysis_updated_at = ?
+       analysis_error = CASE WHEN analysis_error LIKE '%${FINAL}%' THEN analysis_error || '; worker_lost' ELSE 'worker_lost' END, analysis_claim = NULL, analysis_next_at = ?, analysis_updated_at = ?
      WHERE analysis_status IN ('fetching', 'analyzing') AND analysis_updated_at < ?
      RETURNING media_id, permalink, analysis_status, analysis_attempts`,
   )

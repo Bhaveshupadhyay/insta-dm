@@ -436,6 +436,29 @@ describe("analyzeReel, fallbacks for Reels without a media_url", () => {
     expect(outside).toHaveLength(4);
   });
 
+  it.each(["while reading the caption", "on a later try"])("doesn't ask Supadata again when the worker dies %s", async (when) => {
+    await addQueued();
+    const world: World = { media: NO_VIDEO, downloader: gone, supadata: mute, gemini: busy };
+    const { outside } = fakeWorld(world);
+    if (when === "on a later try") {
+      await analyzeReel(on(), "r-1");
+    } else {
+      // The worker stops for good here: nothing after this reaches the database.
+      let died = () => {};
+      const dead = new Promise<void>((resolve) => (died = resolve));
+      world.gemini = () => (died(), new Response(new ReadableStream()));
+      void analyzeReel(on(), "r-1");
+      await dead;
+    }
+    await set("analysis_status = 'analyzing', analysis_claim = 'dead', analysis_updated_at = 1");
+    await requeueStaleAnalyses(on(), Date.now());
+    expect((await row()).analysis_error).toMatch(/^no_media_url; .*worker_lost$/);
+    world.gemini = undefined;
+    await analyzeReel(on(), "r-1");
+    expect((await row()).analysis_status).toBe("needs_input");
+    expect(outside).toHaveLength(2);
+  });
+
   it("asks for input when both fail", async () => {
     await addQueued();
     fakeWorld({ media: NO_VIDEO, downloader: gone, supadata: mute });
@@ -512,8 +535,8 @@ describe("requeueStaleAnalyses", () => {
     await requeueStaleAnalyses(gem(), Date.now());
     await requeueStaleAnalyses(gem(), Date.now());
     expect(alerts(errors, "analyze.failed")).toHaveLength(1);
+    expect((await row()).analysis_error).toBe("worker_lost");
   });
-
 
   it("requeues a run whose worker died and a lost message, and leaves live ones alone", async () => {
     await addQueued();

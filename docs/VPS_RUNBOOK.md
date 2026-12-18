@@ -112,7 +112,16 @@ Caddy drops connections from outside Cloudflare, but any Cloudflare customer cou
    rm certs/client-ca.key certs/client.key certs/client.csr certs/client.ext certs/client.pem certs/client-ca.srl
    ```
 
-Both certificates expire after 5 years: put the date in your calendar and repeat these steps before it, or the site stops answering.
+Both certificates expire after 5 years, and then the site stops answering. Have Cloudflare warn you 30 and 14 days before: Notifications → Add → *Hostname-level Authenticated Origin Pulls Certificate Expiration Alert*.
+
+**Renewing**, without downtime: Caddy trusts both CAs until Cloudflare has switched every hostname.
+
+1. In `deploy/certs`, keep the old CA with `cp client-ca.pem client-ca-old.pem`, then run the commands of step 1 above again.
+2. In `deploy/Caddyfile`, trust both: `trust_pool file /certs/client-ca.pem /certs/client-ca-old.pem`. Then `docker compose up -d --force-recreate caddy`.
+3. Cloudflare: upload the new `client.pem` and `client.key` as in step 2 above, and associate **every hostname the old certificate has**: `ig.makable.tech`, and `insta.makable.tech` if it has moved (section 7, step 5). One you leave out keeps the old certificate and stops answering at step 5.
+4. Check in Cloudflare that each hostname shows the new certificate, and that each one's `/health` answers.
+5. Remove `/certs/client-ca-old.pem` from the Caddyfile, recreate caddy and check each `/health` again. If one fails, put it back: that hostname still uses the old certificate.
+6. Delete the old certificate in Cloudflare, `client-ca-old.pem`, and the files of step 5 above.
 
 ## 5. Copy the Worker's data and token
 
