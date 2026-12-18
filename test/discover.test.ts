@@ -98,6 +98,25 @@ describe("discoverReels", () => {
     expect(await discoverReels(withKey().e, "tok", Date.now())).toEqual({ added: ["r-last"], queued: ["r-last"] });
   });
 
+  it("reads to the start of the window however small the pages are, past an empty one", async () => {
+    const photos = Array.from({ length: 30 }, (_, i) => [reel(`p-${i}`, { media_product_type: "FEED", media_type: "IMAGE" })]);
+    const pages = [...photos, [], [reel("r-last")], [reel("r-old", { timestamp: iso(8 * DAY) })], [reel("r-older", { timestamp: iso(9 * DAY) })]];
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const page = Number(new URL(String(input)).searchParams.get("after") ?? 0);
+      return Response.json({ data: pages[page], paging: { next: "x", cursors: { after: String(page + 1) } } });
+    });
+    expect((await discoverReels(withKey().e, "tok", Date.now())).added).toEqual(["r-last"]);
+    expect(spy).toHaveBeenCalledTimes(33);
+  });
+
+  it("stops when Instagram gives a cursor it gave before", async () => {
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({ data: [reel("r-1")], paging: { next: "x", cursors: { after: "same" } } }),
+    );
+    await discoverReels(withKey().e, "tok", Date.now());
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
   it("queues a known Reel that was never analysed, keeping your script", async () => {
     await env.DB.prepare(
       "INSERT INTO reels (media_id, keywords, dm_template, script, script_source, created_at) VALUES ('r-known', '[]', 'x', 'mine', 'manual', ?)",
