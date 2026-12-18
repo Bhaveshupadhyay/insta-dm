@@ -24,6 +24,10 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
     location.assign("/connect");
     return new Promise(() => {}); // leaving the page
   }
+  return answer<T>(res);
+}
+
+async function answer<T>(res: Response): Promise<T> {
   const data = (await res.json().catch(() => null)) as (T & { error?: string }) | null;
   if (!res.ok || data === null) throw new ApiError(res.status, data?.error ?? "Something went wrong. Please try again.");
   return data;
@@ -38,22 +42,31 @@ export interface Loaded<T> {
   set: (data: T) => void;
 }
 
+interface Shown<T> {
+  path: string;
+  data: T | null;
+  error: ApiError | null;
+}
+
+/** What is loaded, if it is for this path. */
+const shownFor = <T,>(s: Shown<T>, path: string): Shown<T> => (s.path === path ? s : { path, data: null, error: null });
+
 /** GET, again every 5 s while `poll` says so. An answer that arrives after a newer one, or after set(), is dropped. */
 export function useApi<T>(path: string, poll?: (data: T) => boolean): Loaded<T> {
-  const [state, setState] = useState<{ path: string; data: T | null; error: ApiError | null }>({ path, data: null, error: null });
+  const [state, setState] = useState<Shown<T>>({ path, data: null, error: null });
   const turn = useRef(0);
 
   /** The error, if it failed. */
   const load = useCallback(async (): Promise<ApiError | null> => {
     const mine = ++turn.current;
-    const show = (next: (s: typeof state) => typeof state) => void (mine === turn.current && setState(next));
+    const show = (next: (s: Shown<T>) => Shown<T>) => void (mine === turn.current && setState(next));
     try {
       const data = await api<T>("GET", path);
       show(() => ({ path, data, error: null }));
       return null;
     } catch (e) {
       // A failed refresh keeps what is on screen.
-      show((s) => ({ path, data: s.path === path ? s.data : null, error: e as ApiError }));
+      show((s) => ({ ...shownFor(s, path), error: e as ApiError }));
       return e as ApiError;
     }
   }, [path]);
@@ -71,7 +84,7 @@ export function useApi<T>(path: string, poll?: (data: T) => boolean): Loaded<T> 
   );
 
   useEffect(() => void reload(), [reload]);
-  const current = state.path === path ? state : { data: null, error: null };
+  const current = shownFor(state, path);
   usePolling(current.data !== null && Boolean(poll?.(current.data)), reload);
   return { data: current.data, error: current.error, reload, refresh, set };
 }

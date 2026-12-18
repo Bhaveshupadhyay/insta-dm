@@ -99,9 +99,12 @@ export async function handleDashboard(request: Request, env: Env): Promise<Respo
   }
 }
 
+/** Only our own pages may change something. */
+const originOk = (request: Request, url: URL) => request.method === "GET" || sameOrigin(request, url);
+
 /** The session's account, if it may use this route. */
 async function signedIn(request: Request, env: Env, url: URL, route: string): Promise<AccountRow> {
-  if (request.method !== "GET" && !sameOrigin(request, url)) throw new HttpError(403, "forbidden");
+  if (!originOk(request, url)) throw new HttpError(403, "forbidden");
   const account = loginConfigured(env) ? await sessionAccount(request, env) : null;
   if (!account) throw new HttpError(401, "Please sign in again.");
   if (route.includes(" /admin") && !isOwnAccount(env, account.ig_user_id)) throw new HttpError(404, "not found");
@@ -165,7 +168,7 @@ async function saveSettings({ request, env, account }: Ctx): Promise<Response> {
   }
   if (b.dm_per_hour !== undefined) {
     sets.push("dm_per_hour = ?");
-    values.push(numberIn(b.dm_per_hour, 0, serverDmLimit(env), "The hourly DM limit", true));
+    values.push(numberIn(b.dm_per_hour, { what: "The hourly DM limit", min: 0, max: serverDmLimit(env), whole: true }));
   }
   if (!sets.length) throw new HttpError(400, "Nothing to save.");
   await env.DB.batch([
@@ -181,17 +184,30 @@ function asText(v: unknown, what: string): string {
   return v.trim();
 }
 
-function text(v: unknown, what: string, max: number, required = false): string {
+interface TextRule {
+  what: string;
+  max: number;
+  required?: boolean;
+}
+
+function text(v: unknown, { what, max, required }: TextRule): string {
   const t = asText(v, what);
   if (required && !t) throw new HttpError(400, `${what} can't be empty.`);
   if (t.length > max) throw new HttpError(400, `${what} can be at most ${max} characters (it has ${t.length}).`);
   return t;
 }
 
-function numberIn(v: unknown, min: number, max: number, what: string, whole = false): number {
-  const ok = whole ? Number.isInteger(v) : Number.isFinite(v);
+interface NumberRule {
+  what: string;
+  min: number;
+  max: number;
+  whole?: boolean;
+}
+
+function numberIn(v: unknown, { what, min, max, whole }: NumberRule): number {
   const n = v as number;
-  if (!ok || n < min || n > max) throw new HttpError(400, `${what} must be a ${whole ? "whole " : ""}number from ${min} to ${max}.`);
+  const ok = [whole ? Number.isInteger(v) : Number.isFinite(v), n >= min, n <= max].every(Boolean);
+  if (!ok) throw new HttpError(400, `${what} must be a ${whole ? "whole " : ""}number from ${min} to ${max}.`);
   return n;
 }
 
@@ -200,7 +216,7 @@ function bool(v: unknown, what: string): boolean {
   return v;
 }
 
-function list(v: unknown, max: number, what: string): unknown[] {
+function list(v: unknown, { what, max }: { what: string; max: number }): unknown[] {
   if (!Array.isArray(v) || v.length > max) throw new HttpError(400, `You can give up to ${max} ${what}.`);
   return v;
 }
@@ -216,14 +232,17 @@ function checkVoice(v: unknown): Voice {
   return {
     language: oneOf(language, VOICE_LANGUAGES, "language"),
     forms: oneOf(forms, VOICE_FORMS, "forms"),
-    tone: text(tone, "The tone", 500, true),
-    examples: list(examples, 10, "example replies").map(checkExample),
+    tone: text(tone, { what: "The tone", max: 500, required: true }),
+    examples: list(examples, { what: "example replies", max: 10 }).map(checkExample),
   };
 }
 
 function checkExample(e: unknown): Voice["examples"][number] {
   const { comment, reply } = (e ?? {}) as Record<string, unknown>;
-  return { comment: text(comment, "An example comment", 200, true), reply: text(reply, "An example reply", 120, true) };
+  return {
+    comment: text(comment, { what: "An example comment", max: 200, required: true }),
+    reply: text(reply, { what: "An example reply", max: 120, required: true }),
+  };
 }
 
 /** A creator can't lift a pause the operator put on their account. */
@@ -369,11 +388,11 @@ async function importNow(c: Ctx): Promise<Response> {
 /** What PATCH /reels/:id may change: field → columns. */
 const REEL_FIELDS: Record<string, (v: unknown) => Record<string, unknown>> = {
   automation_on: (v) => ({ enabled: bool(v, "automation_on") ? 1 : 0 }),
-  reply_rate: (v) => ({ public_reply_rate: numberIn(v, 0, 1, "reply_rate") }),
+  reply_rate: (v) => ({ public_reply_rate: numberIn(v, { what: "reply_rate", min: 0, max: 1 }) }),
   max_thread_replies: (v) => ({ max_thread_replies: parseMaxThreadReplies(v) }),
-  faq: (v) => ({ faq: text(v, "The FAQ", 3000) || null }),
+  faq: (v) => ({ faq: text(v, { what: "The FAQ", max: 3000 }) || null }),
   // "manual" is never overwritten by an analysis.
-  script: (v) => ({ script: text(v, "The script", MAX_SCRIPT_CHARS, true), script_source: "manual" }),
+  script: (v) => ({ script: text(v, { what: "The script", max: MAX_SCRIPT_CHARS, required: true }), script_source: "manual" }),
 };
 
 async function patchReel(c: Ctx): Promise<Response> {
@@ -401,16 +420,16 @@ async function patchReel(c: Ctx): Promise<Response> {
 /** The checked call to action. `dm` is the text to send. */
 function checkCta(b: Record<string, unknown>) {
   const enabled = bool(b.enabled, "enabled");
-  const phrases = list(b.example_phrases ?? [], 20, "example comments").map((p) => text(p, "An example comment", 60, true));
-  const message = text(b.dm_message, "The message", MAX_DM_CHARS, enabled);
-  const link = text(b.dm_link, "The link", 500);
+  const phrases = list(b.example_phrases ?? [], { what: "example comments", max: 20 }).map((p) => text(p, { what: "An example comment", max: 60, required: true }));
+  const message = text(b.dm_message, { what: "The message", max: MAX_DM_CHARS, required: enabled });
+  const link = text(b.dm_link, { what: "The link", max: 500 });
   if (link && !isWebLink(link)) throw new HttpError(400, "The link must be a full address, like https://example.com/course.");
   const dm = dmText(message, link);
   if (dm.length > MAX_DM_CHARS) throw new HttpError(400, `The message and link together can be at most ${MAX_DM_CHARS} characters (they have ${dm.length}).`);
   return {
     enabled,
-    offer: text(b.offer, "The offer", 200),
-    intent: text(b.intent, "Who should get it", 300),
+    offer: text(b.offer, { what: "The offer", max: 200 }),
+    intent: text(b.intent, { what: "Who should get it", max: 300 }),
     phrases: JSON.stringify([...new Set(phrases)]),
     message,
     link,

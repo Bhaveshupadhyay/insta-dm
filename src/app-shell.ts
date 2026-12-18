@@ -19,11 +19,15 @@ export async function handleApp(request: Request, env: Env): Promise<Response> {
   const isFile = url.pathname.startsWith("/app/assets/");
   const res = await env.ASSETS?.fetch(new Request(new URL(isFile ? url.pathname : "/app/", url)));
   if (!res?.ok) return missing(isFile);
+  return new Response(request.method === "HEAD" ? null : res.body, { status: 200, headers: headersFor(res, isFile) });
+}
+
+function headersFor(res: Response, isFile: boolean): Headers {
   const headers = new Headers(res.headers);
   for (const [k, v] of Object.entries(HEADERS)) headers.set(k, v);
   // File names carry a hash of their content; index.html points to the current ones.
   headers.set("cache-control", isFile ? "public, max-age=31536000, immutable" : "no-cache");
-  return new Response(request.method === "HEAD" ? null : res.body, { status: 200, headers });
+  return headers;
 }
 
 const missing = (isFile: boolean) =>

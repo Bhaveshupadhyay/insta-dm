@@ -103,6 +103,9 @@ function Upload({ detail, change }: Part) {
 
 const NEW_CTA: ApiCta = { source: "manual", offer: "", intent: "", example_phrases: [], dm_message: "", dm_link: "", enabled: false };
 
+/** Until the creator has saved one, writing a message turns the DM on; they can still switch it off. */
+const neverSaved = (cta: ApiCta | null) => !cta || cta.source === "detected";
+
 type CtaForm = ApiCta & { phrases: string };
 
 function CtaCard({ detail, change, me }: Part & { me: ApiMe }) {
@@ -116,9 +119,8 @@ function CtaCard({ detail, change, me }: Part & { me: ApiMe }) {
     form.saved(v);
   });
   const message = (dm_message: string) => {
-    // Until the creator has saved one, writing a message turns the DM on; they can still switch it off.
-    const turnOn = saved.source === "detected" || !detail.cta ? !v.dm_message : false;
-    form.edit(turnOn ? { dm_message, enabled: true } : { dm_message });
+    const first = neverSaved(detail.cta) && !v.dm_message;
+    form.edit(first ? { dm_message, enabled: true } : { dm_message });
   };
   return (
     <section className="card">
@@ -260,12 +262,7 @@ function RepliesCard({ detail, change }: Part) {
             {(p) => <input {...p} type="range" min={5} max={100} step={5} value={v.rate} onChange={(e) => form.edit({ rate: Number(e.target.value) })} />}
           </Field>
           <Field label="Most replies in one thread">
-            {(p) => (
-              <select {...p} value={v.limit ?? ""} onChange={(e) => form.edit({ limit: e.target.value ? Number(e.target.value) : null })}>
-                <option value="">Default</option>
-                {[1, 2, 3, 4, 5].concat(v.limit && v.limit > 5 ? [v.limit] : []).map((n) => <option key={n} value={n}>{n}</option>)}
-              </select>
-            )}
+            {(p) => <LimitSelect ids={p} limit={v.limit} pick={(limit) => form.edit({ limit })} />}
           </Field>
           <Field label="Facts for answering questions" hint="Prices, dates, how to join. Replies never guess: without a fact here or in the script, they invite the person to DM you.">
             {(p) => <textarea {...p} rows={4} maxLength={3000} value={v.faq} onChange={(e) => form.edit({ faq: e.target.value })} />}
@@ -274,6 +271,17 @@ function RepliesCard({ detail, change }: Part) {
       )}
       <SaveBar action={save} dirty={form.dirty} onSave={save.run} />
     </section>
+  );
+}
+
+/** null: the server's default. The admin API can set more than 5. */
+function LimitSelect({ ids, limit, pick }: { ids: { id: string }; limit: number | null; pick: (n: number | null) => void }) {
+  const options = [...new Set([1, 2, 3, 4, 5, limit ?? 1])];
+  return (
+    <select {...ids} value={limit ?? ""} onChange={(e) => pick(Number(e.target.value) || null)}>
+      <option value="">Default</option>
+      {options.map((n) => <option key={n} value={n}>{n}</option>)}
+    </select>
   );
 }
 
@@ -332,11 +340,15 @@ function Comment({ comment: c }: { comment: ApiComment }) {
       <div className="comment-head">
         <strong>{c.username ? `@${c.username}` : "Someone"}</strong>
         <span className="muted">{dateTime(c.at)}</span>
-        {c.label && <span className="chip off">{LABELS[c.label] ?? c.label}{c.confidence !== null && ` · ${Math.round(c.confidence * 100)}%`}</span>}
+        {c.label && <LabelChip label={c.label} confidence={c.confidence} />}
       </div>
       <p>{c.text || <em className="muted">GIF or sticker</em>}</p>
       <span className="muted">{outcomes(c).join(" · ")}</span>
       {c.reply_text && <p className="reply">{c.reply_text}</p>}
     </li>
   );
+}
+
+function LabelChip({ label, confidence }: { label: string; confidence: number | null }) {
+  return <span className="chip off">{LABELS[label] ?? label}{confidence !== null && ` · ${Math.round(confidence * 100)}%`}</span>;
 }
