@@ -40,8 +40,7 @@ export async function runCron(cron: string, env: Env, now = Date.now()) {
   switch (cron) {
     case CRON_RECONCILE:
       await reconcile(env, now);
-      await requeueStaleAnalyses(env, now);
-      return discover(env, now);
+      return reels(env, now);
     case CRON_SWEEP:
       return sweep(env, now);
     case CRON_DAILY:
@@ -126,9 +125,14 @@ export async function reconcile(env: Env, now: number) {
   return { expired: expired.meta.changes, unstuck: unstuck.meta.changes, requeued };
 }
 
-/** Every 15 min: new Reels. The webhook drops comments on a Reel until it is known. */
-async function discover(env: Env, now: number) {
+/** Every 15 min, unless paused: stuck analyses, then new Reels (the webhook drops comments on unknown ones). */
+async function reels(env: Env, now: number) {
   if (await env.TOKENS.get(PAUSED_KEY)) return;
+  try {
+    await requeueStaleAnalyses(env, now);
+  } catch (err) {
+    log("error", "analyze.requeue_failed", { error: String(err) });
+  }
   const token = (await getTokenRecord(env))?.access_token;
   if (token) await discoverSafely(env, token, now);
 }

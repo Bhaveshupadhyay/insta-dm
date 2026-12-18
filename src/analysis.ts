@@ -160,15 +160,19 @@ const clean = (v: unknown, max = 600) => (typeof v === "string" ? v.trim().slice
 const list = (v: unknown, max: number) =>
   Array.isArray(v) ? [...new Set(v.map((x) => clean(x, 100)).filter(Boolean))].slice(0, max) : [];
 
-/** Gemini's JSON as a ReelAnalysis, or null when it isn't one. */
-export function parseAnalysis(text: string, basis: AnalysisBasis): ReelAnalysis | null {
-  let raw: Record<string, unknown>;
+function parseObject(text: string): Record<string, unknown> | null {
   try {
-    raw = JSON.parse(text);
+    const v: unknown = JSON.parse(text);
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
   } catch {
     return null;
   }
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+}
+
+/** Gemini's JSON as a ReelAnalysis, or null when it isn't one. */
+export function parseAnalysis(text: string, basis: AnalysisBasis): ReelAnalysis | null {
+  const raw = parseObject(text);
+  if (!raw) return null;
   // Text can't tell what was said on camera: drop it if the model claims to know.
   const seen = basis === "video";
   const out: ReelAnalysis = {

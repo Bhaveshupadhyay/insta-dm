@@ -37,37 +37,54 @@ interface World {
   video?: () => Response;
 }
 
-/** Fake Instagram, its CDN and Gemini. */
+interface Asked {
+  contents: Array<{ parts: Array<Record<string, any>> }>;
+  generationConfig: Record<string, unknown>;
+}
+
+/** Fake Instagram, its CDN and Gemini: the first route whose pattern matches answers. */
 function fakeWorld(w: World = {}) {
   const deleted: string[] = [];
-  const asked: Array<{ contents: Array<{ parts: Array<Record<string, any>> }>; generationConfig: Record<string, unknown> }> = [];
+  const asked: Asked[] = [];
   const uploads: Array<{ command: string; offset: string | null; size: number }> = [];
   let files = 0;
+
+  const instagram = () =>
+    w.media instanceof Response
+      ? w.media.clone()
+      : Response.json({ id: "r-1", caption: "Notion tips", media_url: "https://cdn.example/r-1.mp4", permalink: "https://ig/r-1", ...w.media });
+  const video = () => w.video?.() ?? new Response(new Uint8Array(1000), { headers: { "content-type": "video/mp4" } });
+  const upload = (_: string, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    const command = headers.get("x-goog-upload-command")!;
+    uploads.push({ command, offset: headers.get("x-goog-upload-offset"), size: (init?.body as Uint8Array | undefined)?.byteLength ?? 0 });
+    if (!command.includes("finalize")) return new Response("");
+    const name = `files/f${++files}`;
+    return Response.json({ file: { name, uri: `https://gem/${name}` } });
+  };
+  const file = (url: string, init?: RequestInit) => {
+    if (init?.method !== "DELETE") return w.fileState?.() ?? Response.json({ state: "ACTIVE" });
+    deleted.push(url.split("/v1beta/")[1]);
+    return new Response("{}");
+  };
+  const generate = (_: string, init?: RequestInit) => {
+    asked.push(JSON.parse(String(init!.body)));
+    if (typeof w.gemini === "function") return (w.gemini as () => Response)();
+    return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify(w.gemini ?? COURSE) }] } }] });
+  };
+  const routes: Array<[RegExp, (url: string, init?: RequestInit) => Response]> = [
+    [/graph\.instagram\.com.*\/r-1\?fields=/, instagram],
+    [/^https:\/\/cdn\.example\//, video],
+    [/\/upload\/v1beta\/files$/, () => new Response("{}", { headers: { "x-goog-upload-url": "https://upload.example/s" } })],
+    [/^https:\/\/upload\.example\/s$/, upload],
+    [/\/v1beta\/files\/\w+$/, file],
+    [/:generateContent/, generate],
+  ];
   const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = String(input);
-    const headers = new Headers(init?.headers);
-    if (url.includes("graph.instagram.com") && url.includes("/r-1?fields="))
-      return w.media instanceof Response
-        ? w.media.clone()
-        : Response.json({ id: "r-1", caption: "Notion tips", media_url: "https://cdn.example/r-1.mp4", permalink: "https://ig/r-1", ...w.media });
-    if (url.startsWith("https://cdn.example/")) return w.video?.() ?? new Response(new Uint8Array(1000), { headers: { "content-type": "video/mp4" } });
-    if (url.endsWith("/upload/v1beta/files")) return new Response("{}", { headers: { "x-goog-upload-url": "https://upload.example/s" } });
-    if (url === "https://upload.example/s") {
-      const command = headers.get("x-goog-upload-command")!;
-      uploads.push({ command, offset: headers.get("x-goog-upload-offset"), size: (init?.body as Uint8Array | undefined)?.byteLength ?? 0 });
-      if (!command.includes("finalize")) return new Response("");
-      const name = `files/f${++files}`;
-      return Response.json({ file: { name, uri: `https://gem/${name}` } });
-    }
-    const file = url.match(/\/v1beta\/(files\/\w+)$/);
-    if (file && init?.method === "DELETE") return void deleted.push(file[1]), new Response("{}");
-    if (file) return w.fileState?.() ?? Response.json({ state: "ACTIVE" });
-    if (url.includes(":generateContent")) {
-      asked.push(JSON.parse(String(init!.body)));
-      if (typeof w.gemini === "function") return (w.gemini as () => Response)();
-      return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify(w.gemini ?? COURSE) }] } }] });
-    }
-    throw new Error(`unexpected fetch ${url}`);
+    const route = routes.find(([pattern]) => pattern.test(url));
+    if (!route) throw new Error(`unexpected fetch ${url}`);
+    return route[1](url, init);
   });
   return { spy, deleted, asked, uploads };
 }
@@ -261,7 +278,81 @@ describe("analyzeReel", () => {
   });
 });
 
+describe("analyzeReel, results that belong together", () => {
+  it("a run replaced while it was saving leaves no script and no CTA behind", async () => {
+    await addQueued();
+    fakeWorld();
+    // The Reel is queued again at the moment the old run writes its CTA.
+    let requeued: Promise<unknown> | undefined;
+    const DB = {
+      prepare(sql: string) {
+        if (sql.includes("INTO ctas")) requeued ??= queueAnalysis(gem(), "r-1", Date.now());
+        const stmt = env.DB.prepare(sql);
+        const bind = stmt.bind.bind(stmt);
+        stmt.bind = (...values: unknown[]) => {
+          const bound = bind(...values);
+          const run = bound.run.bind(bound);
+          bound.run = (async () => (await requeued, run())) as typeof bound.run;
+          return bound;
+        };
+        return stmt;
+      },
+      batch: async (statements: D1PreparedStatement[]) => (await requeued, env.DB.batch(statements)),
+    };
+    await analyzeReel({ ...gem(), DB } as unknown as Env, "r-1");
+    expect(requeued).toBeDefined();
+    expect(await row()).toMatchObject({ analysis_status: "queued", analysis: null, script: "Caption: Notion tips", script_source: "caption" });
+    expect(await cta()).toBeNull();
+  });
+
+  it("gives replies the caption of a Reel added by hand without a script", async () => {
+    await addQueued();
+    await set("script = NULL, script_source = NULL");
+    fakeWorld({ media: NO_VIDEO });
+    await analyzeReel(gem(), "r-1");
+    expect(await row()).toMatchObject({ analysis_status: "needs_input", script: "Caption: Notion tips", script_source: "caption" });
+  });
+
+  it("drops its CTA draft when the caption it came from is gone", async () => {
+    await addQueued();
+    const world: World = { media: NO_VIDEO };
+    fakeWorld(world);
+    await analyzeReel(gem(), "r-1");
+    expect(await cta()).not.toBeNull();
+    world.media = { media_url: undefined, caption: undefined };
+    await queueAnalysis(gem(), "r-1", Date.now());
+    await analyzeReel(gem(), "r-1");
+    expect((await row()).analysis).toBeNull();
+    expect(await cta()).toBeNull();
+  });
+
+  it("uses your script when the video keeps failing", async () => {
+    await addQueued("manual", "Voiceover: meri kahani");
+    fakeWorld({ video: () => new Response("", { status: 403 }) });
+    await analyzeReel(gem(), "r-1");
+    expect((await row()).analysis_status).toBe("ready");
+    expect((await analysis()).basis).toBe("script");
+  });
+
+  it("a lost queue message doesn't fail the request: the row is queued", async () => {
+    await addQueued();
+    const down = { ...gem(), ANALYZE_Q: { send: async () => Promise.reject(new Error("queue down")) } } as unknown as Env;
+    expect(await queueAnalysis(down, "r-1", Date.now())).toBe(true);
+    expect((await row()).analysis_status).toBe("queued");
+  });
+});
+
 describe("requeueStaleAnalyses", () => {
+  it("alerts once when the worker died on the last try", async () => {
+    await addQueued();
+    await set(`analysis_status = 'analyzing', analysis_updated_at = 1, analysis_attempts = ${MAX_ATTEMPTS}`);
+    const errors = vi.spyOn(console, "error");
+    await requeueStaleAnalyses(gem(), Date.now());
+    await requeueStaleAnalyses(gem(), Date.now());
+    expect(alerts(errors, "analyze.failed")).toHaveLength(1);
+  });
+
+
   it("requeues a run whose worker died and a lost message, and leaves live ones alone", async () => {
     await addQueued();
     const now = Date.now();
@@ -317,6 +408,18 @@ describe("admin: a Reel that needs input", () => {
     world.fileState = () => new Response("", { status: 403 });
     await analyzeReel(gem(), "r-1", (await row()).analysis_next_at!);
     expect(await row()).toMatchObject({ analysis_status: "needs_input", analysis_error: "file_expired", analysis_upload: null });
+  });
+
+  it("a pasted script takes over from an uploaded video that keeps failing", async () => {
+    await needsInput();
+    const { deleted } = fakeWorld({ media: NO_VIDEO, fileState: busy });
+    await call("POST", "/r-1/video", new Uint8Array(500), "video/mp4");
+    await set("analysis_status = 'failed'");
+    await call("POST", "", JSON.stringify({ media_id: "r-1", script: "Voiceover: meri kahani" }));
+    expect(deleted).toEqual(["files/f1"]);
+    await analyzeReel(gem(), "r-1");
+    expect((await row()).analysis_status).toBe("ready");
+    expect((await analysis()).basis).toBe("script");
   });
 
   it("refuses what isn't a video, is too big, empty, or for an unknown Reel", async () => {

@@ -215,6 +215,11 @@ async function reanalyze(env: Env, mediaId: string) {
   return { media_id: mediaId, analysis_status: "queued" };
 }
 
+/** Delete the video the Reel was waiting on from Gemini, once the row no longer points to it. */
+async function dropUpload(apiKey: string, before: ReelRow) {
+  if (before.analysis_upload) await deleteFile(apiKey, (JSON.parse(before.analysis_upload) as GeminiFile).name);
+}
+
 /** The creator's own video, for a Reel we can't watch. Streamed to Gemini; we keep no copy. */
 async function uploadReelVideo(env: Env, mediaId: string, request: Request) {
   const apiKey = geminiKey(env);
@@ -233,8 +238,7 @@ async function uploadReelVideo(env: Env, mediaId: string, request: Request) {
     throw new HttpError(502, "the upload failed; try again");
   }
   if (!(await queueAnalysis(env, mediaId, Date.now(), { upload: up.file }))) throw new HttpError(404, "no such Reel");
-  const replaced = before.analysis_upload ? (JSON.parse(before.analysis_upload) as GeminiFile) : null;
-  if (replaced) await deleteFile(apiKey, replaced.name);
+  await dropUpload(apiKey, before);
   log("info", "admin.video_uploaded", { media_id: mediaId });
   return { media_id: mediaId, analysis_status: "queued" };
 }
@@ -321,9 +325,11 @@ async function upsertReel(env: Env, b: Record<string, unknown>) {
     .first<ReelRow>();
   resetReelCache();
   log("info", "admin.reel_saved", { media_id: mediaId, created: !existing });
-  // The script we asked for: analyse it, so the Reel leaves needs_input (or failed).
+  // The script we asked for: analyse it instead of a video that didn't work, so
+  // the Reel leaves needs_input (or failed).
   const asked = saved!.analysis_status === "needs_input" || saved!.analysis_status === "failed";
-  if (script && asked && env.GEMINI_API_KEY && (await queueAnalysis(env, mediaId, Date.now()))) {
+  if (script && asked && env.GEMINI_API_KEY && (await queueAnalysis(env, mediaId, Date.now(), { upload: null }))) {
+    await dropUpload(env.GEMINI_API_KEY, saved!);
     Object.assign(saved!, { analysis_status: "queued", analysis_error: null });
   }
   return { created: !existing, reel: reelOut(saved!) };

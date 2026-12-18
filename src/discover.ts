@@ -61,7 +61,6 @@ export async function discoverReels(env: Env, token: string, now: number): Promi
     // Without a key the status stays empty, so a later run picks the Reel up.
     if (env.GEMINI_API_KEY && !known.get(m.id) && (await queueAnalysis(env, m.id, now, { onlyNew: true }))) out.queued.push(m.id);
   }
-  if (out.added.length) resetReelCache();
   log("info", "discover.done", { ...out });
   return out;
 }
@@ -78,6 +77,7 @@ async function addReel(env: Env, m: IgMedia, now: number): Promise<boolean> {
     .bind(m.id, titleFrom(m.caption), captionScript(m.caption), now, c.permalink, c.caption, c.thumbnail_url, c.posted_at)
     .run();
   if (!meta.changes) return false;
+  resetReelCache(); // before anything can fail: the webhook drops comments on Reels it doesn't know
   await notify(
     env,
     "discover.reel_added",

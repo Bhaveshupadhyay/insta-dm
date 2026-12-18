@@ -10,9 +10,9 @@
  * already has is analysed, and without one the creator is asked for the video
  * or the script. We never collect a video from outside Instagram's API.
  *
- * A run claims the row and writes only while it still holds the claim, so a
- * duplicate message, a requeue or a new upload can't be overwritten by an
- * older run. Retries are new messages with a delay; the reconciler requeues
+ * A run claims the row and writes only while it still holds the claim, and
+ * saves its results in one transaction, so a duplicate message, a requeue or a
+ * new upload can't be overwritten by an older run. Retries are new messages with a delay; the reconciler requeues
  * rows whose message or worker was lost.
  */
 import { notify } from "./alerts";
@@ -37,23 +37,29 @@ const REQUEUE_MAX = 50;
 
 /**
  * Put a Reel (back) in line from its first try. Returns false for an unknown
- * Reel, or with onlyNew for one that was queued before.
+ * Reel, or with onlyNew for one that was queued before. An uploaded video is
+ * kept for the next try unless upload is a new one, or null to drop it.
  */
 export async function queueAnalysis(
   env: Env,
   mediaId: string,
   now: number,
-  opts: { upload?: GeminiFile; onlyNew?: boolean } = {},
+  opts: { upload?: GeminiFile | null; onlyNew?: boolean } = {},
 ): Promise<boolean> {
   const { meta } = await env.DB.prepare(
     `UPDATE reels SET analysis_status = 'queued', analysis_error = NULL, analysis_attempts = 0, analysis_next_at = ?,
-       analysis_updated_at = ?, analysis_claim = NULL, analysis_upload = COALESCE(?, analysis_upload)
+       analysis_updated_at = ?, analysis_claim = NULL, analysis_upload = CASE WHEN ? = 1 THEN analysis_upload ELSE ? END
      WHERE media_id = ?${opts.onlyNew ? " AND analysis_status IS NULL" : ""}`,
   )
-    .bind(now, now, opts.upload ? JSON.stringify(opts.upload) : null, mediaId)
+    .bind(now, now, opts.upload === undefined ? 1 : 0, opts.upload ? JSON.stringify(opts.upload) : null, mediaId)
     .run();
   if (!meta.changes) return false;
-  await env.ANALYZE_Q.send({ media_id: mediaId }, { contentType: "json" });
+  try {
+    await env.ANALYZE_Q.send({ media_id: mediaId }, { contentType: "json" });
+  } catch (err) {
+    // The row says queued, so the reconciler sends it again.
+    log("error", "analyze.send_failed", { media_id: mediaId, error: String(err) });
+  }
   return true;
 }
 
@@ -107,7 +113,7 @@ class Run {
     }
 
     const media = await this.fetchMedia();
-    if (!media.ok) return this.retryOrFail(media);
+    if (!media.ok) return this.videoFailed(media);
     if (!media.url) return this.withoutVideo("no_media_url");
 
     const video = await openVideo(media.url);
@@ -140,7 +146,9 @@ class Run {
   }
 
   private videoFailed(f: Failure) {
-    return f.kind === "unusable" ? this.withoutVideo(f.error) : this.retryOrFail(f);
+    // Your own script says what the Reel is about: no need to wait for the video.
+    const useScript = this.reel.script_source === "manual" && !this.reel.analysis_upload;
+    return f.kind === "unusable" || useScript ? this.withoutVideo(f.error) : this.retryOrFail(f);
   }
 
   /** No video to watch: analyse the script the Reel has, else its caption while the creator is asked. */
@@ -148,16 +156,23 @@ class Run {
     const before = this.reel.analysis ? (JSON.parse(this.reel.analysis) as ReelAnalysis) : null;
     // Analysed again without a video: what we saw when there was one is better.
     if (before?.basis === "video") return this.finish("ready", before, null);
-    const { script, script_source } = this.reel;
-    const hasScript = Boolean(script?.trim()) && script_source !== null && !["caption", "caption_only"].includes(script_source);
-    const text = hasScript ? withCaption(script!, this.caption) : captionScript(this.caption);
-    const status = hasScript ? "ready" : "needs_input";
     if (!(await this.write("analysis_status = 'analyzing'"))) return;
-    if (!text) return this.finish(status, null, why);
-    const res = await this.ask({ basis: hasScript ? "script" : "caption", text });
-    if (res.ok) return this.finish(status, res.analysis, hasScript ? null : why);
+    const script = storedScript(this.reel);
+    return script ? this.fromScript(script) : this.fromCaption(why);
+  }
+
+  private async fromScript(script: string) {
+    const res = await this.ask({ basis: "script", text: withCaption(script, this.caption) });
+    return res.ok ? this.finish("ready", res.analysis, null) : this.retryOrFail(res);
+  }
+
+  private async fromCaption(why: string) {
+    const text = captionScript(this.caption);
+    if (!text) return this.finish("needs_input", null, why);
+    const res = await this.ask({ basis: "caption", text });
+    if (res.ok) return this.finish("needs_input", res.analysis, why);
     // Asking the creator doesn't depend on reading the caption.
-    if (!hasScript && (res.kind === "unusable" || this.lastTry)) return this.finish("needs_input", null, why);
+    if (res.kind === "unusable" || this.lastTry) return this.finish("needs_input", null, why);
     return this.retryOrFail(res);
   }
 
@@ -179,17 +194,7 @@ class Run {
   }
 
   private async finish(status: Extract<AnalysisStatus, "ready" | "needs_input">, analysis: ReelAnalysis | null, error: string | null) {
-    if (!(await this.write("analysis_error = NULL"))) return;
-    // The status goes last: if the worker dies before it, the whole run is repeated.
-    if (analysis?.basis === "video") await this.saveScript(analysis);
-    if (analysis) await saveDetectedCta(this.env, this.reel.media_id, analysis, Date.now());
-    const saved = await this.write(
-      "analysis_status = ?, analysis = ?, analysis_error = ?, analysis_upload = NULL, analysis_next_at = NULL, analysis_claim = NULL",
-      status,
-      analysis ? JSON.stringify(analysis) : null,
-      error,
-    );
-    if (!saved) return;
+    if (!(await this.save(status, analysis, error))) return;
     log("info", "analyze.done", { media_id: this.reel.media_id, status, basis: analysis?.basis, cta: analysis?.cta.type, error });
     if (status === "needs_input") {
       await notify(
@@ -202,15 +207,41 @@ class Run {
     }
   }
 
-  /** Public replies read the script. One you wrote yourself is never replaced. */
-  private async saveScript(analysis: ReelAnalysis) {
-    const script = scriptFromAnalysis(analysis, this.caption);
-    if (!script) return;
-    await this.env.DB.prepare(
-      "UPDATE reels SET script = ?, script_source = 'video' WHERE media_id = ? AND (script_source IS NULL OR script_source <> 'manual')",
-    )
-      .bind(script, this.reel.media_id)
-      .run();
+  /**
+   * The analysis, the script and the CTA draft, all or nothing. The first
+   * statement locks the row, so a requeue waits; if this run lost its claim
+   * before that, none of them matches. The last one gives the claim up.
+   */
+  private async save(status: AnalysisStatus, analysis: ReelAnalysis | null, error: string | null): Promise<boolean> {
+    const { media_id } = this.reel;
+    const now = Date.now();
+    const script = this.newScript(analysis);
+    const db = this.env.DB;
+    const [saved] = await db.batch([
+      db
+        .prepare(
+          `UPDATE reels SET analysis_status = ?, analysis = ?, analysis_error = ?, analysis_upload = NULL, analysis_next_at = NULL,
+             analysis_updated_at = ? WHERE media_id = ? AND analysis_claim = ?`,
+        )
+        .bind(status, analysis ? JSON.stringify(analysis) : null, error, now, media_id, this.claim),
+      ...(script
+        ? [
+            db
+              .prepare(`UPDATE reels SET script = ?, script_source = ? WHERE media_id = ? AND analysis_claim = ? AND ${REPLACEABLE[script.source]}`)
+              .bind(script.text, script.source, media_id, this.claim),
+          ]
+        : []),
+      detectedCta(db, media_id, this.claim, analysis, now),
+      db.prepare("UPDATE reels SET analysis_claim = NULL WHERE media_id = ? AND analysis_claim = ?").bind(media_id, this.claim),
+    ]);
+    return saved.meta.changes > 0;
+  }
+
+  /** What public replies will read: the video's script, else the caption. */
+  private newScript(analysis: ReelAnalysis | null): { text: string; source: keyof typeof REPLACEABLE } | null {
+    const source = analysis?.basis === "video" ? "video" : "caption";
+    const text = analysis?.basis === "video" ? scriptFromAnalysis(analysis, this.caption) : captionScript(this.caption);
+    return text ? { text, source } : null;
   }
 
   private get lastTry() {
@@ -223,12 +254,7 @@ class Run {
     if (this.lastTry) {
       // The upload stays: a manual retry within 48 h can still use it.
       if (!(await this.write("analysis_status = 'failed', analysis_error = ?, analysis_next_at = NULL, analysis_claim = NULL", f.error))) return;
-      await notify(
-        this.env,
-        "analyze.failed",
-        `Analysing ${this.permalink ?? media_id} failed ${analysis_attempts} times (${f.error}). Try again with POST /admin/reels/${media_id}/analyze.`,
-        { media_id, error: f.error },
-      );
+      await alertFailed(this.env, media_id, this.permalink ?? media_id, analysis_attempts, f.error);
       return;
     }
     const delay = RETRY_DELAYS_MS[analysis_attempts - 1];
@@ -243,6 +269,18 @@ class Run {
       .run();
     return meta.changes > 0;
   }
+}
+
+/** Which scripts each kind may replace. Never one you wrote yourself. */
+const REPLACEABLE = {
+  video: "(script_source IS NULL OR script_source <> 'manual')",
+  caption: "(script_source IS NULL OR script_source IN ('caption', 'caption_only'))",
+};
+
+/** The Reel's script, when it is more than its caption. */
+function storedScript({ script, script_source }: ReelRow): string | null {
+  const captionOnly = script_source === null || script_source === "caption" || script_source === "caption_only";
+  return captionOnly ? null : script?.trim() || null;
 }
 
 function withCaption(script: string, caption: string | null): string {
@@ -265,37 +303,57 @@ export function mediaColumns(m: IgMedia) {
 }
 
 /**
- * Keep the AI's draft CTA in step with the latest analysis: off, with no DM
- * text. A CTA the creator saved (edited, manual) is never touched.
+ * Keeps the AI's draft CTA in step with the latest analysis: off, with no DM
+ * text, and gone when there is no such CTA. One the creator saved (edited,
+ * manual) is never touched. Does nothing once the run has lost its claim.
  */
-export async function saveDetectedCta(env: Env, mediaId: string, analysis: ReelAnalysis, now: number) {
-  const { cta } = analysis;
-  if (!cta.found || cta.type !== "comment_for_dm") {
-    await env.DB.prepare("DELETE FROM ctas WHERE media_id = ? AND source = 'detected'").bind(mediaId).run();
-    return;
+function detectedCta(db: D1Database, mediaId: string, claim: string, analysis: ReelAnalysis | null, now: number): D1PreparedStatement {
+  const cta = analysis?.cta;
+  if (!cta?.found || cta.type !== "comment_for_dm") {
+    return db
+      .prepare(
+        `DELETE FROM ctas WHERE media_id = ? AND source = 'detected'
+           AND EXISTS (SELECT 1 FROM reels WHERE media_id = ? AND analysis_claim = ?)`,
+      )
+      .bind(mediaId, mediaId, claim);
   }
   const intent = cta.offer ? `People asking to get: ${cta.offer}` : "People asking for what the Reel offers";
-  await env.DB.prepare(
-    `INSERT INTO ctas (media_id, source, offer, intent, example_phrases, enabled, updated_at) VALUES (?, 'detected', ?, ?, ?, 0, ?)
-     ON CONFLICT(media_id) DO UPDATE SET offer = excluded.offer, intent = excluded.intent,
-       example_phrases = excluded.example_phrases, updated_at = excluded.updated_at
-     WHERE ctas.source = 'detected'`,
-  )
-    .bind(mediaId, cta.offer || null, intent, JSON.stringify(cta.trigger_phrases), now)
-    .run();
+  return db
+    .prepare(
+      `INSERT INTO ctas (media_id, source, offer, intent, example_phrases, enabled, updated_at)
+       SELECT media_id, 'detected', CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), 0, CAST(? AS BIGINT)
+       FROM reels WHERE media_id = ? AND analysis_claim = ?
+       ON CONFLICT(media_id) DO UPDATE SET offer = excluded.offer, intent = excluded.intent,
+         example_phrases = excluded.example_phrases, updated_at = excluded.updated_at
+       WHERE ctas.source = 'detected'`,
+    )
+    .bind(cta.offer || null, intent, JSON.stringify(cta.trigger_phrases), now, mediaId, claim);
+}
+
+function alertFailed(env: Env, mediaId: string, name: string, attempts: number, error: string) {
+  return notify(
+    env,
+    "analyze.failed",
+    `Analysing ${name} failed ${attempts} times (${error}). Try again with POST /admin/reels/${mediaId}/analyze.`,
+    { media_id: mediaId, error },
+  );
 }
 
 /** Every 15 min: Reels whose worker died mid-run, or whose message was lost. */
 export async function requeueStaleAnalyses(env: Env, now: number): Promise<number> {
   if (!env.GEMINI_API_KEY) return 0;
   // A run that keeps killing its worker stops at the same number of tries.
-  await env.DB.prepare(
+  const { results: lost } = await env.DB.prepare(
     `UPDATE reels SET analysis_status = CASE WHEN analysis_attempts >= ? THEN 'failed' ELSE 'queued' END,
        analysis_error = 'worker_lost', analysis_claim = NULL, analysis_next_at = ?, analysis_updated_at = ?
-     WHERE analysis_status IN ('fetching', 'analyzing') AND analysis_updated_at < ?`,
+     WHERE analysis_status IN ('fetching', 'analyzing') AND analysis_updated_at < ?
+     RETURNING media_id, permalink, analysis_status, analysis_attempts`,
   )
     .bind(MAX_ATTEMPTS, now - MESSAGE_LOST_AFTER_MS - 1, now, now - RUN_LOST_AFTER_MS)
-    .run();
+    .all<Pick<ReelRow, "media_id" | "permalink" | "analysis_status" | "analysis_attempts">>();
+  for (const r of lost) {
+    if (r.analysis_status === "failed") await alertFailed(env, r.media_id, r.permalink ?? r.media_id, r.analysis_attempts, "worker_lost");
+  }
   const { results } = await env.DB.prepare(
     `UPDATE reels SET analysis_next_at = ? WHERE media_id IN (
        SELECT media_id FROM reels WHERE analysis_status = 'queued' AND analysis_next_at < ? ORDER BY analysis_next_at LIMIT ?

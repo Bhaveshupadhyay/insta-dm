@@ -106,6 +106,32 @@ describe("discoverReels", () => {
     expect((await reelRow("r-1"))!.analysis_status).toBe("queued");
   });
 
+  it("still finds new Reels when the analysis queue is down", async () => {
+    await env.TOKENS.put("ig_token", JSON.stringify({ access_token: "tok" }));
+    await env.DB.prepare(
+      "INSERT INTO reels (media_id, keywords, dm_template, created_at, analysis_status, analysis_next_at) VALUES ('r-late', '[]', '', 1, 'queued', 1)",
+    ).run();
+    fakeInstagram([reel("r-1"), reel("r-2")]);
+    const no = async () => Promise.reject(new Error("queue down"));
+    await runCron(CRON_RECONCILE, { ...withKey().e, ANALYZE_Q: { send: no, sendBatch: no } } as unknown as Env);
+    expect(await reelRow("r-1")).not.toBeNull();
+    expect(await reelRow("r-2")).not.toBeNull();
+  });
+
+  it("holds overdue analyses while paused", async () => {
+    await env.TOKENS.put("paused", "x");
+    await env.DB.prepare(
+      "INSERT INTO reels (media_id, keywords, dm_template, created_at, analysis_status, analysis_next_at) VALUES ('r-late', '[]', '', 1, 'queued', 1)",
+    ).run();
+    const sendBatch = vi.fn(async () => undefined);
+    const e = { ...withKey().e, ANALYZE_Q: { sendBatch } } as unknown as Env;
+    await runCron(CRON_RECONCILE, e);
+    expect(sendBatch).not.toHaveBeenCalled();
+    await env.TOKENS.delete("paused");
+    await runCron(CRON_RECONCILE, e);
+    expect(sendBatch).toHaveBeenCalledTimes(1);
+  });
+
   it("titles a Reel with the first caption line", () => {
     expect(titleFrom("\n  Har pyaar, pyaar nahi hota 💔\n\nUs dost ko tag karo")).toBe("Har pyaar, pyaar nahi hota 💔");
     expect(titleFrom(undefined)).toBeNull();

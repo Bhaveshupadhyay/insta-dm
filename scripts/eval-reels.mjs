@@ -13,6 +13,7 @@
 // null for a Reel nobody has labelled yet (listed, not scored).
 // Done when the right type is found for at least 90% of the Reels that have a
 // CTA, over 30 real Reels, and no Reel without one gets a comment_for_dm.
+// With fewer than 30 labelled Reels, exit code 0 only means this sample is fine.
 // Needs Node 22.18+ (loads the TypeScript sources directly).
 import "./env.mjs";
 import { readFileSync } from "node:fs";
@@ -30,16 +31,30 @@ if (!key) {
   process.exit(2);
 }
 
+const failed = (error) => ({ ok: false, error });
+const { IG_TOKEN, IG_GRAPH_HOST = "graph.facebook.com", IG_API_VERSION = "v24.0" } = process.env;
+
+/** { url } (null when Instagram gives none), or { failure }. */
 async function mediaUrl(id) {
-  if (urls[id] || !process.env.IG_TOKEN) return urls[id] ?? null;
-  const res = await fetch(`https://graph.facebook.com/v24.0/${id}?fields=media_url`, { headers: { authorization: `Bearer ${process.env.IG_TOKEN}` } });
-  if (!res.ok) throw new Error(`Instagram answered ${res.status} for ${id}`);
-  return (await res.json()).media_url ?? null;
+  if (urls[id] || !IG_TOKEN) return { url: urls[id] ?? null };
+  try {
+    const res = await fetch(`https://${IG_GRAPH_HOST}/${IG_API_VERSION}/${id}?fields=media_url`, {
+      headers: { authorization: `Bearer ${IG_TOKEN}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    return res.ok ? { url: (await res.json()).media_url ?? null } : { failure: failed(`instagram_${res.status}`) };
+  } catch (err) {
+    return { failure: failed(`instagram: ${err}`) };
+  }
 }
 
 async function once(reel) {
-  const url = await mediaUrl(reel.id);
-  if (!url) return analyze(key, model, { basis: "caption", text: captionScript(reel.caption) });
+  const { url, failure } = await mediaUrl(reel.id);
+  if (failure) return failure;
+  if (!url) {
+    const text = captionScript(reel.caption);
+    return text ? analyze(key, model, { basis: "caption", text }) : failed("no video and no caption");
+  }
   const video = await openVideo(url);
   if (!video.ok) return video;
   const up = await uploadVideo(key, video.body, video.mime);
@@ -62,6 +77,7 @@ async function run(reel) {
   return res;
 }
 
+const TARGET = 30;
 const results = new Array(reels.length);
 let next = 0;
 await Promise.all(
@@ -89,4 +105,6 @@ reels.forEach((reel, i) => {
 });
 const pct = withCta ? (100 * right) / withCta : 0;
 console.log(`\nCTA type right: ${right}/${withCta} (${pct.toFixed(0)}%). Wrongly offered a DM: ${falseDm}. Errors: ${errors}. Reels: ${reels.length}.`);
+const labelled = reels.filter((r) => r.expected !== null).length;
+if (labelled < TARGET) console.log(`Not the full check yet: ${labelled} of ${TARGET} labelled Reels.`);
 process.exit(errors || pct < 90 || falseDm ? 1 : 0);

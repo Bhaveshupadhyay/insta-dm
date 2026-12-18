@@ -102,7 +102,7 @@ Cron jobs ([src/cron.ts](src/cron.ts)). Cron only cleans up; it never sends a DM
 
 | Schedule (UTC) | Job |
 |---|---|
-| `*/15 * * * *` | **Reconciler**: rows older than 6.5 days → `expired`. Rows stuck in `sending` for over 10 min → `pending`. `pending` rows with no message in flight (untouched for 16 min, longer than any retry delay) → requeued, oldest first, no more than the hourly DM budget has room for. Nothing is requeued while paused. Then it requeues Reel analyses that lost their worker or message, and looks for new Reels. |
+| `*/15 * * * *` | **Reconciler**: rows older than 6.5 days → `expired`. Rows stuck in `sending` for over 10 min → `pending`. `pending` rows with no message in flight (untouched for 16 min, longer than any retry delay) → requeued, oldest first, no more than the hourly DM budget has room for. Nothing is requeued while paused. Then, also only while not paused, it requeues Reel analyses that lost their worker or message, and looks for new Reels. |
 | `0 * * * *` (or `POST /admin/sweep` to run it now) | **Polling sweep**: for each enabled Reel, reads its comments 50 at a time, up to 10 pages, stopping at the first page with a comment already in D1, and queues any it hasn't seen from the last 6.5 days. Catches missed webhooks. |
 | `30 3 * * *` (09:00 IST) | **Token refresh** when under 15 days are left (or the expiry is unknown), saving the new token and expiry in KV. If Meta rejects the token, sending pauses. Then the **daily summary**. |
 
@@ -156,7 +156,7 @@ Instagram sends no webhook for a new post, so the 15-minute cron and the hourly 
 | `needs_input` | We can't watch it: Instagram gives no `media_url` for Reels with licensed audio, or the video is too big or unreadable. It is analysed from its caption meanwhile, and you get an alert. Upload the video or push the script (both below). |
 | `failed` | All tries used up (alert). `POST /admin/reels/:media_id/analyze` starts over. |
 
-Videos are streamed to Gemini in 8 MB chunks and deleted there after the analysis; we keep no copy. They only come from Instagram's API or from you: the yt-dlp downloader and Supadata are gone, because Instagram's Terms don't allow collecting content outside the API.
+Videos are streamed to Gemini in 8 MB chunks and deleted there after the analysis (if that fails, Gemini deletes them itself after 48 hours); we keep no copy. They only come from Instagram's API or from you: the yt-dlp downloader and Supadata are gone, because Instagram's Terms don't allow collecting content outside the API.
 
 ```bash
 curl -X POST "$WORKER/admin/reels/<media_id>/video" -H "Authorization: Bearer $ADMIN_TOKEN" \
