@@ -6,6 +6,7 @@ dist
 .claude
 .dev.vars*
 deploy/.env
+deploy/certs
 coverage
 fixtures
 test

@@ -18,7 +18,7 @@ Not really. Workers, Queues (5,000 msg/s, 25 GB backlog per queue) would carry 1
 - **Long video jobs**: a Worker has 128 MB of memory, and video analysis runs ~1–2 min per Reel. It's done two per cron run today.
 - **Cost predictability and one place to debug**, now that the downloader already lives on the VPS.
 
-So moving is a reasonable choice, not a forced one. **Decision: move to the VPS, keep Cloudflare in front of it** (DNS, TLS, DDoS protection, and a Cloudflare Tunnel so the VPS opens no inbound ports).
+So moving is a reasonable choice, not a forced one. **Decision: move to the VPS, keep Cloudflare in front of it** (proxied DNS, TLS, DDoS protection; the VPS opens only 443, and only to Cloudflare).
 
 ### 1.2 How big a queue? No, you don't need GBs
 
@@ -61,7 +61,7 @@ Disk: one comment row with indexes ≈ 2 KB → 100k/day ≈ 200 MB/day. With **
 | Queue + cron | **pg-boss** | Replaces Cloudflare Queues, DLQs and cron triggers |
 | Dashboard | **React + Vite** SPA, served by the same Hono app | One deploy; Next.js isn't needed for a logged-in dashboard |
 | Process manager | Docker Compose: `api`, `worker`, `postgres`, `downloader` (optional, see 6.2) | Restarts, logs, one-command deploys |
-| Edge | Cloudflare DNS + Tunnel | TLS, DDoS, no open ports |
+| Edge | Cloudflare proxied DNS → Caddy on the VPS | TLS, DDoS; only 443 open, and only to Cloudflare. No Tunnel for now |
 | Errors | Sentry (free tier) + the existing Slack/Telegram alerts | |
 | Backups | **pgBackRest** to Cloudflare R2: continuous WAL archiving + weekly full backup, kept 14 days; test a restore monthly | Minutes of data at risk, not a day (1.5) |
 
@@ -109,7 +109,7 @@ Video uploads (the `needs_input` fallback) are **streamed** straight to Gemini's
 ## 2. Architecture
 
 ```
-Instagram ──webhook──▶ Cloudflare (DNS/Tunnel) ──▶ api (Hono)
+Instagram ──webhook──▶ Cloudflare (DNS) ─▶ caddy ─▶ api (Hono)
                                                     ├─ POST /webhook: verify signature, route by entry.id → account, insert, enqueue
                                                     ├─ /auth/instagram/*: Instagram Login (connect = sign in)
                                                     ├─ /api/*: dashboard API (session cookie, scoped to one account)
@@ -366,7 +366,7 @@ Rough effort for one developer. Meta's review time is outside our control, so st
 | # | Phase | Done when | Effort |
 |---|---|---|---|
 | 0 | **Meta setup (start today, runs in parallel)**: Business Verification, Instagram Login product, privacy/terms pages, tester accounts | business verified; a tester can complete OAuth on a staging URL | days of work, weeks of waiting |
-| 1 | **Port to the VPS, single tenant** (built; shadow run next, see [VPS_RUNBOOK.md](VPS_RUNBOOK.md)): Docker Compose with memory limits, Postgres 18 with roles and autovacuum settings (1.5), pg-boss, adapters (4.1), tests green, Cloudflare Tunnel, pgBackRest to R2 | your account runs on the VPS in `DRY_RUN` and matches the Worker's decisions for 3 days; one restore drill passed; then switch the webhook over | 1–1.5 weeks |
+| 1 | **Port to the VPS, single tenant** (built; shadow run next, see [VPS_RUNBOOK.md](VPS_RUNBOOK.md)): Docker Compose with memory limits, Postgres 18 with roles and autovacuum settings (1.5), pg-boss, adapters (4.1), tests green, proxied DNS + Caddy, pgBackRest to R2 | your account runs on the VPS in `DRY_RUN` and matches the Worker's decisions for 3 days; one restore drill passed; then switch the webhook over | 1–1.5 weeks |
 | 2 | **Multi-tenancy + Instagram Login** (4.2–4.4): accounts, encrypted tokens, sessions, row-level security, webhook routing, per-account budgets, deauth + deletion callbacks | 3 tester accounts connect, each gets only its own comments, the cross-account test passes, a deauthorize removes one cleanly | 1.5 weeks |
 | 3 | **Reel analysis v2** (5.1–5.2; built, single-tenant: `reels` and `ctas` get `account_id` with the rest of phase 2; CTA eval so far 12/12 on captions, real videos still to label): structured output, CTA detection, states, upload/paste fallback, downloader and Supadata removed | 30 real Reels analysed; CTA found correctly on ≥ 90% of those that have one | 1 week |
 | 4 | **Dashboard** (5.3) | a new tester goes from login to a working CTA without help | 2 weeks |
@@ -383,7 +383,7 @@ Rough total: ~8 weeks of building, with App Review overlapping phase 5–6.
 | Item | Estimate | Notes |
 |---|---|---|
 | Hostinger KVM 2 | ~$10–15 | check current price |
-| Cloudflare (DNS, Tunnel) | $0 | R2 for backups: cents |
+| Cloudflare (DNS, proxy) | $0 | R2 for backups: cents |
 | Sentry | $0 | free tier |
 | Gemini: classification | ~100k comments/day × ~300 tokens ≈ **30M tokens/day** | batched 10 per call |
 | Gemini: public replies | ~50k replies/day × ~2.5K tokens ≈ **125M tokens/day** | the biggest line. Cut it with context caching of the Reel script, a smaller prompt, and per-account daily caps |

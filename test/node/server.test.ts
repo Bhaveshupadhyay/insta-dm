@@ -141,6 +141,24 @@ describe("api + worker on Postgres", () => {
     for (const s of stops.splice(0)) await s();
   });
 
+  it("behind the HTTPS proxy, builds https login URLs and still reads signed bodies", async () => {
+    const { server, ready } = startApi(env, 0);
+    stops.push(() => new Promise((r) => server.close(() => r())));
+    const base = `http://localhost:${await ready}`;
+    const callback = async (headers: Record<string, string>) => {
+      const res = await fetch(`${base}/auth/instagram`, { headers, redirect: "manual" });
+      return new URL(new URL(res.headers.get("location")!).searchParams.get("redirect_uri")!).protocol;
+    };
+    expect(await callback({ "x-forwarded-proto": "https" })).toBe("https:");
+    expect(await callback({})).toBe("http:");
+
+    const body = JSON.stringify({ object: "instagram", entry: [] });
+    const sig = "sha256=" + createHmac("sha256", env.IG_APP_SECRET).update(body).digest("hex");
+    const headers = { "content-type": "application/json", "x-hub-signature-256": sig, "x-forwarded-proto": "https" };
+    expect((await fetch(`${base}/webhook`, { method: "POST", body, headers })).status).toBe(200);
+    expect((await fetch(`${base}/webhook`, { method: "POST", body: body + " ", headers })).status).toBe(401);
+  });
+
   it("analyses a queued Reel through the pg-boss consumer", async () => {
     await addReel("reel-1");
     const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {

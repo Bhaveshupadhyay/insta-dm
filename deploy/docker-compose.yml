@@ -1,7 +1,7 @@
 # insta-dm on the VPS (phase 1 of docs/PRODUCT_PLAN.md). Run from deploy/:
 #   docker compose up -d --build
 # Settings and secrets, each read only by what needs it (copy the *.example files):
-#   .env           compose itself (tunnel token, Postgres memory)
+#   .env           compose itself (Postgres memory)
 #   postgres.env   postgres: superuser, role passwords, backup keys
 #   migrate.env    migrate: the schema owner's URL
 #   app.env        api and worker: insta_app's URL and the app's secrets Sizes are for a
@@ -83,7 +83,7 @@ services:
       PG_POOL_MAX: "10"
       NODE_OPTIONS: --enable-source-maps --max-old-space-size=768
     mem_limit: 1g
-    # Only on the VPS itself (for curl); the internet reaches it through cloudflared.
+    # Only on the VPS itself (for curl); the internet reaches it through caddy.
     ports:
       - "127.0.0.1:8787:8787"
     depends_on:
@@ -105,19 +105,22 @@ services:
     depends_on:
       migrate: { condition: service_completed_successfully }
 
-  # Cloudflare Tunnel: the VPS opens no inbound port. In the Cloudflare
-  # dashboard, route the public hostname to http://api:8787.
-  cloudflared:
-    image: cloudflare/cloudflared:latest
-    command: tunnel --no-autoupdate run
-    environment:
-      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+  # HTTPS for Cloudflare's proxy: the only port open to the internet.
+  # deploy/certs/ holds origin.pem and origin.key (runbook, section 2).
+  caddy:
+    image: caddy:2
     restart: unless-stopped
     mem_limit: 256m
+    ports:
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./certs:/certs:ro
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
     depends_on:
       api: { condition: service_healthy }
-    # Started with: docker compose --profile tunnel up -d
-    profiles: ["tunnel"]
 
 volumes:
   pgdata:

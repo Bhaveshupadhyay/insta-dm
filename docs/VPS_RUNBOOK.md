@@ -3,9 +3,9 @@
 Phase 1 of [PRODUCT_PLAN.md](PRODUCT_PLAN.md): the same single-account bot, on a Hostinger VPS with Postgres 18, pg-boss and pgBackRest instead of D1, KV and Queues. The code in `src/` is shared: the Worker keeps running unchanged until cutover.
 
 ```
-Meta ─▶ Cloudflare (DNS + Tunnel) ─▶ api ──┐
-                                           ├─▶ postgres (insta_app role) ─▶ pgBackRest ─▶ R2
-                                  worker ──┘     pg-boss queues + cron
+Meta ─▶ Cloudflare (proxied DNS) ─▶ caddy ─▶ api ──┐
+                                                   ├─▶ postgres (insta_app role) ─▶ pgBackRest ─▶ R2
+                                          worker ──┘     pg-boss queues + cron
 ```
 
 | Container | Runs | Memory |
@@ -14,7 +14,7 @@ Meta ─▶ Cloudflare (DNS + Tunnel) ─▶ api ──┐
 | `migrate` | schema, pg-boss, grants, then exits | — |
 | `api` | `/webhook`, `/admin/*`, `/health` on :8787 | 1 GB |
 | `worker` | queue consumers (`comments-in`, `public-replies`, `analyze-reel`, DLQs) + the three crons | 1.5 GB |
-| `cloudflared` | Cloudflare Tunnel (profile `tunnel`) | 256 MB |
+| `caddy` | HTTPS on :443, for Cloudflare only | 256 MB |
 
 ## 1. Prepare the VPS (once)
 
@@ -23,7 +23,7 @@ Ubuntu 24.04 on a KVM 2 (2 vCPU, 8 GB, 100 GB NVMe).
 ```bash
 # a user for the app, ssh keys only
 adduser --disabled-password insta && usermod -aG sudo insta
-# firewall: ssh only; the app is reached through the tunnel
+# firewall: ssh only (Docker opens 443 for caddy by itself, see below)
 ufw default deny incoming && ufw allow OpenSSH && ufw enable
 apt-get update && apt-get install -y unattended-upgrades git curl
 # Docker Engine + compose plugin: https://docs.docker.com/engine/install/ubuntu/
@@ -34,12 +34,14 @@ echo '/swapfile none swap sw 0 0' >> /etc/fstab
 echo 'vm.swappiness=10' > /etc/sysctl.d/99-swappiness.conf && sysctl --system
 ```
 
-Docker publishes ports past `ufw`; the compose file binds the api to `127.0.0.1` only, and nothing else is published.
+Docker publishes ports past `ufw`; the compose file binds the api to `127.0.0.1` only and publishes just caddy's 443, where anyone but Cloudflare is cut off ([Caddyfile](../deploy/Caddyfile)). If Hostinger's own firewall is on, allow TCP 443 there.
 
 ## 2. Cloudflare (once)
 
 - **R2**: create bucket `insta-dm-backups`, then an R2 API token with *Object Read & Write* on that bucket only. Note the account's S3 endpoint (`<account-id>.r2.cloudflarestorage.com`).
-- **Tunnel**: Zero Trust → Networks → Tunnels → create a tunnel (Docker), copy its token. Add a public hostname, e.g. `ig.<your-domain>`, service `http://api:8787`.
+- **DNS**: in the `makable.tech` zone add an `A` record, name `ig`, content the VPS's IPv4 address, **Proxied** (orange cloud). No `AAAA` record. `insta.makable.tech` stays on the Worker until cutover.
+- **Certificate**: SSL/TLS → Origin Server → Create Certificate, for `*.makable.tech` and `makable.tech`. Keep the page open: the private key is shown once, and goes into `deploy/certs/` in section 3.
+- **SSL mode: Full (strict)** for `ig.makable.tech`. Set it with a Configuration Rule for that hostname if other sites on `makable.tech` need a different mode.
 
 ## 3. Configure
 
@@ -52,7 +54,10 @@ chmod 600 .env postgres.env migrate.env app.env
 - `postgres.env`: three different passwords (`openssl rand -hex 24` each), the R2 values, and `PGBR_CIPHER_PASS` (`openssl rand -base64 48`).
 - `migrate.env` / `app.env`: the same migrator / app passwords inside the URLs.
 - `app.env`: the Worker's secrets (`IG_APP_SECRET`, `WEBHOOK_VERIFY_TOKEN`, `IG_USER_ID`, `GEMINI_API_KEY`, `ADMIN_TOKEN`, Slack/Telegram…). **Keep `DRY_RUN=true`.**
-- `.env`: `CLOUDFLARE_TUNNEL_TOKEN`.
+- `certs/`: the origin certificate and its key from section 2:
+  ```bash
+  mkdir -m 700 certs && nano certs/origin.pem && nano certs/origin.key && chmod 600 certs/*
+  ```
 
 One `VAR=value` per line, no comment after a value.
 
@@ -61,10 +66,9 @@ One `VAR=value` per line, no comment after a value.
 ## 4. Start
 
 ```bash
-docker compose up -d --build                 # postgres, migrate, api, worker
-docker compose --profile tunnel up -d         # + cloudflared
+docker compose up -d --build                 # postgres, migrate, api, worker, caddy
 docker compose ps                             # api healthy, migrate exited 0
-curl -s https://ig.<your-domain>/health       # ok
+curl -s https://ig.makable.tech/health       # ok
 ```
 
 Backups, right after the first start:
@@ -112,7 +116,7 @@ The Worker stays live and copies every webhook to the VPS, which decides in `DRY
 
 ```bash
 # on the laptop
-npx wrangler secret put SHADOW_WEBHOOK_URL     # https://ig.<your-domain>/webhook
+npx wrangler secret put SHADOW_WEBHOOK_URL     # https://ig.makable.tech/webhook
 ```
 
 Note the time you set it (ms: `date +%s000`). Both sides call Gemini during the shadow run, so Decisions and Gemma usage doubles for those days. Both also refresh the Instagram token on their own; that's harmless.
@@ -154,7 +158,7 @@ Only one side may post at any moment. So both sides stop processing first, the V
    docker compose run --rm --no-deps -T worker node dist/main.js requeue-replies
    ```
    It only adds jobs; the worker still isn't running. A row that already has a VPS job still gets one reply: the replies consumer claims a `queued` row once.
-5. **Move webhooks.** Meta app → Webhooks → Instagram: callback URL `https://ig.<your-domain>/webhook`, same verify token (Meta calls `GET /webhook` to check it). Then `npx wrangler secret delete SHADOW_WEBHOOK_URL`.
+5. **Move webhooks.** Meta app → Webhooks → Instagram: callback URL `https://ig.makable.tech/webhook`, same verify token (Meta calls `GET /webhook` to check it). To move `insta.makable.tech` (login and legal pages) too, take it off the `makable-insta-proxy` Worker and add a proxied `A` record like `ig`'s; the certificate already covers it. Then `npx wrangler secret delete SHADOW_WEBHOOK_URL`.
 6. **Start the VPS posting.** Note the cutover time first, `date +%s000` (rollback needs it, and it must be taken before the worker starts). In `app.env` set `DRY_RUN=false` (keep `DMS_ENABLED=false`, as on the Worker now), then `docker compose up -d api worker`. The jobs that waited since step 1 run now: comments the Worker already decided are skipped, the rest are answered once.
 7. Watch `docker compose logs -f worker` and `curl -s localhost:8787/admin/stats -H "Authorization: Bearer $ADMIN_TOKEN"` for the first hours. Keep the Worker deployed for a week as the way back, **in `DRY_RUN` with both queues still paused**: its hourly sweep still finds comments, but nothing processes them, so D1 doesn't fill with dry-run rows for comments the VPS answers.
 

@@ -7,7 +7,7 @@ set -euo pipefail
 out="${1:?usage: export-d1.sh <dir> [--local]}"
 where="${2:---remote}"
 mkdir -p "$out"
-for t in reels comments dm_recipients threads dead_letters accounts ctas; do
+for t in reels comments dm_recipients threads dead_letters accounts; do
   npx wrangler d1 execute insta-dm "$where" --json --command "SELECT * FROM $t" > "$out/$t.json"
   echo "$t: $(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log((r[0]?.results??[]).length)' "$out/$t.json") rows"
 done
