@@ -6,7 +6,7 @@
  *   GET  /                                → redirect to /connect
  *   GET  /connect                         the "Continue with Instagram" page
  *   GET  /auth/instagram                  starts the login (state in KV + cookie)
- *   GET  /auth/instagram/callback         code → token → business + Instagram accounts → webhooks → /account
+ *   GET  /auth/instagram/callback         code → token → business + Instagram accounts → webhooks → import Reels → /app
  *   GET  /account                         the connected account (needs the session cookie)
  *   POST /account/disconnect              forgets the whole connection: every account and token of it
  *   POST /auth/instagram/deauthorize      Meta: the owner removed the app (signed_request)
@@ -27,7 +27,10 @@
  * configuration) never expires. It stops working if they remove the app from their
  * portfolio; then they connect again.
  */
+import { audit, deleteAccountData, isOwnAccount } from "./accounts";
 import { notify } from "./alerts";
+import { importReels } from "./discover";
+import { PAUSED_KEY } from "./instagram";
 import { log } from "./log";
 import type { Env } from "./types";
 import { safeEqual } from "./webhook";
@@ -67,7 +70,15 @@ export interface AccountRow {
   webhooks_subscribed: number;
   connected_at: number;
   updated_at: number;
+  /** Set in the dashboard (src/dashboard.ts). */
+  voice: string | null;
+  dm_per_hour: number | null;
+  paused_at: number | null;
+  paused_by: "creator" | "operator" | null;
 }
+
+/** What a login knows about an account; the rest is set in the dashboard, and kept when connecting again. */
+type NewAccount = Omit<AccountRow, "voice" | "dm_per_hour" | "paused_at" | "paused_by">;
 
 export const loginConfigured = (env: Env) =>
   Boolean(env.LOGIN_APP_ID && env.LOGIN_APP_SECRET && env.LOGIN_CONFIG_ID && env.SESSION_SECRET);
@@ -142,7 +153,7 @@ async function callback(request: Request, env: Env, url: URL): Promise<Response>
   if (!result.ok) return failPage(result.message, 502, [clearState]);
 
   const session = await sessionValue(env, result.account);
-  return redirect("/account", [clearState, setCookie(SESSION_COOKIE, session)]);
+  return redirect("/app", [clearState, setCookie(SESSION_COOKIE, session)]);
 }
 
 /** True when the state came back both in the URL and in our cookie, and was issued here. Each state works once. */
@@ -166,7 +177,7 @@ export interface OAuthCode {
 }
 
 /** The first account shared is the one this browser signs in to. */
-type ConnectResult = { ok: true; account: AccountRow; connected: number } | { ok: false; message: string };
+type ConnectResult = { ok: true; account: NewAccount; connected: number } | { ok: false; message: string };
 
 interface Token {
   accessToken: string;
@@ -198,7 +209,7 @@ export async function connectAccount(env: Env, oauth: OAuthCode): Promise<Connec
     const token = await exchangeCode(env, oauth);
     const business = await fetchBusiness(env, token);
     const profiles = await fetchInstagramAccounts(env, token);
-    const rows: AccountRow[] = [];
+    const rows: NewAccount[] = [];
     for (const profile of profiles) {
       const subscribed = await subscribeWebhooks(env, token, profile);
       rows.push(accountRow(token, business, profile, subscribed));
@@ -209,6 +220,7 @@ export async function connectAccount(env: Env, oauth: OAuthCode): Promise<Connec
       client_business_id: business.clientBusinessId,
       webhooks: accounts.map((a) => a.webhooks_subscribed),
     });
+    await Promise.all(accounts.map((a) => importReels(env, a.ig_user_id, Date.now())));
     return { ok: true, account: accounts[0], connected: accounts.length };
   } catch (e) {
     if (e instanceof ConnectFailure) return { ok: false, message: e.message };
@@ -287,7 +299,7 @@ async function subscribeWebhooks(env: Env, token: Token, profile: Profile): Prom
   return subscribed;
 }
 
-function accountRow(token: Token, business: Business, profile: Profile, subscribed: boolean): AccountRow {
+function accountRow(token: Token, business: Business, profile: Profile, subscribed: boolean): NewAccount {
   const now = Date.now();
   return {
     ig_user_id: profile.igUserId,
@@ -307,13 +319,13 @@ function accountRow(token: Token, business: Business, profile: Profile, subscrib
 }
 
 /** 5. Saves all the accounts or, if one fails, none: no token stays behind from a login that didn't finish. */
-async function saveAccounts(env: Env, accounts: AccountRow[]): Promise<AccountRow[]> {
+async function saveAccounts(env: Env, accounts: NewAccount[]): Promise<NewAccount[]> {
   const saved = await env.DB.batch<{ connected_at: number }>(accounts.map((account) => upsertAccount(env, account)));
   return accounts.map((account, i) => ({ ...account, connected_at: saved[i].results[0]?.connected_at ?? account.connected_at }));
 }
 
 /** Insert, or update an account that is already connected. Connecting again keeps connected_at, and sessions with it. */
-function upsertAccount(env: Env, account: AccountRow): D1PreparedStatement {
+function upsertAccount(env: Env, account: NewAccount): D1PreparedStatement {
   return env.DB.prepare(
     `INSERT INTO accounts (ig_user_id, app_user_id, client_business_id, username, name, account_type, profile_picture_url,
                            access_token, token_expires_at, permissions, webhooks_subscribed, connected_at, updated_at)
@@ -361,7 +373,7 @@ export async function getAccount(env: Env, igUserId: string): Promise<AccountRow
  * Every account of the same connection. One login stores the same token for each account the creator
  * shared; a later login may share fewer, leaving the others with an older token but the same app_user_id.
  */
-async function connectionAccounts(env: Env, account: AccountRow): Promise<AccountRow[]> {
+export async function connectionAccounts(env: Env, account: AccountRow): Promise<AccountRow[]> {
   const { results } = await env.DB.prepare("SELECT * FROM accounts WHERE access_token = ? OR app_user_id = ? ORDER BY username")
     .bind(account.access_token, account.app_user_id)
     .all<AccountRow>();
@@ -369,7 +381,7 @@ async function connectionAccounts(env: Env, account: AccountRow): Promise<Accoun
 }
 
 /** The account this request's session was made for, if that connection still exists. */
-async function sessionAccount(request: Request, env: Env): Promise<AccountRow | null> {
+export async function sessionAccount(request: Request, env: Env): Promise<AccountRow | null> {
   const session = await readSession(request, env);
   if (!session) return null;
   const account = await getAccount(env, session.igUserId);
@@ -391,21 +403,38 @@ async function disconnect(request: Request, env: Env, url: URL): Promise<Respons
   return redirect("/connect?disconnected=1", [clearCookie(SESSION_COOKIE)]);
 }
 
-/** Disconnects every account of the connection, so no copy of its tokens stays behind. */
+/** Disconnects every account of the connection and deletes its data, so no copy of its tokens stays behind. */
 async function forgetConnection(env: Env, account: AccountRow): Promise<void> {
   const accounts = await connectionAccounts(env, account);
   // Best effort: stop the webhooks before the tokens are forgotten.
   await Promise.all(
     accounts.map((a) => callJson(`${graph(env)}/${enc(a.ig_user_id)}/subscribed_apps?access_token=${enc(a.access_token)}`, { method: "DELETE" })),
   );
-  await env.DB.prepare("DELETE FROM accounts WHERE access_token = ? OR app_user_id = ?").bind(account.access_token, account.app_user_id).run();
+  await removeAccounts(env, accounts);
   log("info", "onboarding.disconnected", { ig_user_ids: accounts.map((a) => a.ig_user_id) });
 }
 
 /** Meta's callbacks: userId is an app_user_id or, in case Meta sends it, an Instagram account ID. */
 async function deleteAccounts(env: Env, userId: string): Promise<number> {
-  const res = await env.DB.prepare("DELETE FROM accounts WHERE ig_user_id = ? OR app_user_id = ?").bind(userId, userId).run();
-  return res.meta.changes ?? 0;
+  const { results } = await env.DB.prepare("SELECT * FROM accounts WHERE ig_user_id = ? OR app_user_id = ?").bind(userId, userId).all<AccountRow>();
+  await removeAccounts(env, results);
+  return results.length;
+}
+
+/** The accounts, their tokens, Reels, comments and settings, all or nothing. */
+async function removeAccounts(env: Env, accounts: AccountRow[]): Promise<void> {
+  if (!accounts.length) return;
+  // The server's own account goes on answering comments without its accounts row,
+  // which held its pause: keep it paused with the kill switch.
+  const own = accounts.find((a) => isOwnAccount(env, a.ig_user_id));
+  if (own?.paused_at && !(await env.TOKENS.get(PAUSED_KEY))) {
+    await env.TOKENS.put(PAUSED_KEY, JSON.stringify({ reason: "disconnected_while_paused", at: Date.now() }));
+  }
+  await env.DB.batch([
+    ...accounts.flatMap((a) => deleteAccountData(env, a.ig_user_id)),
+    ...(own ? [audit(env, own.ig_user_id, "creator", "disconnected")] : []),
+    ...accounts.map((a) => env.DB.prepare("DELETE FROM accounts WHERE ig_user_id = ?").bind(a.ig_user_id)),
+  ]);
 }
 
 // ── Meta's deauthorize and data deletion callbacks ───────────────────────────
@@ -468,6 +497,10 @@ export async function sessionValue(env: Env, account: Pick<AccountRow, "ig_user_
   return `${body}.${await signSession(env, body)}`;
 }
 
+/** The Set-Cookie header that signs this browser in to an account. */
+export const sessionCookie = async (env: Env, account: Pick<AccountRow, "ig_user_id" | "connected_at">) =>
+  setCookie(SESSION_COOKIE, await sessionValue(env, account));
+
 export async function readSession(request: Request, env: Env, now = Date.now()): Promise<Session | null> {
   const raw = readCookie(request, SESSION_COOKIE) ?? "";
   const cut = raw.lastIndexOf(".");
@@ -486,7 +519,7 @@ async function connectPage(request: Request, env: Env, url: URL): Promise<Respon
   if (!loginConfigured(env)) return page("Not set up", notSetUp(), 503);
   const signedIn = (await readSession(request, env)) !== null;
   const notice = url.searchParams.get("disconnected")
-    ? `<p class="notice">Your Instagram account is disconnected and its access token is deleted.</p>`
+    ? `<p class="notice">Your Instagram account is disconnected. Its access token and data are deleted.</p>`
     : "";
   return page(
     "Connect your Instagram account",
@@ -504,7 +537,7 @@ async function connectPage(request: Request, env: Env, url: URL): Promise<Respon
       <p class="small">You need an Instagram professional account (Business or Creator). You can log in with Instagram or Facebook;
       Meta then asks which business portfolio and Instagram account to share (it can create a portfolio for you). You can disconnect at any time.</p>
       <a class="button" href="/auth/instagram">Continue with Instagram</a>
-      ${signedIn ? `<p class="small"><a href="/account">Already connected? See your account</a></p>` : ""}
+      ${signedIn ? `<p class="small"><a href="/app">Already connected? Open your dashboard</a></p>` : ""}
     </div>`,
   );
 }
@@ -540,12 +573,12 @@ function accountHtml(a: AccountRow, others: AccountRow[]): string {
     </div>
     <div class="card">
       <h2>What happens next</h2>
-      <p>Pick the Reels to automate and the message each one sends. From then on, Makable DM answers new comments on them:
-      one DM per person per Reel, a short public reply, and nothing for spam.</p>
+      <p>Pick the Reels to automate and the message each one sends in your dashboard.</p>
+      <a class="button" href="/app">Open your dashboard</a>
     </div>
     <form method="post" action="/account/disconnect" class="disconnect">
       <button type="submit" class="secondary">Disconnect Instagram</button>
-      <span class="small">${others.length ? `Also disconnects ${otherNames}, from the same connection. ` : ""}Deletes your access token and stops all replies.</span>
+      <span class="small">${others.length ? `Also disconnects ${otherNames}, from the same connection. ` : ""}Deletes your access token, your imported Reels and your settings.</span>
     </form>`;
 }
 
@@ -554,7 +587,7 @@ function deletionStatusPage(url: URL): Response {
   return page(
     "Data deletion",
     `<h1>Data deletion</h1>
-    <p>${id ? `Request <code>${esc(id)}</code>: ` : ""}we received your request. The Instagram account and its access token are deleted from Makable DM right away, or within 30 days if we have to find the account by hand.</p>
+    <p>${id ? `Request <code>${esc(id)}</code>: ` : ""}we received your request. The Instagram account, its access token, Reels, comments and settings are deleted from Makable DM right away, or within 30 days if we have to find the account by hand.</p>
     <p>For anything else, see our <a href="${DELETION_INFO_URL}">data deletion page</a>.</p>`,
   );
 }
@@ -646,7 +679,7 @@ function readCookie(request: Request, spec: CookieSpec): string | null {
 }
 
 /** POSTs that change state must come from our own pages. */
-function sameOrigin(request: Request, url: URL): boolean {
+export function sameOrigin(request: Request, url: URL): boolean {
   const origin = request.headers.get("origin");
   if (origin) return origin === url.origin;
   const referer = request.headers.get("referer");

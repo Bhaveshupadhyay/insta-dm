@@ -1,3 +1,4 @@
+import { ownSettings } from "./accounts";
 import type { Env } from "./types";
 
 export const HOUR_MS = 60 * 60 * 1000;
@@ -8,11 +9,13 @@ const USAGE_HIGH_TTL_S = 15 * 60;
 /**
  * Rolling-hour DM budget. Safe without locks because the comments-in
  * consumer runs with max_concurrency = 1. Dry-run sends set dm_sent_at too,
- * so a dry run exercises the same cap.
+ * so a dry run exercises the same cap. The cap set in the dashboard can only
+ * lower the server's.
  */
 export async function dmBudgetLeft(env: Env, now: number): Promise<number> {
   const parsed = Number.parseInt(env.DM_PER_HOUR, 10);
-  const limit = Number.isNaN(parsed) ? 600 : Math.max(0, parsed); // "0" stops all DMs
+  const serverLimit = Number.isNaN(parsed) ? 600 : Math.max(0, parsed); // "0" stops all DMs
+  const limit = Math.min(serverLimit, (await ownSettings(env)).dmPerHour ?? serverLimit);
   const row = await env.DB.prepare("SELECT COUNT(*) AS n FROM comments WHERE dm_sent_at > ?")
     .bind(now - HOUR_MS)
     .first<{ n: number }>();

@@ -1,3 +1,4 @@
+import { isOwnReel, ownSettings } from "./accounts";
 import { notify } from "./alerts";
 import { initialClassification, parseKeywords, type Classification } from "./classify";
 import {
@@ -144,7 +145,8 @@ async function prepare(msg: Message<CommentMessage>, env: Env): Promise<Prepared
 
   try {
     const reel = await getReel(env.DB, c.media_id);
-    if (!reel || !reel.enabled) {
+    // Another creator's Reel: never answered with our token.
+    if (!reel || !reel.enabled || !isOwnReel(env, reel)) {
       await setDmStatus(env.DB, c.comment_id, "skipped", now, "reel_disabled");
       log("info", "consumer.skipped", { comment_id: c.comment_id, reason: "reel_disabled" });
       msg.ack();
@@ -288,6 +290,14 @@ async function finish(p: Prepared, env: Env) {
       await setDmStatus(env.DB, c.comment_id, "pending", now, "paused");
       log("warn", "consumer.paused", { comment_id: c.comment_id, paused });
       return msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
+    }
+
+    // Paused in the dashboard, maybe for days: the row waits, and the reconciler
+    // requeues it after resume. A retried message would end in the DLQ instead.
+    if ((await ownSettings(env)).paused) {
+      await setDmStatus(env.DB, c.comment_id, "pending", now, "paused_by_creator");
+      log("info", "consumer.paused_by_creator", { comment_id: c.comment_id });
+      return msg.ack();
     }
 
     // One DM per user per Reel

@@ -5,6 +5,11 @@
   "compatibility_date": "2026-12-01",
   "observability": { "enabled": true },
 
+  // The dashboard (web/), built by "build" below and served under /app by src/app-shell.ts.
+  // The Worker runs first, so it adds the security headers.
+  "build": { "command": "npm run build:web", "watch_dir": "web/src" },
+  "assets": { "directory": "./dist/web", "binding": "ASSETS", "run_worker_first": true, "not_found_handling": "none" },
+
   // Phases 1–4: webhook -> comments-in queue -> claim -> classify (Decisions API,
   // every comment) -> private reply -> public-replies queue (delayed) -> Gemma reply.
   // Phase 5: cron reconciler, polling sweep, token refresh + daily summary, DLQs.

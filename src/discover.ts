@@ -13,7 +13,12 @@
  *   - its caption as the script, until the analysis writes the real one.
  *
  * The hourly sweep picks up comments whose webhook never arrived.
+ *
+ * Reels of creators connected through /connect are found with their own token,
+ * at login and then on the same 15-minute run. Their automation starts off:
+ * the creator turns it on in the dashboard.
  */
+import { accountToken, envFor, isOwnAccount } from "./accounts";
 import { notify } from "./alerts";
 import { captionScript } from "./analysis";
 import { mediaColumns, queueAnalysis } from "./analyze";
@@ -44,7 +49,8 @@ export function titleFrom(caption: string | undefined): string | null {
   return line ? line.slice(0, 120) : null;
 }
 
-export async function discoverReels(env: Env, token: string, now: number): Promise<DiscoverResult> {
+/** env.IG_USER_ID is the account to look at: our own, or a connected one (envFor), given as `owner`. */
+export async function discoverReels(env: Env, token: string, now: number, owner: string | null = null): Promise<DiscoverResult> {
   const out: DiscoverResult = { added: [], queued: [] };
   const { result, media } = await listRecentMedia(env, token);
   if (result.outcome !== "ok") {
@@ -63,12 +69,34 @@ export async function discoverReels(env: Env, token: string, now: number): Promi
   const known = new Map(results.map((r) => [r.media_id, r.analysis_status]));
 
   for (const m of reels) {
-    if (!known.has(m.id) && (await addReel(env, m, now))) out.added.push(m.id);
+    if (!known.has(m.id) && (await addReel(env, m, now, owner))) out.added.push(m.id);
     // Without a key the status stays empty, so a later run picks the Reel up.
     if (env.GEMINI_API_KEY && !known.get(m.id) && (await queueAnalysis(env, m.id, now, { onlyNew: true }))) out.queued.push(m.id);
   }
-  log("info", "discover.done", { ...out });
+  log("info", "discover.done", { ...out, owner });
   return out;
+}
+
+/**
+ * Import a connected creator's recent Reels. Never throws: a login or a cron run
+ * goes on without it, and the next run finds the Reels. Null when it couldn't look.
+ */
+export async function importReels(env: Env, igUserId: string, now: number): Promise<DiscoverResult | null> {
+  if (isOwnAccount(env, igUserId)) return null; // found with the server's own token
+  try {
+    const token = await accountToken(env, igUserId);
+    return token ? await discoverReels(envFor(env, igUserId), token, now, igUserId) : null;
+  } catch (err) {
+    log("error", "discover.import_failed", { ig_user_id: igUserId, error: String(err) });
+    return null;
+  }
+}
+
+export async function discoverForConnectedAccounts(env: Env, now: number): Promise<void> {
+  const { results } = await env.DB.prepare("SELECT ig_user_id FROM accounts WHERE ig_user_id <> ? AND paused_at IS NULL ORDER BY ig_user_id")
+    .bind(env.IG_USER_ID)
+    .all<{ ig_user_id: string }>();
+  for (const a of results) await importReels(env, a.ig_user_id, now);
 }
 
 /**
@@ -99,17 +127,18 @@ export async function ensureReel(env: Env, mediaId: string, now: number): Promis
 }
 
 /** False when another run added it first. */
-async function addReel(env: Env, m: IgMedia, now: number): Promise<boolean> {
+async function addReel(env: Env, m: IgMedia, now: number, owner: string | null = null): Promise<boolean> {
   const c = mediaColumns(m);
   const { meta } = await env.DB.prepare(
     `INSERT INTO reels (media_id, title, keywords, dm_template, faq, script, script_source, public_reply_rate, enabled, created_at,
-       permalink, caption, thumbnail_url, posted_at)
-     VALUES (?, ?, '[]', '', NULL, ?, 'caption', 1, 1, ?, ?, ?, ?, ?)
+       permalink, caption, thumbnail_url, posted_at, ig_user_id)
+     VALUES (?, ?, '[]', '', NULL, ?, 'caption', 1, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(media_id) DO NOTHING`,
   )
-    .bind(m.id, titleFrom(m.caption), captionScript(m.caption), now, c.permalink, c.caption, c.thumbnail_url, c.posted_at)
+    .bind(m.id, titleFrom(m.caption), captionScript(m.caption), owner ? 0 : 1, now, c.permalink, c.caption, c.thumbnail_url, c.posted_at, owner)
     .run();
   if (!meta.changes) return false;
+  if (owner) return true; // the creator sees it in the dashboard
   resetReelCache(); // before anything can fail: the webhook should know the Reel from now on
   await notify(
     env,

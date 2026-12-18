@@ -8,8 +8,8 @@
  * --refresh, at cutover (docs/VPS_RUNBOOK.md, section 7): the Worker is the source
  * of truth, so a row it also has is overwritten with its version: its settings
  * (a Reel disabled since the first import) and its real sent/dry-run states win
- * over the shadow run's. Rows only on the VPS are kept. dead_letters, which only
- * grows, is never overwritten.
+ * over the shadow run's. Rows only on the VPS are kept. dead_letters and audit_log,
+ * which only grow, are never overwritten.
  *
  * On the VPS, from deploy/ (the migrate service connects as the schema owner):
  *   docker compose run --rm --no-deps -v "$PWD/../d1-export:/import:ro" migrate node scripts/import-d1.mjs [--refresh] /import
@@ -27,8 +27,8 @@ if (!dir) {
   console.error("usage: import-d1.mjs [--refresh] <dir>");
   process.exit(2);
 }
-const TABLES = ["reels", "comments", "dm_recipients", "threads", "dead_letters", "accounts"];
-const APPEND_ONLY = new Set(["dead_letters"]);
+const TABLES = ["reels", "comments", "dm_recipients", "threads", "dead_letters", "accounts", "ctas", "audit_log"];
+const APPEND_ONLY = new Set(["dead_letters", "audit_log"]);
 
 /** What to do when the row exists: keep it, or (with --refresh) take the Worker's values. */
 function onConflict(table, keys) {
@@ -39,7 +39,7 @@ function onConflict(table, keys) {
 }
 
 const client = new pg.Client({ connectionString: process.env.MIGRATOR_DATABASE_URL ?? process.env.DATABASE_URL });
-let deadLetters = 0;
+const withNewIds = []; // tables with an identity id that got rows
 await client.connect();
 try {
   await client.query("BEGIN");
@@ -64,12 +64,12 @@ try {
       const res = await client.query(sql, keys.map((k) => row[k]));
       inserted += res.rowCount ?? 0;
     }
-    if (table === "dead_letters") deadLetters = inserted;
+    if (APPEND_ONLY.has(table) && inserted > 0) withNewIds.push(table);
     console.log(`${table}: ${rows.length} rows read, ${inserted} ${refresh && !APPEND_ONLY.has(table) ? "inserted or refreshed" : "inserted"}`);
   }
-  // dead_letters ids came from D1: move the identity past them (needs the owner).
-  if (deadLetters > 0) {
-    await client.query("SELECT setval(pg_get_serial_sequence('dead_letters', 'id'), (SELECT max(id) FROM dead_letters))");
+  // These ids came from D1: move the identity past them (needs the owner).
+  for (const t of withNewIds) {
+    await client.query(`SELECT setval(pg_get_serial_sequence('${t}', 'id'), (SELECT max(id) FROM ${t}))`);
   }
   await client.query("COMMIT");
 } catch (err) {

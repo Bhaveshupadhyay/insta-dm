@@ -1,3 +1,4 @@
+import { ownSettings } from "./accounts";
 import { notify } from "./alerts";
 import { requeueStaleAnalyses } from "./analyze";
 import { EXPIRE_AFTER_MS } from "./consumer";
@@ -11,7 +12,7 @@ import {
   saveTokenRecord,
   usesFacebookGraph,
 } from "./instagram";
-import { discoverReels } from "./discover";
+import { discoverForConnectedAccounts, discoverReels } from "./discover";
 import { renewFbTokenIfDue, requeueFailedLikes } from "./likes";
 import { log } from "./log";
 import { dmBudgetLeft, HOUR_MS } from "./ratelimit";
@@ -87,7 +88,7 @@ export async function reconcile(env: Env, now: number) {
   });
 
   let requeued = 0;
-  const paused = await env.TOKENS.get(PAUSED_KEY);
+  const paused = (await env.TOKENS.get(PAUSED_KEY)) ?? (await ownSettings(env)).paused;
   const room = paused ? 0 : Math.min(REQUEUE_MAX, Math.max(0, await dmBudgetLeft(env, now)));
   if (room > 0) {
     const { results } = await env.DB.prepare(
@@ -139,6 +140,7 @@ async function reels(env: Env, now: number) {
   }
   const token = (await getTokenRecord(env))?.access_token;
   if (token) await discoverSafely(env, token, now);
+  await discoverForConnectedAccounts(env, now);
 }
 
 async function discoverSafely(env: Env, token: string, now: number) {
@@ -170,7 +172,7 @@ export async function sweep(env: Env, now: number) {
   await discoverSafely(env, token, now);
 
   let queued = 0;
-  for (const mediaId of await enabledReelIds(env.DB)) {
+  for (const mediaId of await enabledReelIds(env.DB, env.IG_USER_ID)) {
     let cursor: string | null = mediaId;
     for (let page = 0; cursor && page < SWEEP_MAX_PAGES; page++) {
       const { result, comments, next } = await listComments(env, token, cursor);

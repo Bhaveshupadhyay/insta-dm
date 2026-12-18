@@ -12,5 +12,5 @@
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["src", "server", "test", "vitest.config.ts", "vitest.node.config.ts"]
+  "include": ["src", "server", "test", "vitest.config.ts", "vitest.node.config.ts", "web/vite.config.ts"]
 }

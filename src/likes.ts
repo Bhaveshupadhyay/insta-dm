@@ -20,6 +20,7 @@
  */
 import { notify } from "./alerts";
 import { LIKE_THRESHOLD } from "./decisions";
+import { ownSettings } from "./accounts";
 import { likeComment, PAUSED_KEY } from "./instagram";
 import { log } from "./log";
 import { backoffDelay } from "./ratelimit";
@@ -137,6 +138,10 @@ export async function processLike(msg: Message<ReplyMessage>, env: Env) {
   }
   if ((await env.TOKENS.get(PAUSED_KEY)) || (await env.TOKENS.get(LIKES_PAUSED_KEY))) {
     return msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
+  }
+  if ((await ownSettings(env)).paused) {
+    await setLikeStatus(env, comment_id, "skipped");
+    return msg.ack();
   }
   if (isDryRun(env)) {
     await setLikeStatus(env, comment_id, "dry_run");

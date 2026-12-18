@@ -138,7 +138,7 @@ describe("Unified login", () => {
     const spy = stubMeta();
     const res = await login();
     expect(res.status).toBe(302);
-    expect(res.headers.get("location")).toBe("/account");
+    expect(res.headers.get("location")).toBe("/app");
 
     const row = await getAccount(env, IG_ID);
     expect(row).toMatchObject({
@@ -169,7 +169,7 @@ describe("Unified login", () => {
   it("connects every Instagram account the creator shared, signing in to the first", async () => {
     stubMeta({ accounts: [ACCOUNT, SECOND] });
     const res = await login();
-    expect(res.headers.get("location")).toBe("/account");
+    expect(res.headers.get("location")).toBe("/app");
     expect(await getAccount(env, SECOND.id)).toMatchObject({ username: "second.account", access_token: "suat-token" });
     const html = await (await call("/account", { cookie: `mdm_session=${cookieValue(res, "mdm_session")}` })).text();
     expect(html).toContain("@makable.test");

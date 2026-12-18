@@ -1,0 +1,87 @@
+import { useState } from "react";
+import type { ApiMe } from "../../src/api-types";
+import { api, useAction, useDraft } from "./api";
+import { date, Field, Outcome, SaveBar } from "./ui";
+import { blankExamplesRemoved, VoiceForm } from "./voice-form";
+
+export function SettingsPage({ me, reload }: { me: ApiMe; reload: () => Promise<void> }) {
+  return (
+    <div className="narrow">
+      <h1>Settings</h1>
+      <VoiceCard me={me} reload={reload} />
+      <LimitCard me={me} reload={reload} />
+      <PauseCard me={me} reload={reload} />
+      <DisconnectCard me={me} />
+    </div>
+  );
+}
+
+type Props = { me: ApiMe; reload: () => Promise<void> };
+
+function VoiceCard({ me, reload }: Props) {
+  const form = useDraft(me.settings.voice ?? me.settings.voice_default);
+  const save = useAction(async () => {
+    await api("PUT", "/settings", { voice: blankExamplesRemoved(form.value) });
+    await reload();
+    form.reset();
+  });
+  return (
+    <section className="card">
+      <h2>Your voice</h2>
+      <VoiceForm value={form.value} edit={form.edit} />
+      <SaveBar action={save} dirty={form.dirty} onSave={save.run} />
+    </section>
+  );
+}
+
+function LimitCard({ me, reload }: Props) {
+  const s = me.settings;
+  const form = useDraft({ limit: String(s.dm_per_hour) });
+  const save = useAction(async () => {
+    const n = Number(form.value.limit);
+    if (!form.value.limit.trim() || !Number.isInteger(n)) throw new Error("Please enter a whole number.");
+    await api("PUT", "/settings", { dm_per_hour: n });
+    await reload();
+    form.reset();
+  });
+  return (
+    <section className="card">
+      <h2>DM limit</h2>
+      <Field label="Most DMs per hour" hint={`Up to ${s.dm_per_hour_max}. People over the limit get their DM later, oldest comment first.`}>
+        {(p) => <input {...p} type="number" min={0} max={s.dm_per_hour_max} value={form.value.limit} onChange={(e) => form.edit({ limit: e.target.value })} />}
+      </Field>
+      <SaveBar action={save} dirty={form.dirty} onSave={save.run} />
+    </section>
+  );
+}
+
+function PauseCard({ me, reload }: Props) {
+  const by = me.settings.paused_by;
+  const act = useAction(async () => {
+    await api("POST", by ? "/resume" : "/pause");
+    await reload();
+  });
+  return (
+    <section className="card">
+      <h2>Pause everything</h2>
+      <p className="muted">{by ? "Nothing is sent right now." : "Stops all DMs and public replies."} DMs wait and go out when you resume, if the comment is less than a week old. Public replies due while paused are skipped.</p>
+      <button className="secondary" onClick={act.run} disabled={act.busy || by === "operator"}>{by ? "Resume" : "Pause"}</button> <Outcome action={act} done="" />
+    </section>
+  );
+}
+
+function DisconnectCard({ me }: { me: ApiMe }) {
+  const [typed, setTyped] = useState("");
+  const names = [me.account, ...me.others].map((a) => `@${a.username}`).join(", ");
+  return (
+    <section className="card">
+      <h2>Disconnect and delete my data</h2>
+      <p className="muted">Connected on {date(me.account.connected_at)}. This disconnects {names} and deletes the access token, Reels, comments, messages and settings. It can't be undone.</p>
+      {me.live && <p className="hint">@{me.account.username} is this server's own account: its Reels and comments stay, and it keeps answering with the server's token. Use Pause to stop it.</p>}
+      <form method="post" action="/account/disconnect">
+        <Field label={`Type ${me.account.username} to confirm`}>{(p) => <input {...p} autoComplete="off" autoCapitalize="none" value={typed} onChange={(e) => setTyped(e.target.value)} />}</Field>
+        <button className="danger" disabled={typed.trim().replace(/^@/, "") !== me.account.username}>Disconnect and delete</button>
+      </form>
+    </section>
+  );
+}

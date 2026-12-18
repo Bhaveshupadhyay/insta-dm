@@ -3,6 +3,9 @@
  * replies (they're what make Gemma's Hinglish sound like you). There are no
  * stock replies: when Gemma can't write a valid reply, nothing is posted.
  *
+ * This is the default. A creator who saves their own voice in the dashboard
+ * (accounts.voice) gets personaOf() and their examples instead.
+ *
  * No value imports here, so scripts can load it in Node.
  */
 
@@ -26,6 +29,10 @@ export const REPLY_RULES = [
  */
 export const OFF_VOICE_RE =
   /\b\w+(ungi|oongi)\b|\b\w+ti\s+(hoon|hu|hun|hoo)\b|\b(rahi|gayi|gai|chuki)\s+(hoon|hu|hun)\b/i;
+
+/** The same for a creator who writes as a woman: "karunga", "bataunga", "karta hoon". */
+export const OFF_VOICE_FEMININE_RE =
+  /\b\w+(unga|oonga)\b|\b\w+ta\s+(hoon|hu|hun|hoo)\b|\b(raha|gaya|chuka)\s+(hoon|hu|hun)\b/i;
 
 /** 8–10 replies in your own voice. Replace these with real ones of yours. */
 export const EXAMPLE_REPLIES: Array<{ comment: string; reply: string }> = [
@@ -60,3 +67,57 @@ export const BLOCKED_WORDS = [
   "bhenchod",
   "gaand",
 ];
+
+// ---------- a creator's own voice (dashboard) ----------
+
+export const VOICE_FORMS = ["masculine", "feminine", "neutral"] as const;
+export const VOICE_LANGUAGES = ["match", "hinglish", "english"] as const;
+
+export interface Voice {
+  /** match: reply in whatever the comment is written in. */
+  language: (typeof VOICE_LANGUAGES)[number];
+  /** First-person verb forms in Hindi/Hinglish. */
+  forms: (typeof VOICE_FORMS)[number];
+  /** The tone, in the creator's words. */
+  tone: string;
+  examples: Array<{ comment: string; reply: string }>;
+}
+
+/** What the dashboard shows before a creator saves anything. */
+export const DEFAULT_VOICE: Voice = {
+  language: "match",
+  forms: "neutral",
+  tone: "Warm, casual, a little playful, like talking to a friend. Never salesy.",
+  examples: [],
+};
+
+export function parseVoice(json: string | null | undefined): Voice | null {
+  return json ? (JSON.parse(json) as Voice) : null;
+}
+
+const FORMS_RULE: Record<Voice["forms"], string> = {
+  masculine: 'In Hindi/Hinglish always use male first-person forms ("bataunga", "karta hoon", "bhej dunga"), never female ones.',
+  feminine: 'In Hindi/Hinglish always use female first-person forms ("bataungi", "karti hoon", "bhej dungi"), never male ones.',
+  neutral: "In Hindi/Hinglish avoid first-person verb forms that show your gender.",
+};
+
+export function personaOf(voice: Voice | null | undefined): string {
+  if (!voice) return PERSONA;
+  return `You reply to comments on your own Instagram Reels as the creator.
+Tone: ${voice.tone}
+${FORMS_RULE[voice.forms]}
+Address people with "yaar" or "dost", or no name at all. Say "bhai" only if they said it first: many commenters are women.`;
+}
+
+export const LANGUAGE_RULE: Record<Voice["language"], string> = {
+  match: "Reply in the same language and script as the comment (Hinglish ↔ Hinglish, English ↔ English).",
+  hinglish: "Always reply in Hinglish (Hindi in Latin script), whatever the comment is written in.",
+  english: "Always reply in English, whatever the comment is written in.",
+};
+
+/** Is it written in the wrong gender for this creator? No saved voice: the default persona is a man. */
+export function offVoice(text: string, voice: Voice | null | undefined): boolean {
+  const forms = voice?.forms ?? "masculine";
+  if (forms === "neutral") return false;
+  return (forms === "feminine" ? OFF_VOICE_FEMININE_RE : OFF_VOICE_RE).test(text);
+}

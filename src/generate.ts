@@ -10,7 +10,7 @@
  *
  * Only voice.ts is imported (with its extension) so scripts can load this in Node.
  */
-import { BLOCKED_WORDS, EXAMPLE_REPLIES, OFF_VOICE_RE, PERSONA, REPLY_RULES, type Lang, type ReplyKind } from "./voice.ts";
+import { BLOCKED_WORDS, EXAMPLE_REPLIES, LANGUAGE_RULE, offVoice, personaOf, REPLY_RULES, type Lang, type ReplyKind, type Voice } from "./voice.ts";
 
 export type { Lang, ReplyKind };
 
@@ -39,6 +39,8 @@ export interface ReplyContext {
   thread?: ThreadPrompt | null;
   /** Who wrote the comment, e.g. "@riya"; shown with a thread. */
   author?: string | null;
+  /** The creator's saved voice; without one, the defaults in voice.ts. */
+  voice?: Voice | null;
 }
 
 /** One message in a reply thread. */
@@ -139,14 +141,14 @@ export type ValidationResult = { ok: true } | { ok: false; reason: string };
  * Every check must pass (plan §7). `recent` = the last 20 replies sent.
  * With `kind`, a reply to a comment that got no DM may not claim one was sent.
  */
-export function validateReply(text: string, recent: string[], kind?: ReplyKind): ValidationResult {
+export function validateReply(text: string, recent: string[], kind?: ReplyKind, voice?: Voice | null): ValidationResult {
   const t = text.trim();
   if (!t) return { ok: false, reason: "empty" };
   if (t.length > MAX_REPLY_CHARS) return { ok: false, reason: "too_long" };
   if (DOMAIN_RE.test(t)) return { ok: false, reason: "link" };
   if (t.includes("@")) return { ok: false, reason: "mention" };
   if (PHONE_RE.test(t)) return { ok: false, reason: "phone" };
-  if (OFF_VOICE_RE.test(t)) return { ok: false, reason: "off_voice" };
+  if (offVoice(t, voice)) return { ok: false, reason: "off_voice" };
   if (ASSISTANT_RE.test(t)) return { ok: false, reason: "assistant_speak" };
   // An injected "reply wants_link" echoed back: internal labels never go public.
   if (/\b[a-z]+_[a-z_]+\b/i.test(t) || /^(spam|review|other|question)[.!]?$/i.test(t)) return { ok: false, reason: "label_leak" };
@@ -207,15 +209,15 @@ export function scriptForPrompt(script: string | null | undefined): string | nul
 }
 
 export function buildGemmaRequest(ctx: ReplyContext) {
-  const examples = EXAMPLE_REPLIES.map((e) => `Comment: ${e.comment}\nReply: ${e.reply}`).join("\n\n");
+  const examples = (ctx.voice?.examples.length ? ctx.voice.examples : EXAMPLE_REPLIES).map((e) => `Comment: ${e.comment}\nReply: ${e.reply}`).join("\n\n");
   const facts = ctx.kind === "question" ? `\n\nFACTS about this Reel:\n${ctx.faq?.trim() || "(none)"}` : "";
   // The dm_sent reply needs no context; skipping the script there saves tokens.
   const script = ctx.kind === "dm_sent" ? null : scriptForPrompt(ctx.script);
   const scriptBlock = script ? `\n\nSCRIPT of this Reel (what you say in it):\n<script>${script.replace(/<\/?script>/gi, "")}</script>` : "";
-  const system = `${PERSONA}
+  const system = `${personaOf(ctx.voice)}
 
 Rules:
-- Reply in the same language and script as the comment (Hinglish ↔ Hinglish, English ↔ English).
+- ${LANGUAGE_RULE[ctx.voice?.language ?? "match"]}
 - At most 15 words and at most 1 emoji.
 - No links, no @mentions, no phone numbers, no hashtags, no promises or prices you weren't given.
 - Output only the reply text, nothing else.
@@ -355,7 +357,7 @@ export async function generateReply(
       transient &&= out.transient;
       continue;
     }
-    const v = validateReply(out.text, recent, ctx.kind);
+    const v = validateReply(out.text, recent, ctx.kind, ctx.voice);
     if (v.ok) return { text: out.text, source: "gemma" };
     errors.push(label(`invalid:${v.reason}`));
     transient = false;

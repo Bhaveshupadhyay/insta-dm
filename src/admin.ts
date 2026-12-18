@@ -25,10 +25,10 @@ import { dmBudgetLeft, HOUR_MS } from "./ratelimit";
 import type { CommentMessage, CtaRow, Env, ReelRow, ReplyMessage } from "./types";
 import { safeEqual, resetReelCache } from "./webhook";
 
-const MAX_DM_CHARS = 1000; // Instagram's message text limit
+export const MAX_DM_CHARS = 1000; // Instagram's message text limit
 const DLQ_BATCH_MAX = 100;
 
-class HttpError extends Error {
+export class HttpError extends Error {
   constructor(
     readonly status: number,
     message: string,
@@ -98,7 +98,7 @@ export async function handleAdmin(request: Request, env: Env): Promise<Response>
   }
 }
 
-async function body(request: Request): Promise<Record<string, unknown>> {
+export async function body(request: Request): Promise<Record<string, unknown>> {
   const text = await request.text();
   if (!text.trim()) return {};
   try {
@@ -112,7 +112,7 @@ async function body(request: Request): Promise<Record<string, unknown>> {
 
 // ---------- stats ----------
 
-async function stats(env: Env, url: URL) {
+export async function stats(env: Env, url: URL) {
   const hours = Math.min(24 * 30, Math.max(1, Number(url.searchParams.get("hours")) || 24));
   const now = Date.now();
   const since = now - hours * HOUR_MS;
@@ -168,7 +168,7 @@ function reelOut(r: ReelRow) {
   };
 }
 
-function safeParse<T>(s: string, fallback: T): unknown {
+export function safeParse<T>(s: string, fallback: T): unknown {
   try {
     return JSON.parse(s);
   } catch {
@@ -208,7 +208,7 @@ function geminiKey(env: Env): string {
   return env.GEMINI_API_KEY;
 }
 
-async function reanalyze(env: Env, mediaId: string) {
+export async function reanalyze(env: Env, mediaId: string) {
   geminiKey(env);
   if (!(await queueAnalysis(env, mediaId, Date.now()))) throw new HttpError(404, "no such Reel");
   log("info", "admin.reel_reanalyze", { media_id: mediaId });
@@ -221,7 +221,7 @@ async function dropUpload(apiKey: string, before: ReelRow) {
 }
 
 /** The creator's own video, for a Reel we can't watch. Streamed to Gemini; we keep no copy. */
-async function uploadReelVideo(env: Env, mediaId: string, request: Request) {
+export async function uploadReelVideo(env: Env, mediaId: string, request: Request) {
   const apiKey = geminiKey(env);
   const before = await findReel(env, mediaId);
   const mime = (request.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
@@ -325,18 +325,23 @@ async function upsertReel(env: Env, b: Record<string, unknown>) {
     .first<ReelRow>();
   resetReelCache();
   log("info", "admin.reel_saved", { media_id: mediaId, created: !existing });
-  // The script we asked for: analyse it instead of a video that didn't work, so
-  // the Reel leaves needs_input (or failed).
-  const asked = saved!.analysis_status === "needs_input" || saved!.analysis_status === "failed";
-  if (script && asked && env.GEMINI_API_KEY && (await queueAnalysis(env, mediaId, Date.now(), { upload: null }))) {
-    await dropUpload(env.GEMINI_API_KEY, saved!);
-    Object.assign(saved!, { analysis_status: "queued", analysis_error: null });
-  }
+  if (script && (await analyseGivenScript(env, saved!))) Object.assign(saved!, { analysis_status: "queued", analysis_error: null });
   return { created: !existing, reel: reelOut(saved!) };
 }
 
+/**
+ * The script we asked for: analyse it instead of a video that didn't work, so
+ * the Reel leaves needs_input (or failed). False when we weren't waiting for one.
+ */
+export async function analyseGivenScript(env: Env, reel: ReelRow): Promise<boolean> {
+  const asked = reel.analysis_status === "needs_input" || reel.analysis_status === "failed";
+  if (!asked || !env.GEMINI_API_KEY || !(await queueAnalysis(env, reel.media_id, Date.now(), { upload: null }))) return false;
+  await dropUpload(env.GEMINI_API_KEY, reel);
+  return true;
+}
+
 /** max_thread_replies: undefined = not sent, null = back to the default, else 1–MAX_THREAD_REPLIES_LIMIT. */
-function parseMaxThreadReplies(n: unknown): number | null | undefined {
+export function parseMaxThreadReplies(n: unknown): number | null | undefined {
   if (n === undefined || n === null) return n;
   if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > MAX_THREAD_REPLIES_LIMIT) {
     throw new HttpError(400, `max_thread_replies must be a whole number from 1 to ${MAX_THREAD_REPLIES_LIMIT}, or null for the default`);
@@ -420,7 +425,7 @@ async function decideReview(env: Env, commentId: string, b: Record<string, unkno
 
 // ---------- kill switch ----------
 
-async function pause(env: Env, b: Record<string, unknown>) {
+export async function pause(env: Env, b: Record<string, unknown>) {
   const reason = typeof b.reason === "string" && b.reason.trim() ? b.reason.trim().slice(0, 200) : "manual";
   const value = { reason: `admin:${reason}`, at: Date.now() };
   await env.TOKENS.put(PAUSED_KEY, JSON.stringify(value));
@@ -428,7 +433,7 @@ async function pause(env: Env, b: Record<string, unknown>) {
   return { paused: value };
 }
 
-async function resume(env: Env) {
+export async function resume(env: Env) {
   const was = await env.TOKENS.get(PAUSED_KEY);
   await env.TOKENS.delete(PAUSED_KEY);
   log("warn", "admin.resumed", { was });
@@ -457,7 +462,7 @@ async function openDeadLetters(env: Env, limit: number) {
  * consumers drop comments that are already finished and replies that aren't
  * `queued` any more.
  */
-async function replayDlq(env: Env, b: Record<string, unknown>) {
+export async function replayDlq(env: Env, b: Record<string, unknown>) {
   const rows = await openDeadLetters(env, dlqLimit(b));
   const comments: CommentMessage[] = [];
   const replies: ReplyMessage[] = [];

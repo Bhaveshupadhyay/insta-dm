@@ -17,6 +17,7 @@
  * new upload can't be overwritten by an older run. Retries are new messages with a delay; the reconciler requeues
  * rows whose message or worker was lost.
  */
+import { accountToken, envFor, isOwnReel } from "./accounts";
 import { notify } from "./alerts";
 import { analyze, captionScript, scriptFromAnalysis, withCaption, type AnalysisSource, type ReelAnalysis } from "./analysis";
 import { deleteFile, failure, openVideo, uploadVideo, waitForFile, type Failure, type GeminiFile } from "./gemini-files";
@@ -141,7 +142,7 @@ class Run {
 
   /** Not for a Reel that already has a script, yours above all, or an analysis made from its video. */
   private get useFallbacks() {
-    return fallbacksOn(this.env) && Boolean(this.permalink) && !storedScript(this.reel) && !watchedBefore(this.reel);
+    return isOwnReel(this.env, this.reel) && fallbacksOn(this.env) && Boolean(this.permalink) && !storedScript(this.reel) && !watchedBefore(this.reel);
   }
 
   /** Instagram gave no video: our downloader, then Supadata, then ask the creator. */
@@ -232,9 +233,10 @@ class Run {
 
   /** A fresh media_url (they expire), and the caption as it is now. */
   private async fetchMedia(): Promise<{ ok: true; url: string | null } | Failure> {
-    const token = (await getTokenRecord(this.env))?.access_token;
+    const owner = isOwnReel(this.env, this.reel) ? null : this.reel.ig_user_id;
+    const token = owner ? await accountToken(this.env, owner) : (await getTokenRecord(this.env))?.access_token;
     if (!token) return failure("transient", "no_access_token");
-    const { result, media } = await getMedia(this.env, token, this.reel.media_id);
+    const { result, media } = await getMedia(owner ? envFor(this.env, owner) : this.env, token, this.reel.media_id);
     if (!media) return failure("transient", `instagram_${result.outcome}:${result.code ?? result.status}`);
     this.caption = media.caption ?? null;
     this.captionRead = true;
@@ -247,7 +249,8 @@ class Run {
   private async finish(status: Extract<AnalysisStatus, "ready" | "needs_input">, analysis: ReelAnalysis | null, error: string | null) {
     if (!(await this.save(status, analysis, error))) return;
     log("info", "analyze.done", { media_id: this.reel.media_id, status, basis: analysis?.basis, cta: analysis?.cta.type, error });
-    if (status === "needs_input") {
+    // A connected creator is asked in the dashboard instead.
+    if (status === "needs_input" && isOwnReel(this.env, this.reel)) {
       await notify(
         this.env,
         "analyze.needs_input",
