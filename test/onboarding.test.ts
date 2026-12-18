@@ -356,27 +356,46 @@ describe("the server's own account, connected again after a disconnect", () => {
   const own = { ...env, IG_USER_ID: IG_ID };
   const disconnected = (detail: string | null) =>
     env.DB.prepare("INSERT INTO audit_log (ig_user_id, actor, action, detail, at) VALUES (?, 'creator', 'disconnected', ?, 1)").bind(IG_ID, detail).run();
-  const pausedBy = () => env.DB.prepare("SELECT paused_by FROM accounts WHERE ig_user_id = ?").bind(IG_ID).first("paused_by");
+  /** Logs in and returns the pause of the account, which must be saved. */
+  async function pauseAfterLogin() {
+    const res = await login(undefined, own);
+    expect(res.headers.get("location")).toBe("/app");
+    const row = await getAccount(env, IG_ID);
+    expect(row).not.toBeNull();
+    return { by: row!.paused_by, paused: row!.paused_at !== null };
+  }
   beforeEach(() => env.DB.prepare("DELETE FROM audit_log").run());
 
   it.each([['"creator"', "creator"], ['"operator"', "operator"], [null, null]])("has the pause it had (%s)", async (detail, by) => {
     stubMeta();
     await disconnected(detail);
-    await login(undefined, own);
-    expect(await pausedBy()).toBe(by);
+    expect(await pauseAfterLogin()).toEqual({ by, paused: by !== null });
   });
 
   it("isn't paused once someone resumed, nor by logging in again", async () => {
     stubMeta();
     await disconnected('"creator"');
-    await login(undefined, own);
+    expect(await pauseAfterLogin()).toEqual({ by: "creator", paused: true });
     await env.DB.prepare("UPDATE accounts SET paused_at = NULL, paused_by = NULL, connected_at = 1").run();
-    await login(undefined, own);
-    expect(await pausedBy()).toBeNull();
+    expect(await pauseAfterLogin()).toEqual({ by: null, paused: false });
     await env.DB.prepare("DELETE FROM accounts").run();
     await env.DB.prepare("INSERT INTO audit_log (ig_user_id, actor, action, detail, at) VALUES (?, 'operator', 'resume', '1', 2)").bind(IG_ID).run();
-    await login(undefined, own);
-    expect(await pausedBy()).toBeNull();
+    expect(await pauseAfterLogin()).toEqual({ by: null, paused: false });
+  });
+
+  it("is told before a disconnect that its Reels stay, and other accounts that theirs are deleted", async () => {
+    stubMeta();
+    const cookie = `mdm_session=${cookieValue(await login(), "mdm_session")}`;
+    const note = async (e: Env) => (await call("/account", { cookie }, e)).text();
+    expect(await note(env)).toContain("Deletes your access token, your imported Reels and your settings.");
+    expect(await note(own)).toContain("Deletes your access token and your settings. @makable.test is this server's own account");
+    await env.DB.prepare(
+      "INSERT INTO accounts (ig_user_id, app_user_id, username, access_token, connected_at, updated_at) SELECT ?, app_user_id, ?, access_token, 1, 1 FROM accounts",
+    )
+      .bind(SECOND.id, SECOND.username)
+      .run();
+    expect(await note(own)).toContain("the other accounts' imported Reels");
+    expect(await note({ ...env, IG_USER_ID: SECOND.id })).toContain("@second.account is this server's own account");
   });
 });
 

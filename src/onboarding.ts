@@ -395,7 +395,7 @@ async function accountPage(request: Request, env: Env): Promise<Response> {
   const account = await sessionAccount(request, env);
   if (!account) return redirect("/connect", readCookie(request, SESSION_COOKIE) ? [clearCookie(SESSION_COOKIE)] : []);
   const others = (await connectionAccounts(env, account)).filter((a) => a.ig_user_id !== account.ig_user_id);
-  return page(`@${account.username}`, accountHtml(account, others));
+  return page(`@${account.username}`, accountHtml(account, others, disconnectNote(env, [account, ...others])));
 }
 
 async function disconnect(request: Request, env: Env, url: URL): Promise<Response> {
@@ -538,7 +538,16 @@ async function connectPage(request: Request, env: Env, url: URL): Promise<Respon
   );
 }
 
-function accountHtml(a: AccountRow, others: AccountRow[]): string {
+/** What "Disconnect" on the account page does. */
+function disconnectNote(env: Env, [account, ...others]: AccountRow[]): string {
+  const also = others.length ? `Also disconnects ${others.map((o) => `@${esc(o.username)}`).join(", ")}, from the same connection. ` : "";
+  const own = [account, ...others].find((a) => isOwnAccount(env, a.ig_user_id));
+  if (!own) return `${also}Deletes your access token, your imported Reels and your settings.`;
+  const deleted = others.length ? "access token, the other accounts' imported Reels and your settings" : "access token and your settings";
+  return `${also}Deletes your ${deleted}. @${esc(own.username)} is this server's own account: it keeps its Reels and comments, and goes on answering with the server's token.`;
+}
+
+function accountHtml(a: AccountRow, others: AccountRow[], disconnectNote: string): string {
   const otherNames = others.map((o) => `@${esc(o.username)}`).join(", ");
   const granted = (a.permissions ?? "").split(",").filter(Boolean);
   const type = a.account_type === "MEDIA_CREATOR" ? "Creator account" : a.account_type === "BUSINESS" ? "Business account" : "Professional account";
@@ -574,7 +583,7 @@ function accountHtml(a: AccountRow, others: AccountRow[]): string {
     </div>
     <form method="post" action="/account/disconnect" class="disconnect">
       <button type="submit" class="secondary">Disconnect Instagram</button>
-      <span class="small">${others.length ? `Also disconnects ${otherNames}, from the same connection. ` : ""}Deletes your access token, your imported Reels and your settings.</span>
+      <span class="small">${disconnectNote}</span>
     </form>`;
 }
 

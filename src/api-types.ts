@@ -16,6 +16,8 @@ export interface ApiMe {
   others: ApiAccount[];
   /** You run this server: the Admin page is yours. */
   operator: boolean;
+  /** Username of the server's own account, if it is part of this connection. A disconnect keeps its Reels. */
+  own_username: string | null;
   /** Comments on this account are answered. False for connected accounts until phase 2 is done. */
   live: boolean;
   /** Link DMs are switched on for this server. */

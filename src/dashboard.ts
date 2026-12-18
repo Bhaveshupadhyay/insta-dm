@@ -140,6 +140,7 @@ async function me({ env, account }: Ctx): Promise<ApiMe> {
     },
     others: others.map(accountOut),
     operator: own,
+    own_username: [account, ...others].find((a) => isOwnAccount(env, a.ig_user_id))?.username ?? null,
     live: own,
     dms_live: dmsEnabled(env),
     dry_run: isDryRun(env),

@@ -72,14 +72,20 @@ function PauseCard({ me, refresh }: Props) {
   );
 }
 
+/** The server's own account goes on without a connection, so its Reels stay. */
+function deletedBy({ own_username: own, others }: ApiMe): string {
+  if (!own) return "the access token, Reels, comments, messages and settings.";
+  const deleted = others.length ? "the access token, the settings, and the other accounts' Reels, comments and messages." : "the access token and settings.";
+  return `${deleted} @${own} is this server's own account: its Reels, comments and messages stay, and it goes on answering with the server's token. Pause it first to stop that.`;
+}
+
 function DisconnectCard({ me }: { me: ApiMe }) {
   const [typed, setTyped] = useState("");
   const names = [me.account, ...me.others].map((a) => `@${a.username}`).join(", ");
   return (
     <section className="card">
       <h2>Disconnect and delete my data</h2>
-      <p className="muted">Connected on {date(me.account.connected_at)}. This disconnects {names} and deletes the access token, Reels, comments, messages and settings. It can't be undone.</p>
-      {me.live && <p className="hint">@{me.account.username} is this server's own account: its Reels and comments stay, and it keeps answering with the server's token. Use Pause to stop it.</p>}
+      <p className="muted">Connected on {date(me.account.connected_at)}. This disconnects {names} and deletes {deletedBy(me)} Disconnecting can't be undone.</p>
       <form method="post" action="/account/disconnect">
         <Field label={`Type ${me.account.username} to confirm`}>{(p) => <input {...p} autoComplete="off" autoCapitalize="none" value={typed} onChange={(e) => setTyped(e.target.value)} />}</Field>
         <button className="danger" disabled={typed.trim().replace(/^@/, "") !== me.account.username}>Disconnect and delete</button>
