@@ -102,12 +102,15 @@ export async function handleDashboard(request: Request, env: Env): Promise<Respo
 /** Only our own pages may change something. */
 const originOk = (request: Request, url: URL) => request.method === "GET" || sameOrigin(request, url);
 
+/** The /admin routes are for the operator. */
+const mayUse = (env: Env, account: AccountRow, route: string) => !route.includes(" /admin") || isOwnAccount(env, account.ig_user_id);
+
 /** The session's account, if it may use this route. */
 async function signedIn(request: Request, env: Env, url: URL, route: string): Promise<AccountRow> {
   if (!originOk(request, url)) throw new HttpError(403, "forbidden");
   const account = loginConfigured(env) ? await sessionAccount(request, env) : null;
   if (!account) throw new HttpError(401, "Please sign in again.");
-  if (route.includes(" /admin") && !isOwnAccount(env, account.ig_user_id)) throw new HttpError(404, "not found");
+  if (!mayUse(env, account, route)) throw new HttpError(404, "not found");
   return account;
 }
 
