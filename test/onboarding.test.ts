@@ -394,8 +394,8 @@ describe("the server's own account, connected again after a disconnect", () => {
     )
       .bind(SECOND.id, SECOND.username)
       .run();
-    expect(await note(own)).toContain("the other accounts' imported Reels");
-    expect(await note({ ...env, IG_USER_ID: SECOND.id })).toContain("@second.account is this server's own account");
+    expect(await note(own)).toContain("the imported Reels of @second.account. @makable.test is this server's own account");
+    expect(await note({ ...env, IG_USER_ID: SECOND.id })).toContain("the imported Reels of @makable.test. @second.account is this server's own account");
   });
 });
 

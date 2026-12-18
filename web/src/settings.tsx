@@ -73,9 +73,10 @@ function PauseCard({ me, refresh }: Props) {
 }
 
 /** The server's own account goes on without a connection, so its Reels stay. */
-function deletedBy({ own_username: own, others }: ApiMe): string {
+function deletedBy({ own_username: own, account, others }: ApiMe): string {
   if (!own) return "the access token, Reels, comments, messages and settings.";
-  const deleted = others.length ? "the access token, the settings, and the other accounts' Reels, comments and messages." : "the access token and settings.";
+  const rest = [account, ...others].filter((a) => a.username !== own).map((a) => `@${a.username}`);
+  const deleted = rest.length ? `the access token, the settings, and the Reels, comments and messages of ${rest.join(", ")}.` : "the access token and settings.";
   return `${deleted} @${own} is this server's own account: its Reels, comments and messages stay, and it goes on answering with the server's token. Pause it first to stop that.`;
 }
 

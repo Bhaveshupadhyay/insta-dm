@@ -538,17 +538,19 @@ async function connectPage(request: Request, env: Env, url: URL): Promise<Respon
   );
 }
 
+const names = (accounts: AccountRow[]) => accounts.map((a) => `@${esc(a.username)}`).join(", ");
+
 /** What "Disconnect" on the account page does. */
-function disconnectNote(env: Env, [account, ...others]: AccountRow[]): string {
-  const also = others.length ? `Also disconnects ${others.map((o) => `@${esc(o.username)}`).join(", ")}, from the same connection. ` : "";
-  const own = [account, ...others].find((a) => isOwnAccount(env, a.ig_user_id));
+function disconnectNote(env: Env, accounts: AccountRow[]): string {
+  const also = accounts.length > 1 ? `Also disconnects ${names(accounts.slice(1))}, from the same connection. ` : "";
+  const own = accounts.find((a) => isOwnAccount(env, a.ig_user_id));
   if (!own) return `${also}Deletes your access token, your imported Reels and your settings.`;
-  const deleted = others.length ? "access token, the other accounts' imported Reels and your settings" : "access token and your settings";
+  const rest = accounts.filter((a) => a !== own);
+  const deleted = rest.length ? `access token, your settings and the imported Reels of ${names(rest)}` : "access token and your settings";
   return `${also}Deletes your ${deleted}. @${esc(own.username)} is this server's own account: it keeps its Reels and comments, and goes on answering with the server's token.`;
 }
 
 function accountHtml(a: AccountRow, others: AccountRow[], disconnectNote: string): string {
-  const otherNames = others.map((o) => `@${esc(o.username)}`).join(", ");
   const granted = (a.permissions ?? "").split(",").filter(Boolean);
   const type = a.account_type === "MEDIA_CREATOR" ? "Creator account" : a.account_type === "BUSINESS" ? "Business account" : "Professional account";
   const expires = a.token_expires_at ? new Date(a.token_expires_at).toUTCString().slice(5, 16) : "Never (until you disconnect or remove the app)";
@@ -571,7 +573,7 @@ function accountHtml(a: AccountRow, others: AccountRow[], disconnectNote: string
       <dl>
         <dt>Connected</dt><dd>${esc(new Date(a.connected_at).toUTCString().slice(5, 22))} UTC</dd>
         <dt>Comment notifications</dt><dd>${a.webhooks_subscribed ? "On" : "Not on yet: connect again to retry"}</dd>
-        ${others.length ? `<dt>Also connected</dt><dd>${otherNames}</dd>` : ""}
+        ${others.length ? `<dt>Also connected</dt><dd>${names(others)}</dd>` : ""}
         <dt>Access expires</dt><dd>${esc(expires)}</dd>
         <dt>Permissions</dt><dd>${granted.length ? granted.map((p) => `<code>${esc(p)}</code>`).join(" ") : "–"}</dd>
       </dl>
