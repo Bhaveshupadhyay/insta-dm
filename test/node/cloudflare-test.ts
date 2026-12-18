@@ -83,7 +83,7 @@ export const env = {
 // Workers tests get fresh storage for each test (isolated storage); so do these.
 beforeEach(async () => {
   // DELETE, not TRUNCATE: insta_app has no TRUNCATE grant, on purpose.
-  for (const t of ["comments", "reels", "dm_recipients", "dead_letters", "threads", "kv", "accounts", "ctas"]) await pool.query(`DELETE FROM ${t}`);
+  for (const t of ["comments", "reels", "dm_recipients", "dead_letters", "threads", "kv", "accounts", "ctas", "audit_log"]) await pool.query(`DELETE FROM ${t}`);
   await pool.query(`DELETE FROM ${BOSS_SCHEMA}.job`);
 });
 

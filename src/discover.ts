@@ -13,7 +13,12 @@
  *   - its caption as the script, until the analysis writes the real one.
  *
  * The hourly sweep picks up comments whose webhook never arrived.
+ *
+ * Reels of creators connected through /connect are found with their own token,
+ * at login and then on the same 15-minute run. Their automation starts off:
+ * the creator turns it on in the dashboard.
  */
+import { accountToken, envFor, isOwnAccount } from "./accounts";
 import { notify } from "./alerts";
 import { captionScript } from "./analysis";
 import { mediaColumns, queueAnalysis } from "./analyze";
@@ -30,6 +35,8 @@ export interface DiscoverResult {
   added: string[];
   /** Reels whose analysis was queued: the new ones, and known ones never analysed. */
   queued: string[];
+  /** Instagram didn't give (all of) the posts; the next run looks again. */
+  failed?: true;
 }
 
 export function isReel(m: IgMedia): boolean {
@@ -44,31 +51,63 @@ export function titleFrom(caption: string | undefined): string | null {
   return line ? line.slice(0, 120) : null;
 }
 
-export async function discoverReels(env: Env, token: string, now: number): Promise<DiscoverResult> {
+/** env.IG_USER_ID is the account to look at: our own, or a connected one (envFor), given as `owner`. */
+export async function discoverReels(env: Env, token: string, now: number, owner: string | null = null): Promise<DiscoverResult> {
   const out: DiscoverResult = { added: [], queued: [] };
-  const { result, media } = await listRecentMedia(env, token);
+  const { result, media } = await listRecentMedia(env, token, now - EXPIRE_AFTER_MS);
   if (result.outcome !== "ok") {
     log("warn", "discover.list_failed", { outcome: result.outcome, status: result.status, code: result.code });
-    return out;
+    out.failed = true;
   }
 
   const reels = media.filter((m) => isNewReel(m, now));
   if (reels.length === 0) return out;
 
-  const { results } = await env.DB.prepare(
-    `SELECT media_id, analysis_status FROM reels WHERE media_id IN (${reels.map(() => "?").join(",")})`,
-  )
-    .bind(...reels.map((m) => m.id))
-    .all<Pick<ReelRow, "media_id" | "analysis_status">>();
-  const known = new Map(results.map((r) => [r.media_id, r.analysis_status]));
+  const known = await knownReels(env, reels.map((m) => m.id));
 
   for (const m of reels) {
-    if (!known.has(m.id) && (await addReel(env, m, now))) out.added.push(m.id);
+    if (!known.has(m.id) && (await addReel(env, m, now, owner))) out.added.push(m.id);
     // Without a key the status stays empty, so a later run picks the Reel up.
     if (env.GEMINI_API_KEY && !known.get(m.id) && (await queueAnalysis(env, m.id, now, { onlyNew: true }))) out.queued.push(m.id);
   }
-  log("info", "discover.done", { ...out });
+  log("info", "discover.done", { ...out, owner });
   return out;
+}
+
+/** The analysis status of those we have. */
+async function knownReels(env: Env, ids: string[]): Promise<Map<string, ReelRow["analysis_status"]>> {
+  const known = new Map<string, ReelRow["analysis_status"]>();
+  // D1 takes at most 100 values per statement.
+  for (let i = 0; i < ids.length; i += 100) {
+    const some = ids.slice(i, i + 100);
+    const { results } = await env.DB.prepare(`SELECT media_id, analysis_status FROM reels WHERE media_id IN (${some.map(() => "?").join(",")})`)
+      .bind(...some)
+      .all<Pick<ReelRow, "media_id" | "analysis_status">>();
+    for (const r of results) known.set(r.media_id, r.analysis_status);
+  }
+  return known;
+}
+
+/**
+ * Import a connected creator's recent Reels. Never throws: a login or a cron run
+ * goes on without it, and the next run finds the Reels. Null when it couldn't look.
+ */
+export async function importReels(env: Env, igUserId: string, now: number): Promise<DiscoverResult | null> {
+  if (isOwnAccount(env, igUserId)) return null; // found with the server's own token
+  try {
+    const token = await accountToken(env, igUserId);
+    return token ? await discoverReels(envFor(env, igUserId), token, now, igUserId) : null;
+  } catch (err) {
+    log("error", "discover.import_failed", { ig_user_id: igUserId, error: String(err) });
+    return null;
+  }
+}
+
+export async function discoverForConnectedAccounts(env: Env, now: number): Promise<void> {
+  const { results } = await env.DB.prepare("SELECT ig_user_id FROM accounts WHERE ig_user_id <> ? AND paused_at IS NULL ORDER BY ig_user_id")
+    .bind(env.IG_USER_ID)
+    .all<{ ig_user_id: string }>();
+  for (const a of results) await importReels(env, a.ig_user_id, now);
 }
 
 /**
@@ -98,18 +137,24 @@ export async function ensureReel(env: Env, mediaId: string, now: number): Promis
   return "known";
 }
 
-/** False when another run added it first. */
-async function addReel(env: Env, m: IgMedia, now: number): Promise<boolean> {
+/** False when another run added it first, or the account was disconnected meanwhile. */
+async function addReel(env: Env, m: IgMedia, now: number, owner: string | null = null): Promise<boolean> {
   const c = mediaColumns(m);
-  const { meta } = await env.DB.prepare(
+  const insert = env.DB.prepare(
     `INSERT INTO reels (media_id, title, keywords, dm_template, faq, script, script_source, public_reply_rate, enabled, created_at,
-       permalink, caption, thumbnail_url, posted_at)
-     VALUES (?, ?, '[]', '', NULL, ?, 'caption', 1, 1, ?, ?, ?, ?, ?)
+       permalink, caption, thumbnail_url, posted_at, ig_user_id)
+     SELECT CAST(? AS TEXT), CAST(? AS TEXT), '[]', '', NULL, CAST(? AS TEXT), 'caption', 1, CAST(? AS INTEGER), CAST(? AS BIGINT),
+       CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS BIGINT), CAST(? AS TEXT)
+     WHERE CAST(? AS TEXT) IS NULL OR EXISTS (SELECT 1 FROM accounts WHERE ig_user_id = ?)
      ON CONFLICT(media_id) DO NOTHING`,
-  )
-    .bind(m.id, titleFrom(m.caption), captionScript(m.caption), now, c.permalink, c.caption, c.thumbnail_url, c.posted_at)
-    .run();
+  ).bind(m.id, titleFrom(m.caption), captionScript(m.caption), owner ? 0 : 1, now, c.permalink, c.caption, c.thumbnail_url, c.posted_at, owner, owner, owner);
+  // The update locks the account's row (Postgres): a disconnect runs either before
+  // this, and nothing is added, or after it, and deletes the Reel too (removeConnections).
+  const { meta } = owner
+    ? (await env.DB.batch([env.DB.prepare("UPDATE accounts SET updated_at = updated_at WHERE ig_user_id = ?").bind(owner), insert]))[1]
+    : await insert.run();
   if (!meta.changes) return false;
+  if (owner) return true; // the creator sees it in the dashboard
   resetReelCache(); // before anything can fail: the webhook should know the Reel from now on
   await notify(
     env,

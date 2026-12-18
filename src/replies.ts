@@ -1,3 +1,4 @@
+import { ownSettings } from "./accounts";
 import { notify } from "./alerts";
 import { processLike } from "./likes";
 import { lowerReplyRate, recentReplies, setReplyStatus } from "./db";
@@ -172,6 +173,14 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
     return msg.ack();
   }
 
+  // Paused in the dashboard: skipped, not held. Nobody wants days of replies at once on resume.
+  const settings = await ownSettings(env);
+  if (settings.paused) {
+    await setReplyStatus(env.DB, comment_id, "skipped", now);
+    log("info", "replies.paused_by_creator", { comment_id });
+    return msg.ack();
+  }
+
   if (await env.TOKENS.get(PAUSED_KEY)) {
     log("warn", "replies.paused", { comment_id });
     return msg.retry({ delaySeconds: PAUSED_RETRY_DELAY_S });
@@ -198,6 +207,7 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
       script: row.script,
       thread,
       author: row.username ? `@${row.username}` : null,
+      voice: settings.voice,
     },
     recent,
     fetch,

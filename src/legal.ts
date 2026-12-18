@@ -141,7 +141,7 @@ const DELETION = page(
 <h2>If you connected your Instagram account</h2>
 <p>Any of these deletes your data:</p>
 <ol>
-  <li>Sign in at <a href="/account">insta.makable.tech/account</a> and choose <strong>Disconnect Instagram</strong>.</li>
+  <li>Sign in at <a href="/app/settings">insta.makable.tech/app/settings</a> and choose <strong>Disconnect and delete</strong>.</li>
   <li>In Instagram: <strong>Settings → Website permissions → Apps and websites</strong>, find ${PRODUCT}, and remove it. We stop at once and delete your data.</li>
   <li>Email ${CONTACT} from your account's contact address, or with your Instagram username, asking us to delete your data.</li>
 </ol>

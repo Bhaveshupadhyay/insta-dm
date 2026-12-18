@@ -1,10 +1,11 @@
+import { OWN_REEL } from "./accounts";
 import { log } from "./log";
 import type { CommentMessage, Env, IgWebhookPayload } from "./types";
 
 const SEND_BATCH_MAX = 100; // Cloudflare Queues limit per sendBatch()
 const REEL_CACHE_MS = 60_000;
 
-/** Every Reel in the table, and whether its automation is on. */
+/** Every Reel of our own account, and whether its automation is on. */
 let reelCache: { enabled: Map<string, boolean>; at: number } | null = null;
 
 /** Test hook: forget the cached Reel list. */
@@ -14,7 +15,9 @@ export function resetReelCache() {
 
 async function knownReels(env: Env, now: number): Promise<Map<string, boolean>> {
   if (!reelCache || now - reelCache.at > REEL_CACHE_MS) {
-    const { results } = await env.DB.prepare("SELECT media_id, enabled FROM reels").all<{ media_id: string; enabled: number }>();
+    const { results } = await env.DB.prepare(`SELECT media_id, enabled FROM reels WHERE ${OWN_REEL}`)
+      .bind(env.IG_USER_ID)
+      .all<{ media_id: string; enabled: number }>();
     reelCache = { enabled: new Map(results.map((r) => [r.media_id, Boolean(r.enabled)])), at: now };
   }
   return reelCache.enabled;

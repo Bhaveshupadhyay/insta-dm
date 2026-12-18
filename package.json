@@ -9,19 +9,26 @@
     "deploy": "wrangler deploy",
     "db:migrate:local": "wrangler d1 migrations apply insta-dm --local",
     "db:migrate:remote": "wrangler d1 migrations apply insta-dm --remote",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p web",
     "test": "vitest run",
     "test:watch": "vitest",
     "build:server": "esbuild server/main.ts --bundle --platform=node --format=esm --target=node22 --packages=external --sourcemap --outfile=dist/main.js",
-    "test:node": "vitest run -c vitest.node.config.ts"
+    "test:node": "vitest run -c vitest.node.config.ts",
+    "build:web": "vite build -c web/vite.config.ts"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.11.3",
     "@cloudflare/workers-types": "^5.20261210.1",
     "@types/node": "^22.20.8",
     "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
     "esbuild": "^0.28.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "typescript": "^7.0.2",
+    "vite": "^8.4.4",
     "vitest": "^4.1.12",
     "wrangler": "^4.173.1"
   },

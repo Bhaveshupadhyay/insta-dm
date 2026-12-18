@@ -14,6 +14,7 @@ import "./polyfills";
 import { PgBoss } from "pg-boss";
 import { log } from "../src/log";
 import { requeueQueuedReplies, startApi, startWorker } from "./app";
+import { assets } from "./assets";
 import { buildEnv } from "./env";
 import { PgKV } from "./kv";
 import { migrate, BOSS_SCHEMA } from "./migrate";
@@ -68,7 +69,7 @@ async function api() {
   const pool = createPool(db, int("PG_POOL_MAX", 10), "insta-dm-api");
   // The api only sends jobs: no supervision, no cron.
   const boss = await startBoss(db, 2, { supervise: false, schedule: false });
-  const { server, ctx } = startApi(buildEnv(pool, boss), int("PORT", 8787));
+  const { server, ctx } = startApi({ ...buildEnv(pool, boss), ASSETS: assets(process.env.WEB_DIR ?? "dist/web") }, int("PORT", 8787));
   onShutdown(async () => {
     await new Promise<void>((r) => server.close(() => r()));
     await ctx.drain();

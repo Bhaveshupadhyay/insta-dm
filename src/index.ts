@@ -1,9 +1,11 @@
 import { handleAdmin } from "./admin";
 import { notify } from "./alerts";
+import { handleApp } from "./app-shell";
 import { handleAnalyze } from "./analyze";
 import { handleComments } from "./consumer";
 import { handleLegal } from "./legal";
 import { runCron } from "./cron";
+import { handleDashboard } from "./dashboard";
 import { handleDeadLetters } from "./dlq";
 import { log } from "./log";
 import { handleOnboarding, isOnboardingPath } from "./onboarding";
@@ -89,6 +91,8 @@ async function route(request: Request, env: Env): Promise<Response> {
     return new Response("method not allowed", { status: 405, headers: { allow: "GET, POST" } });
   }
   if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) return handleAdmin(request, env);
+  if (url.pathname.startsWith("/api/")) return handleDashboard(request, env);
+  if (url.pathname === "/app" || url.pathname.startsWith("/app/")) return handleApp(request, env);
   if (url.pathname === "/health") return new Response("ok");
   if (isOnboardingPath(url.pathname)) return handleOnboarding(request, env);
   if (request.method === "GET") {

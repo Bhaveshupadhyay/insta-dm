@@ -234,10 +234,10 @@ TEST_PG_ADMIN_URL=postgres://postgres:devsuper@localhost:55432/postgres npm run 
 |---|---|
 | `GET /connect` (and `/`) | "Continue with Instagram" page, listing what the app will do |
 | `GET /auth/instagram` | redirects to `facebook.com/dialog/oauth` with `config_id`, `prompt=login` and a one-time `state` (KV + cookie) |
-| `GET /auth/instagram/callback` | code → Business Integration System User Access Token (`graph.facebook.com/oauth/access_token`, Meta app secret) → `/me?fields=client_business_id` → `/me/assigned_instagram_accounts` → `POST /{ig-id}/subscribed_apps` (`comments,messages`) → one `accounts` row per shared account → `/account` for the first |
+| `GET /auth/instagram/callback` | code → Business Integration System User Access Token (`graph.facebook.com/oauth/access_token`, Meta app secret) → `/me?fields=client_business_id` → `/me/assigned_instagram_accounts` → `POST /{ig-id}/subscribed_apps` (`comments,messages`) → one `accounts` row per shared account → imports their recent Reels → `/app` for the first |
 | `GET /account` | the connected account (picture, @username, permissions, webhook status), behind a signed 30-day session cookie |
-| `POST /account/disconnect` | unsubscribes webhooks and deletes every account and token of that connection (same-origin only) |
-| `POST /auth/instagram/deauthorize`, `POST /auth/instagram/data-deletion` | Meta's callbacks: verify `signed_request` and delete the account |
+| `POST /account/disconnect` | unsubscribes webhooks and deletes every account of that connection: token, Reels, comments, settings (same-origin only). The server's own Reels (`IG_USER_ID`) stay |
+| `POST /auth/instagram/deauthorize`, `POST /auth/instagram/data-deletion` | Meta's callbacks: verify `signed_request` and delete the account with its data |
 
 The token belongs to the creator's business portfolio, covers every account they shared, never expires (the configuration says so), and is used on `graph.facebook.com` with the Instagram account ID in the path. It stops working if they remove the app from their portfolio; then they connect again.
 
@@ -256,7 +256,30 @@ npx wrangler secret put SESSION_SECRET     # any long random string
 
 Without them `/connect` answers 503.
 
-**Not wired up yet:** connected accounts are stored, but the comment pipeline still works for one account (`IG_USER_ID`, KV `ig_token`, webhook signed with `IG_APP_SECRET`). Running Makable DM for many accounts needs the webhook to verify with `LOGIN_APP_SECRET`, look up each event's account in `accounts`, and per-account Reels.
+**Not wired up yet:** connected creators get their Reels imported and analysed (with their own token) and can set everything up in the dashboard, but comments are still answered for one account only (`IG_USER_ID`, KV `ig_token`, webhook signed with `IG_APP_SECRET`). The webhook, the consumer and the sweep skip every other account's Reels, so none is ever answered with your token. Going further needs the rest of phase 2: the webhook verified with `LOGIN_APP_SECRET` and routed by `entry.id`, and per-account tokens and budgets when sending.
+
+## Dashboard (phase 4)
+
+A React app in [web/](web/), served under `/app` by [src/app-shell.ts](src/app-shell.ts), over the JSON API in [src/dashboard.ts](src/dashboard.ts) (its routes are listed at the top of that file). Same sign-in as `/connect`.
+
+| Screen | |
+|---|---|
+| Welcome | first visit of a connected creator: language, first-person forms, tone, example replies |
+| Reels | thumbnail, processing state, automation on/off, comments / DMs / replies |
+| A Reel | the call to action we found and the DM it sends (with a preview), what the AI understood, the script, public replies, activity |
+| Settings | voice, hourly DM limit (it can only lower `DM_PER_HOUR`), pause, disconnect and delete |
+| Admin | only for the account in `IG_USER_ID`: accounts, counts, pause an account, stop all sending, replay dead letters |
+
+- **Whose data:** `reels.ig_user_id` is the owner; `NULL` is the server's own account. Every `/api/reels/:id` route starts from `ownedReel()`, and `test/dashboard.test.ts` runs every route against another account's data. A new route in `ROUTES` is covered by that test automatically.
+- **Saving a call to action** writes `ctas` and the Reel's `dm_template` (message + link), which is what the consumer sends, and only while `DMS_ENABLED` is on.
+- **Pausing in the dashboard** holds DMs as `pending` rows (the reconciler requeues them after resume) and skips public replies. The kill switch (KV `paused`) is separate. If the server's own account is disconnected while paused, it stays paused until it is connected again and resumed, or until `POST /admin/resume`.
+- A creator can start at most 30 analyses a day.
+
+```bash
+npm run build:web     # into dist/web; wrangler dev/deploy and the Docker image do this themselves
+```
+
+**Migrate before you deploy:** the webhook reads `reels.ig_user_id` (migration 0009). On the Worker, run `npm run db:migrate:remote` before `npm run deploy`; on the VPS `docker compose up` already migrates first.
 
 ## Legal pages and domain
 

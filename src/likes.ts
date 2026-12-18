@@ -20,6 +20,7 @@
  */
 import { notify } from "./alerts";
 import { LIKE_THRESHOLD } from "./decisions";
+import { ownSettings } from "./accounts";
 import { likeComment, PAUSED_KEY } from "./instagram";
 import { log } from "./log";
 import { backoffDelay } from "./ratelimit";
@@ -132,6 +133,10 @@ export async function processLike(msg: Message<ReplyMessage>, env: Env) {
   if (row?.like_status !== "queued") return msg.ack();
 
   if (!likesEnabled(env)) {
+    await setLikeStatus(env, comment_id, "skipped");
+    return msg.ack();
+  }
+  if ((await ownSettings(env)).paused) {
     await setLikeStatus(env, comment_id, "skipped");
     return msg.ack();
   }

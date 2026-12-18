@@ -1,3 +1,7 @@
+import type { AnalysisStatus } from "./statuses";
+
+export type { AnalysisStatus, DmStatus, ReplyStatus } from "./statuses";
+
 export interface Env {
   DB: D1Database;
   COMMENTS_Q: Queue<CommentMessage>;
@@ -80,6 +84,8 @@ export interface Env {
   LOGIN_APP_SECRET?: string;
   LOGIN_CONFIG_ID?: string;
   SESSION_SECRET?: string;
+  /** The built dashboard, dist/web (web/, served by src/app-shell.ts). */
+  ASSETS?: { fetch(request: Request): Promise<Response> };
 }
 
 /** What the webhook puts on the comments-in queue. */
@@ -109,26 +115,10 @@ export interface AnalyzeMessage {
   media_id: string;
 }
 
-/** needs_input: we can't watch the video; the creator uploads it or pastes a script. */
-export type AnalysisStatus = "queued" | "fetching" | "analyzing" | "ready" | "needs_input" | "failed";
-
-/** posting: the POST to Instagram may have gone out; never posted again. */
-export type ReplyStatus = "pending" | "queued" | "posting" | "sent" | "skipped" | "failed" | "dry_run";
-
-export type DmStatus =
-  | "pending"
-  | "sending"
-  | "sent"
-  | "skipped"
-  | "duplicate_user"
-  | "failed"
-  | "expired"
-  | "review"
-  /** DRY_RUN: would have been sent. Counts toward the hourly budget. */
-  | "dry_run";
-
 export interface ReelRow {
   media_id: string;
+  /** Whose Reel it is; null = the server's own account, IG_USER_ID (src/accounts.ts). */
+  ig_user_id: string | null;
   title: string | null;
   keywords: string;
   dm_template: string;

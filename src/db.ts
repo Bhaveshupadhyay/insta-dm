@@ -1,10 +1,12 @@
+import { OWN_REEL } from "./accounts";
 import type { Classification } from "./classify";
 import type { CommentMessage, DmStatus, ReelRow, ReplyStatus } from "./types";
 
-/** IDs of Reels with automation turned on. */
-export async function enabledReelIds(db: D1Database): Promise<string[]> {
+/** IDs of our own account's Reels with automation turned on. */
+export async function enabledReelIds(db: D1Database, ownId: string): Promise<string[]> {
   const { results } = await db
-    .prepare("SELECT media_id FROM reels WHERE enabled = 1")
+    .prepare(`SELECT media_id FROM reels WHERE enabled = 1 AND ${OWN_REEL}`)
+    .bind(ownId)
     .all<{ media_id: string }>();
   return results.map((r) => r.media_id);
 }

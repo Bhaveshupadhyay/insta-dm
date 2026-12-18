@@ -6,7 +6,9 @@ RUN npm ci
 COPY tsconfig.json ./
 COPY src ./src
 COPY server ./server
-RUN npx esbuild server/main.ts --bundle --platform=node --format=esm --target=node22 \
+COPY web ./web
+RUN npm run build:web \
+ && npx esbuild server/main.ts --bundle --platform=node --format=esm --target=node22 \
       --packages=external --sourcemap --outfile=dist/main.js \
  && npm prune --omit=dev
 
