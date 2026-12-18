@@ -1,0 +1,11 @@
+node_modules
+dist
+.git
+.wrangler
+.idea
+.claude
+.dev.vars*
+deploy/.env
+coverage
+fixtures
+test

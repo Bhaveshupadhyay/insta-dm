@@ -198,6 +198,17 @@ curl -s -X POST "$WORKER/admin/resume" -H "Authorization: Bearer $ADMIN_TOKEN"
 
 A Reel change reaches the webhook's Reel cache within 60 seconds.
 
+## Running on a VPS (Node + Postgres)
+
+The same code also runs on a VPS: Node, Postgres 18, pg-boss for the queues and crons, pgBackRest for continuous backups to R2. `server/` holds small adapters that give `src/` its D1, KV and Queue bindings on Postgres, so nothing in `src/` is Worker-only. Setup, the shadow run next to the Worker, and cutover: [docs/VPS_RUNBOOK.md](docs/VPS_RUNBOOK.md).
+
+```bash
+npm run build:server                       # dist/main.js: migrate | api | worker | kv-put
+TEST_PG_ADMIN_URL=postgres://postgres:devsuper@localhost:55432/postgres npm run test:node
+```
+
+`SHADOW_WEBHOOK_URL` (Worker secret, optional) copies every webhook to the VPS while both run.
+
 ## Instagram onboarding (Makable DM, Unified Login)
 
 [src/onboarding.ts](src/onboarding.ts) lets any Instagram professional account connect itself to the **Makable DM** Meta app, which is what App Review needs to see. It uses the **Instagram API with Unified Login**: Meta no longer offers "API setup with Instagram login" to new apps. Creators log in with Instagram or Facebook (Facebook Login for Business), pick their business portfolio (Meta can create one) and the Instagram account to share. No Facebook Page is needed.
@@ -208,7 +219,7 @@ A Reel change reaches the webhook's Reel cache within 60 seconds.
 | `GET /auth/instagram` | redirects to `facebook.com/dialog/oauth` with `config_id`, `prompt=login` and a one-time `state` (KV + cookie) |
 | `GET /auth/instagram/callback` | code → Business Integration System User Access Token (`graph.facebook.com/oauth/access_token`, Meta app secret) → `/me?fields=client_business_id` → `/me/assigned_instagram_accounts` → `POST /{ig-id}/subscribed_apps` (`comments,messages`) → one `accounts` row per shared account → `/account` for the first |
 | `GET /account` | the connected account (picture, @username, permissions, webhook status), behind a signed 30-day session cookie |
-| `POST /account/disconnect` | unsubscribes webhooks, deletes the row and its token (same-origin only) |
+| `POST /account/disconnect` | unsubscribes webhooks and deletes the token with every account that login shared (same-origin only) |
 | `POST /auth/instagram/deauthorize`, `POST /auth/instagram/data-deletion` | Meta's callbacks: verify `signed_request` and delete the account |
 
 The token belongs to the creator's business portfolio, covers every account they shared, never expires (the configuration says so), and is used on `graph.facebook.com` with the Instagram account ID in the path. It stops working if they remove the app from their portfolio; then they connect again.

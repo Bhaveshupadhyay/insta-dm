@@ -236,11 +236,11 @@ async function upsertReel(env: Env, b: Record<string, unknown>) {
        faq = excluded.faq, public_reply_rate = excluded.public_reply_rate,
        enabled = excluded.enabled,
        -- Like script: a request without "max_thread_replies" keeps the row's current value; null resets it.
-       max_thread_replies = CASE WHEN ? THEN excluded.max_thread_replies ELSE reels.max_thread_replies END,
+       max_thread_replies = CASE WHEN ? = 1 THEN excluded.max_thread_replies ELSE reels.max_thread_replies END,
        -- A request without "script" keeps whatever is in the row now, not what was read above
        -- (discovery or another upload may have written it since).
-       script = CASE WHEN ? THEN excluded.script ELSE reels.script END,
-       script_source = CASE WHEN ? THEN excluded.script_source ELSE reels.script_source END
+       script = CASE WHEN ? = 1 THEN excluded.script ELSE reels.script END,
+       script_source = CASE WHEN ? = 1 THEN excluded.script_source ELSE reels.script_source END
      RETURNING *`,
   )
     .bind(mediaId, row.title, row.keywords, row.dm_template, row.faq, row.script, row.script_source, row.public_reply_rate, row.max_thread_replies, row.enabled, Date.now(), maxThread !== undefined ? 1 : 0, script !== undefined ? 1 : 0, script !== undefined ? 1 : 0)

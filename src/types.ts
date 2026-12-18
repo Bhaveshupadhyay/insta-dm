@@ -60,6 +60,11 @@ export interface Env {
   /** Bearer token for /admin/*. Without it the admin API answers 503. */
   ADMIN_TOKEN?: string;
   /**
+   * Optional, Worker only: copy every webhook POST here, e.g. https://<vps>/webhook,
+   * to run the VPS in DRY_RUN next to the Worker (phase 1). Never set it on the VPS.
+   */
+  SHADOW_WEBHOOK_URL?: string;
+  /**
    * Onboarding (/connect, src/onboarding.ts), Instagram API with Unified Login: the Makable DM
    * Meta app's App ID and App secret, the ID of its Facebook Login for Business configuration,
    * and the key that signs session cookies. Without all four, /connect says it isn't set up.

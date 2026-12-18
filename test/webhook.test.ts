@@ -111,3 +111,35 @@ describe("POST /webhook", () => {
     expect(sent).toEqual([]);
   });
 });
+
+describe("shadow forwarding (SHADOW_WEBHOOK_URL)", () => {
+  it("sends the same signed body to the shadow URL, and nothing when it isn't set", async () => {
+    const { createExecutionContext, waitOnExecutionContext } = await import("cloudflare:test");
+    const { vi } = await import("vitest");
+    const worker = (await import("../src/index")).default;
+    await resetDb();
+    const body = JSON.stringify({ object: "instagram", entry: [] });
+    const sig = await sign(body);
+    const spy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("ok"));
+    const req = () => new Request("https://worker.test/webhook", { method: "POST", body, headers: { "x-hub-signature-256": sig } });
+    try {
+      const ctx = createExecutionContext();
+      const res = await worker.fetch(req() as Request<unknown, IncomingRequestCfProperties>, { ...env, SHADOW_WEBHOOK_URL: "https://vps.test/webhook" } as Env, ctx);
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(200);
+      expect(spy).toHaveBeenCalledTimes(1);
+      const [url, init] = spy.mock.calls[0];
+      expect(url).toBe("https://vps.test/webhook");
+      expect(new TextDecoder().decode(init!.body as ArrayBuffer)).toBe(body);
+      expect((init!.headers as Record<string, string>)["x-hub-signature-256"]).toBe(sig);
+
+      spy.mockClear();
+      const ctx2 = createExecutionContext();
+      await worker.fetch(req() as Request<unknown, IncomingRequestCfProperties>, env as Env, ctx2);
+      await waitOnExecutionContext(ctx2);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});

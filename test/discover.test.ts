@@ -52,6 +52,22 @@ const gem = (over: Partial<Env> = {}) => ({ ...env, GEMINI_API_KEY: "gem-key", G
 const reelRow = (id: string) => env.DB.prepare("SELECT * FROM reels WHERE media_id = ?").bind(id).first<ReelRow>();
 const noSleep = async () => undefined;
 
+/**
+ * Run the fake timers until `p` settles. One flush is enough when the database
+ * answers in-process (D1 in workerd); Postgres answers over the network, between
+ * flushes, so keep flushing. setInterval isn't faked, so it gives real I/O a turn.
+ */
+async function settle(p: Promise<unknown>, budgetMs = 15_000) {
+  let done = false;
+  p.then(() => (done = true), () => (done = true));
+  const deadline = performance.now() + budgetMs; // performance isn't faked
+  while (!done) {
+    if (performance.now() > deadline) throw new Error(`settle: still pending after ${budgetMs} ms`);
+    await vi.runAllTimersAsync();
+    if (!done) await new Promise<void>((r) => { const id = setInterval(() => (clearInterval(id), r()), 1); });
+  }
+}
+
 beforeEach(async () => {
   await resetDb();
   vi.useFakeTimers({ toFake: ["setTimeout"] });
@@ -65,7 +81,7 @@ describe("discoverReels", () => {
   it("adds a new Reel with replies on and no DM, then writes its script from the video", async () => {
     const { deleted } = fakeWorld([reel("r-new")]);
     const p = discoverReels(gem(), "tok", Date.now());
-    await vi.runAllTimersAsync();
+    await settle(p);
     const out = await p;
     expect(out).toMatchObject({ added: ["r-new"], transcribed: ["r-new"], failed: [] });
     const row = (await reelRow("r-new"))!;
@@ -92,14 +108,14 @@ describe("discoverReels", () => {
     fakeWorld([reel("r-1")], null);
     const now = Date.now();
     let p = discoverReels(gem(), "tok", now);
-    await vi.runAllTimersAsync();
+    await settle(p);
     expect((await p).failed).toEqual([{ media_id: "r-1", error: expect.stringContaining("generate_503") }]);
     expect(await reelRow("r-1")).toMatchObject({ script: "Caption: Caption of r-1\n\nUs dost ko tag karo", script_source: "caption" });
 
     vi.restoreAllMocks();
     fakeWorld([reel("r-1")]);
     p = discoverReels(gem(), "tok", now + HOUR);
-    await vi.runAllTimersAsync();
+    await settle(p);
     expect((await p).transcribed).toEqual(["r-1"]);
 
     // a day later it gives up
@@ -160,7 +176,7 @@ describe("discoverReels", () => {
       return base(input, init);
     });
     const p = discoverReels(gem({ SUPADATA_API_KEY: "sd-key" }), "tok", Date.now());
-    await vi.runAllTimersAsync(); // the 429 waits
+    await settle(p); // the 429 waits
     const out = await p;
     expect(out.failed.map((f) => f.media_id)).toEqual(["r-busy", "r-mute"]);
     expect((await reelRow("r-busy"))!.script_source).toBe("caption");
@@ -184,7 +200,7 @@ describe("discoverReels", () => {
     // you post your own script while Gemini is still watching
     const p = discoverReels(gem(), "tok", Date.now());
     await env.DB.prepare("UPDATE reels SET script = 'mine', script_source = 'manual' WHERE media_id = 'r-1'").run();
-    await vi.runAllTimersAsync();
+    await settle(p);
     const out = await p;
     expect(await reelRow("r-1")).toMatchObject({ script: "mine", script_source: "manual" });
     expect(out.transcribed).toEqual([]); // nothing was replaced, so don't report it
@@ -193,7 +209,7 @@ describe("discoverReels", () => {
   it("Reels with no video don't use up the run's transcription attempts", async () => {
     fakeWorld([reel("r-a", { media_url: undefined }), reel("r-b", { media_url: undefined }), reel("r-c")]);
     const p = discoverReels(gem(), "tok", Date.now());
-    await vi.runAllTimersAsync();
+    await settle(p);
     const out = await p;
     expect(out.transcribed).toEqual(["r-c"]);
     expect(out.failed.map((f) => f.media_id).sort()).toEqual(["r-a", "r-b"]);
@@ -228,7 +244,7 @@ describe("discoverReels with the downloader", () => {
   it("downloads a Reel without media_url and lets Gemini watch it", async () => {
     const { asked, supadata, deleted } = withDownloader([reel("r-1", { media_url: undefined })], mp4);
     const p = discoverReels(dlEnv({ SUPADATA_API_KEY: "sd-key", DOWNLOADER_ACCESS_ID: "id", DOWNLOADER_ACCESS_SECRET: "sec" }), "tok", Date.now());
-    await vi.runAllTimersAsync();
+    await settle(p);
     expect((await p).transcribed).toEqual(["r-1"]);
     expect(asked).toHaveLength(1);
     expect(asked[0].url).toBe("https://www.instagram.com/reel/r-1/");
@@ -329,7 +345,7 @@ describe("discoverReels with the downloader", () => {
   it("isn't used without a Gemini key, or for Reels that have a media_url", async () => {
     const { asked } = withDownloader([reel("r-vid"), reel("r-music", { media_url: undefined })], mp4);
     const p = discoverReels(dlEnv(), "tok", Date.now());
-    await vi.runAllTimersAsync();
+    await settle(p);
     expect((await p).transcribed).toEqual(["r-vid", "r-music"]);
     expect(asked.map((a) => a.url)).toEqual(["https://www.instagram.com/reel/r-music/"]);
     await resetDb();
@@ -394,7 +410,7 @@ describe("sweep with discovery", () => {
     const queued: CommentMessage[] = [];
     const q = { sendBatch: async (msgs: Iterable<{ body: CommentMessage }>) => void [...msgs].forEach((m) => queued.push(m.body)) };
     const p = sweep({ ...env, COMMENTS_Q: q } as unknown as Env, Date.now());
-    await vi.runAllTimersAsync();
+    await settle(p);
     expect((await p).queued).toBe(1);
     expect(queued[0]).toMatchObject({ comment_id: "c-early", media_id: "r-new" });
   });
