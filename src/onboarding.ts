@@ -430,17 +430,22 @@ async function removeAccounts(env: Env, accounts: AccountRow[]): Promise<void> {
   if (!accounts.length) return;
   // The server's own account goes on answering comments without its accounts row,
   // which held its pause: keep it paused with the kill switch.
-  // Read again: it may have been paused since `accounts` was read.
   const own = hasOwn(env, accounts);
-  if (own && (await ownSettings(env)).paused && !(await env.TOKENS.get(PAUSED_KEY))) {
-    await env.TOKENS.put(PAUSED_KEY, JSON.stringify({ reason: "disconnected_while_paused", at: Date.now() }));
-  }
-  await env.DB.batch([
+  if (own && (await ownSettings(env)).paused) await keepPaused(env);
+  const removed = await env.DB.batch<Pick<AccountRow, "ig_user_id" | "paused_at">>([
     // The accounts rows first: an import that holds one's lock ends before its Reels are deleted (addReel).
-    ...accounts.map((a) => env.DB.prepare("DELETE FROM accounts WHERE ig_user_id = ?").bind(a.ig_user_id)),
+    ...accounts.map((a) => env.DB.prepare("DELETE FROM accounts WHERE ig_user_id = ? RETURNING ig_user_id, paused_at").bind(a.ig_user_id)),
     ...accounts.flatMap((a) => deleteAccountData(env, a.ig_user_id)),
     ...(own ? [audit(env, env.IG_USER_ID, "creator", "disconnected")] : []),
   ]);
+  // The deleted row has the last word: it may have been paused after it was read above.
+  const last = removed.flatMap((r) => r.results ?? []).find((r) => r.ig_user_id === env.IG_USER_ID);
+  if (last?.paused_at) await keepPaused(env);
+}
+
+async function keepPaused(env: Env): Promise<void> {
+  if (await env.TOKENS.get(PAUSED_KEY)) return;
+  await env.TOKENS.put(PAUSED_KEY, JSON.stringify({ reason: "disconnected_while_paused", at: Date.now() }));
 }
 
 // ── Meta's deauthorize and data deletion callbacks ───────────────────────────

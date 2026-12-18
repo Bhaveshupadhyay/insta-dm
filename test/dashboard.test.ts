@@ -366,6 +366,22 @@ describe("connected creators' Reels", () => {
   });
 });
 
+describe("a pause made while the server's own account is being removed", () => {
+  it("is kept, also when it comes after the last check", async () => {
+    stubFetch(() => Response.json({ success: true }));
+    const DB = {
+      prepare: (sql: string) => env.DB.prepare(sql),
+      batch: async (statements: D1PreparedStatement[]) => {
+        await env.DB.prepare("UPDATE accounts SET paused_at = 5, paused_by = 'creator' WHERE ig_user_id = ?").bind(OWN).run();
+        return env.DB.batch(statements);
+      },
+    } as unknown as D1Database;
+    await call("POST", "/account/disconnect", { as: OWN }, { ...env, DB });
+    expect(await getAccount(env, OWN)).toBeNull();
+    expect(await env.TOKENS.get(PAUSED_KEY)).toContain("disconnected_while_paused");
+  });
+});
+
 describe("what the creator set, in the pipeline", () => {
   beforeEach(() => env.DB.prepare("UPDATE reels SET dm_template = 'Here: https://x.example' WHERE media_id = 'own-reel'").run());
 

@@ -56,19 +56,19 @@ export function useApi<T>(path: string, poll?: (data: T) => boolean): Loaded<T> 
   const [state, setState] = useState<Shown<T>>({ path, data: null, error: null });
   const turn = useRef(0);
 
-  /** The error, if it failed. */
-  const load = useCallback(async (): Promise<ApiError | null> => {
+  const latest = useRef<Promise<ApiError | null>>(Promise.resolve(null));
+
+  /** The error, if it failed. A dropped answer gives the outcome of the newer one that replaced it. */
+  const load = useCallback(() => {
     const mine = ++turn.current;
-    const show = (next: (s: Shown<T>) => Shown<T>) => void (mine === turn.current && setState(next));
-    try {
-      const data = await api<T>("GET", path);
-      show(() => ({ path, data, error: null }));
-      return null;
-    } catch (e) {
+    const run = async (): Promise<ApiError | null> => {
       // A failed refresh keeps what is on screen.
-      show((s) => ({ ...shownFor(s, path), error: e as ApiError }));
-      return e as ApiError;
-    }
+      const got = await api<T>("GET", path).then((data) => ({ data, error: null }), (error: ApiError) => ({ error }));
+      if (mine !== turn.current) return latest.current;
+      setState((s) => ({ ...shownFor(s, path), ...got }));
+      return got.error;
+    };
+    return (latest.current = run());
   }, [path]);
 
   const reload = useCallback(async () => void (await load()), [load]);
@@ -78,6 +78,7 @@ export function useApi<T>(path: string, poll?: (data: T) => boolean): Loaded<T> 
   const set = useCallback(
     (data: T) => {
       turn.current++;
+      latest.current = Promise.resolve(null);
       setState({ path, data, error: null });
     },
     [path],
