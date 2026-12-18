@@ -1,7 +1,7 @@
 import { createExecutionContext, env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
-import { getAccount, parseSignedRequest, readSession, SCOPES, sessionValue } from "../src/onboarding";
+import { connectAccount, getAccount, parseSignedRequest, readSession, SCOPES, sessionValue } from "../src/onboarding";
 import type { Env } from "../src/types";
 
 const ORIGIN = "https://worker.test";
@@ -206,6 +206,16 @@ describe("Unified login", () => {
     expect(await getAccount(env, IG_ID)).toMatchObject({ app_user_id: APP_USER_ID });
   });
 
+  it("saves the accounts in one transaction, so a failed write leaves no token behind", async () => {
+    stubMeta({ accounts: [ACCOUNT, SECOND] });
+    const batch = vi.fn().mockRejectedValue(new Error("db down"));
+    const broken = { ...env, DB: { prepare: (sql: string) => env.DB.prepare(sql), batch } } as unknown as Env;
+    await expect(connectAccount(broken, { code: "the-code", redirectUri: `${ORIGIN}/auth/instagram/callback` })).rejects.toThrow("db down");
+    expect(batch.mock.calls[0][0]).toHaveLength(2);
+    expect(await getAccount(env, IG_ID)).toBeNull();
+    expect(await getAccount(env, SECOND.id)).toBeNull();
+  });
+
   it("asks again when no Instagram account was shared", async () => {
     stubMeta({ accounts: [] });
     const res = await login();
@@ -312,6 +322,21 @@ describe("account session", () => {
     expect(String(unsubscribe[0][0])).toContain(`${GRAPH}/${IG_ID}/subscribed_apps?`);
   });
 
+  it("still shows and disconnects an account that a later login didn't share again", async () => {
+    stubMeta({ accounts: [ACCOUNT, SECOND] });
+    await login();
+    await env.DB.prepare("UPDATE accounts SET access_token = 'older-token' WHERE ig_user_id = ?").bind(SECOND.id).run();
+    vi.restoreAllMocks();
+    const spy = stubMeta();
+    const cookie = `mdm_session=${cookieValue(await login(), "mdm_session")}`;
+
+    expect(await (await call("/account", { cookie })).text()).toContain("Also disconnects @second.account");
+    await call("/account/disconnect", { method: "POST", cookie, headers: { origin: ORIGIN } });
+    expect(await getAccount(env, SECOND.id)).toBeNull();
+    const unsubscribed = spy.mock.calls.filter((c) => c[1]?.method === "DELETE").map((c) => String(c[0]));
+    expect(unsubscribed).toContain(`${GRAPH}/${SECOND.id}/subscribed_apps?access_token=older-token`);
+  });
+
   it("disconnects every account that shares the token, and no other", async () => {
     const spy = stubMeta({ accounts: [ACCOUNT, SECOND] });
     const session = cookieValue(await login(), "mdm_session")!;
@@ -349,6 +374,17 @@ describe("Meta callbacks", () => {
     expect(data.url).toBe(`${ORIGIN}/connect/deletion?id=${data.confirmation_code}`);
     expect(await getAccount(env, IG_ID)).toBeNull();
     expect((await call(new URL(data.url).pathname + new URL(data.url).search)).status).toBe(200);
+  });
+
+  it("raises an alert when no account matches the ID Meta sent", async () => {
+    stubMeta();
+    await login();
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const form = new FormData();
+    form.set("signed_request", await signedRequest({ algorithm: "HMAC-SHA256", user_id: "999" }));
+    expect((await call("/auth/instagram/data-deletion", { method: "POST", body: form })).status).toBe(200);
+    expect(errors.mock.calls.flat().join()).toContain("onboarding.callback_unmatched");
+    expect(await getAccount(env, IG_ID)).not.toBeNull();
   });
 
   it("ignores a signed_request with a bad signature", async () => {

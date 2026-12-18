@@ -219,7 +219,7 @@ TEST_PG_ADMIN_URL=postgres://postgres:devsuper@localhost:55432/postgres npm run 
 | `GET /auth/instagram` | redirects to `facebook.com/dialog/oauth` with `config_id`, `prompt=login` and a one-time `state` (KV + cookie) |
 | `GET /auth/instagram/callback` | code → Business Integration System User Access Token (`graph.facebook.com/oauth/access_token`, Meta app secret) → `/me?fields=client_business_id` → `/me/assigned_instagram_accounts` → `POST /{ig-id}/subscribed_apps` (`comments,messages`) → one `accounts` row per shared account → `/account` for the first |
 | `GET /account` | the connected account (picture, @username, permissions, webhook status), behind a signed 30-day session cookie |
-| `POST /account/disconnect` | unsubscribes webhooks and deletes the token with every account that login shared (same-origin only) |
+| `POST /account/disconnect` | unsubscribes webhooks and deletes every account and token of that connection (same-origin only) |
 | `POST /auth/instagram/deauthorize`, `POST /auth/instagram/data-deletion` | Meta's callbacks: verify `signed_request` and delete the account |
 
 The token belongs to the creator's business portfolio, covers every account they shared, never expires (the configuration says so), and is used on `graph.facebook.com` with the Instagram account ID in the path. It stops working if they remove the app from their portfolio; then they connect again.
