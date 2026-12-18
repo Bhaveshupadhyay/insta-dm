@@ -156,7 +156,9 @@ Instagram sends no webhook for a new post. The first comment on a Reel we don't 
 | `needs_input` | We can't watch it: Instagram gives no `media_url` for Reels with licensed audio, or the video is too big or unreadable. It is analysed from its caption meanwhile, and you get an alert. Upload the video or push the script (both below). |
 | `failed` | All tries used up (alert). `POST /admin/reels/:media_id/analyze` starts over. |
 
-Videos are streamed to Gemini in 8 MB chunks and deleted there after the analysis (if that fails, Gemini deletes them itself after 48 hours); we keep no copy. They only come from Instagram's API or from you: the yt-dlp downloader and Supadata are gone, because Instagram's Terms don't allow collecting content outside the API.
+Videos are streamed to Gemini in 8 MB chunks and deleted there after the analysis (if that fails, Gemini deletes them itself after 48 hours); we keep no copy. They only come from Instagram's API or from you, unless you turn on the fallbacks below.
+
+**Fallbacks for Reels without a `media_url` (off).** With `REEL_FALLBACKS_ENABLED = "true"`, such a Reel first goes to our yt-dlp downloader (`DOWNLOADER_URL`, `DOWNLOADER_TOKEN`; the video-downloader repo), then to Supadata (`SUPADATA_API_KEY`), and only then to `needs_input`. While the setting is off nothing is sent to either, even with their keys set. If they are only down, the Reel is retried like any failed try. A Reel that already has a script (yours or Supadata's) doesn't use them. Keep it to your own account: Instagram's Terms don't allow collecting content outside the API, so it must never run for other creators.
 
 ```bash
 curl -X POST "$WORKER/admin/reels/<media_id>/video" -H "Authorization: Bearer $ADMIN_TOKEN" \

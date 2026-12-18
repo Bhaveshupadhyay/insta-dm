@@ -41,6 +41,12 @@ const TEST_BINDINGS: Record<string, string> = {
   TELEGRAM_BOT_TOKEN: "",
   TELEGRAM_CHAT_ID: "",
   SLACK_WEBHOOK_URL: "",
+  REEL_FALLBACKS_ENABLED: "",
+  SUPADATA_API_KEY: "",
+  DOWNLOADER_URL: "",
+  DOWNLOADER_TOKEN: "",
+  DOWNLOADER_ACCESS_ID: "",
+  DOWNLOADER_ACCESS_SECRET: "",
 };
 
 function appUrl(): string {
