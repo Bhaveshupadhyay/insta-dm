@@ -5,12 +5,14 @@
 //
 //   node scripts/eval.mjs                          # fixtures/eval-comments.json
 //   node scripts/eval.mjs fixtures/eval-real.json  # real comments, several Reels
+//   node scripts/eval.mjs fixtures/eval-offers.json  # Reels with a saved offer (phase 5)
 //
 // GEMINI_API_KEY comes from the shell or from .dev.vars.
 //
 // The file is either one Reel ({ reel_title, keywords, comments }) or several
 // ({ reels: [{ id, reel_title, keywords, comments }] }). A Reel's keywords are
-// sent as request_phrases (context, not a match). A comment may carry `count`
+// sent as request_phrases (context, not a match); with `offer` and `intent` the
+// question is about that offer, as for a saved call to action. A comment may carry `count`
 // (how many identical copies were seen) and `ambiguous: true` (left out of
 // the score, listed at the end).
 //
@@ -47,7 +49,7 @@ for (const reel of reels) {
     const ask = () =>
       decide(
         apiKey,
-        { title: reel.reel_title ?? null, requestPhrases: reel.keywords ?? [] },
+        { title: reel.reel_title ?? null, requestPhrases: reel.keywords ?? [], offer: reel.offer, intent: reel.intent },
         group.map((r, j) => ({ id: String(i + j), text: r.text })),
       );
     let out = await ask();

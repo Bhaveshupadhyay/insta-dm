@@ -2,7 +2,7 @@ import { alertFor, loadAccount, pauseOnTokenError, stopped, type Account } from 
 import { notify } from "./alerts";
 import { processLike } from "./likes";
 import { lowerReplyRate, recentReplies, setReplyStatus } from "./db";
-import { generateReply, parseModelList, validateReply, type ReplyKind, type ThreadPrompt } from "./generate";
+import { generateReply, parseModelList, type ReplyContext, type ReplyKind, type ThreadPrompt } from "./generate";
 import { postCommentReply, type IgResult } from "./instagram";
 import { log } from "./log";
 import { backoffDelay, noteUsage } from "./ratelimit";
@@ -206,17 +206,7 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
   const reply = await generateReply(
     env.GEMINI_API_KEY,
     env.GEMMA_MODEL,
-    {
-      kind,
-      comment: row.text ?? "",
-      reelTitle: row.title,
-      faq: row.faq,
-      script: row.script,
-      thread,
-      author: row.username ? `@${row.username}` : null,
-      voice: acct.voice,
-      rules: acct.own ? undefined : [], // REPLY_RULES are about our own Reels
-    },
+    replyContext(acct, kind, row, thread),
     recent,
     fetch,
     models.slice(1),
@@ -238,6 +228,24 @@ async function processReply(msg: Message<ReplyMessage>, env: Env) {
   }
   return postReply(msg, env, acct, row, reply.text, ctx.token, now);
 }
+
+/** What the model is told: the comment, its Reel, and the account's voice. */
+export const replyContext = (
+  acct: Account,
+  kind: ReplyKind,
+  row: Pick<ReplyRow, "text" | "username" | "title" | "faq" | "script">,
+  thread: ThreadPrompt | null,
+): ReplyContext => ({
+  kind,
+  comment: row.text ?? "",
+  reelTitle: row.title,
+  faq: row.faq,
+  script: row.script,
+  thread,
+  author: row.username ? `@${row.username}` : null,
+  voice: acct.voice,
+  rules: acct.own ? undefined : [], // REPLY_RULES are about our own Reels
+});
 
 /**
  * The thread a reply belongs to, as the prompt gets it, plus the token used

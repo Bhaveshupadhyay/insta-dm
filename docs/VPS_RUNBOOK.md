@@ -249,6 +249,29 @@ Once, on a database made before phase 2. A new one has the role already (`deploy
 
 Backups made before this still hold those tokens unencrypted (inside the encrypted repository), until they expire.
 
+## Closed alpha: turning DMs on
+
+`DMS_ENABLED` is one switch for every account. Nothing is DM'd while it is `false`, whatever creators save.
+
+1. Deploy (`git pull && docker compose up -d --build`); the migration for the Review page runs first.
+2. See which Reels will send, and what. This includes DMs set long ago through `/admin/reels`:
+   ```bash
+   docker compose exec -u postgres postgres psql -d insta -c "SELECT COALESCE(a.username, 'own account') AS who, r.media_id, r.title, r.dm_template FROM reels r LEFT JOIN accounts a ON a.ig_user_id = r.ig_user_id WHERE r.enabled = 1 AND TRIM(r.dm_template) <> ''"
+   ```
+3. Set `DRY_RUN=true` and `DMS_ENABLED=true` in `app.env`, then `docker compose up -d`. **A dry run also stops public replies.** Comments now show "DM (test only, not sent)" in Activity. People counted in a dry run don't get that Reel's DM later, so keep it short or use a test Reel.
+4. Set `DRY_RUN=false`, `docker compose up -d`, and comment on a test Reel from another account: the DM must arrive.
+5. Add the creators as Instagram testers in the Meta app (Standard Access works for them only), and send them `https://insta.makable.tech/connect`.
+
+**The check of 200** (phase 5 is done after a week with no wrong DM in it and no spam block). A random sample of what was really sent:
+
+```bash
+docker compose exec -u postgres postgres psql -d insta -c "SELECT c.text, c.label_source, ROUND(c.confidence::numeric, 2) AS sure, t.offer, r.title FROM comments c JOIN reels r ON r.media_id = c.media_id LEFT JOIN ctas t ON t.media_id = c.media_id WHERE c.dm_status = 'sent' AND c.dm_sent_at > (EXTRACT(EPOCH FROM now()) - 7 * 86400) * 1000 ORDER BY random() LIMIT 200"
+```
+
+Put wrong ones in `fixtures/eval-offers.json` and run `node scripts/eval.mjs fixtures/eval-offers.json` before changing the question. Spam blocks come as a Slack/Telegram alert.
+
+To stop: "Stop all sending" on the Admin page, or `DMS_ENABLED=false` for DMs only.
+
 ## Develop and test locally
 
 ```bash

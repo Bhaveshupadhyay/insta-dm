@@ -12,28 +12,37 @@
  *   PUT   /api/reels/:id/cta           the creator's call to action and DM
  *   POST  /api/reels/:id/analyze       POST /api/reels/:id/video  (the body is the file)
  *   GET   /api/reels/:id/comments      ?filter=all|dm|replied|skipped&before=
+ *   POST  /api/reels/:id/try {comment}  what that comment would get; nothing is sent
+ *   GET   /api/review                  comments we weren't sure about
+ *   POST  /api/review/:id {action}     "dm" or "skip"; answers with what is left
  *   GET   /api/admin                   the operator only, as are:
  *   POST  /api/admin/accounts/:id/pause  …/resume
  *   POST  /api/admin/pause  /api/admin/resume  /api/admin/replay-dlq
  *
  * Disconnecting (which deletes the account's data) is POST /account/disconnect.
  */
-import { audit, isOwnAccount, REEL_OF, stopped } from "./accounts";
-import { analyseGivenScript, body, HttpError, MAX_DM_CHARS, parseMaxThreadReplies, pause, reanalyze, replayDlq, resume, safeParse, stats, uploadReelVideo, waitsForScript } from "./admin";
-import type { ActivityFilter, ApiAccount, ApiActivity, ApiAdmin, ApiComment, ApiCta, ApiMe, ApiReel, ApiReelDetail } from "./api-types";
+import { audit, isOwnAccount, loadAccount, REEL_OF, stopped } from "./accounts";
+import { analyseGivenScript, body, decideReview, HttpError, MAX_DM_CHARS, parseMaxThreadReplies, pause, reanalyze, replayDlq, resume, safeParse, stats, uploadReelVideo, waitsForScript } from "./admin";
+import type { ActivityFilter, ApiAccount, ApiActivity, ApiAdmin, ApiComment, ApiCta, ApiMe, ApiReel, ApiReelDetail, ApiReview } from "./api-types";
+import { keywordForm } from "./classify";
+import { EXPIRE_AFTER_MS } from "./consumer";
 import { discoverReels, importReels } from "./discover";
 import { MAX_SCRIPT_CHARS } from "./generate";
 import { getTokenRecord, PAUSED_KEY } from "./instagram";
 import { log } from "./log";
 import { connectionAccounts, getAccount, loginConfigured, sameOrigin, sessionAccount, sessionCookie, type AccountRow } from "./onboarding";
-import { dmLimit, serverDmLimit } from "./ratelimit";
+import { dmLimit, HOUR_MS, serverDmLimit } from "./ratelimit";
+import { tryComment } from "./try-it";
 import { dmsEnabled, isDryRun, type CtaRow, type Env, type ReelRow } from "./types";
 import { DEFAULT_VOICE, EXAMPLE_REPLIES, parseVoice, VOICE_FORMS, VOICE_LANGUAGES, type Voice } from "./voice";
 import { resetReelCache } from "./webhook";
 
 /** Each analysis costs a Gemini video call. */
 export const ANALYSES_PER_DAY = 30;
+/** Each one costs a classification and a reply. */
+export const TRIES_PER_DAY = 50;
 const ACTIVITY_PAGE = 30;
+const REVIEW_PAGE = 50;
 const REELS_MAX = 200;
 
 const json = (data: unknown, status = 200, headers: HeadersInit = {}) =>
@@ -70,6 +79,9 @@ export const ROUTES: Record<string, Handler> = {
   "POST /reels/:id/analyze": analyzeReel,
   "POST /reels/:id/video": uploadVideo,
   "GET /reels/:id/comments": async (c) => json(await activity(c)),
+  "POST /reels/:id/try": tryIt,
+  "GET /review": async (c) => json(await review(c)),
+  "POST /review/:id": decideOne,
   "GET /admin": async (c) => json(await adminOverview(c)),
   "POST /admin/accounts/:id/pause": (c) => adminSetPaused(c, true),
   "POST /admin/accounts/:id/resume": (c) => adminSetPaused(c, false),
@@ -130,7 +142,8 @@ const accountOut = (a: AccountRow): ApiAccount => ({ id: a.ig_user_id, username:
 const defaultVoice = (env: Env, id: string): Voice =>
   isOwnAccount(env, id) ? { ...DEFAULT_VOICE, forms: "masculine", examples: EXAMPLE_REPLIES } : DEFAULT_VOICE;
 
-async function me({ env, server, account }: Ctx): Promise<ApiMe> {
+async function me(c: Ctx): Promise<ApiMe> {
+  const { env, server, account } = c;
   const own = isOwnAccount(env, account.ig_user_id);
   const others = (await connectionAccounts(server, account)).filter((a) => a.ig_user_id !== account.ig_user_id);
   const max = serverDmLimit(env);
@@ -148,6 +161,7 @@ async function me({ env, server, account }: Ctx): Promise<ApiMe> {
     dms_live: dmsEnabled(env),
     dry_run: isDryRun(env),
     server_paused: (await stopped(env, account.ig_user_id)) !== null,
+    review: await reviewCount(c),
     settings: {
       voice: parseVoice(account.voice),
       voice_default: defaultVoice(env, account.ig_user_id),
@@ -347,9 +361,11 @@ async function ownedReel({ env, account, id }: Ctx): Promise<ReelWithCta> {
 
 const strings = (s: string): string[] => safeParse(s, []) as string[];
 
+const ctaRow = (env: Env, mediaId: string) => env.DB.prepare("SELECT * FROM ctas WHERE media_id = ?").bind(mediaId).first<CtaRow>();
+
 async function reelDetail(c: Ctx): Promise<ApiReelDetail> {
   const r = await ownedReel(c);
-  const cta = await c.env.DB.prepare("SELECT * FROM ctas WHERE media_id = ?").bind(r.media_id).first<CtaRow>();
+  const cta = await ctaRow(c.env, r.media_id);
   return {
     reel: {
       ...reelOut(r, (await counts(c.env, [r.media_id])).get(r.media_id)),
@@ -372,7 +388,7 @@ function ctaOut(r: ReelRow, cta: CtaRow | null): ApiCta | null {
   return live && live !== dmText(out.dm_message, out.dm_link) ? { ...out, dm_message: live, dm_link: "" } : out;
 }
 
-const NO_CTA: ApiCta = { source: "manual", offer: "", intent: "", example_phrases: [], dm_message: "", dm_link: "", enabled: false };
+const NO_CTA: ApiCta = { source: "manual", offer: "", intent: "", example_phrases: [], strict_keywords: [], dm_message: "", dm_link: "", enabled: false };
 
 const savedCta = (c: CtaRow): ApiCta => ({
   ...NO_CTA,
@@ -380,6 +396,7 @@ const savedCta = (c: CtaRow): ApiCta => ({
   offer: c.offer ?? "",
   intent: c.intent ?? "",
   example_phrases: strings(c.example_phrases),
+  strict_keywords: strings(c.strict_keywords),
   dm_message: c.dm_message ?? "",
   dm_link: c.dm_link ?? "",
 });
@@ -430,6 +447,14 @@ async function patchReel(c: Ctx): Promise<Response> {
   return json(await reelDetail(c));
 }
 
+/** Exact keywords, one of each: "Course" and "course!" are the same comment. */
+function checkKeywords(v: unknown): string[] {
+  const words = list(v ?? [], { what: "exact keywords", max: 10 }).map((k) => text(k, { what: "An exact keyword", max: 60, required: true }));
+  const bad = words.find((k) => !keywordForm(k));
+  if (bad) throw new HttpError(400, `“${bad}” has no letters or digits, so it can't be an exact keyword.`);
+  return [...new Map(words.map((k) => [keywordForm(k), k])).values()];
+}
+
 /** The checked call to action. `dm` is the text to send. */
 function checkCta(b: Record<string, unknown>) {
   const enabled = bool(b.enabled, "enabled");
@@ -444,6 +469,7 @@ function checkCta(b: Record<string, unknown>) {
     offer: text(b.offer, { what: "The offer", max: 200 }),
     intent: text(b.intent, { what: "Who should get it", max: 300 }),
     phrases: JSON.stringify([...new Set(phrases)]),
+    strict: JSON.stringify(checkKeywords(b.strict_keywords)),
     message,
     link,
     dm: enabled ? dm : "",
@@ -454,16 +480,16 @@ async function saveCta(c: Ctx): Promise<Response> {
   const { env, account } = c;
   const reel = await ownedReel(c);
   const cta = checkCta(await body(c.request));
-  const orNull = [cta.offer, cta.intent, cta.phrases, cta.message, cta.link].map((s) => s || null);
+  const orNull = [cta.offer, cta.intent, cta.phrases, cta.strict, cta.message, cta.link].map((s) => s || null);
 
-  // The consumer sends dm_template and gives the phrases to the model as context.
+  // The consumer sends dm_template, asks the model about the offer, and gives it the phrases as context.
   await env.DB.batch([
     env.DB.prepare(
-      `INSERT INTO ctas (media_id, source, offer, intent, example_phrases, dm_message, dm_link, enabled, updated_at)
-       SELECT media_id, CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS INTEGER), CAST(? AS BIGINT)
+      `INSERT INTO ctas (media_id, source, offer, intent, example_phrases, strict_keywords, dm_message, dm_link, enabled, updated_at)
+       SELECT media_id, CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS INTEGER), CAST(? AS BIGINT)
        FROM reels WHERE media_id = ? AND ${REEL_OF}
        ON CONFLICT(media_id) DO UPDATE SET source = CASE WHEN ctas.source = 'manual' THEN 'manual' ELSE 'edited' END,
-         offer = excluded.offer, intent = excluded.intent, example_phrases = excluded.example_phrases,
+         offer = excluded.offer, intent = excluded.intent, example_phrases = excluded.example_phrases, strict_keywords = excluded.strict_keywords,
          dm_message = excluded.dm_message, dm_link = excluded.dm_link, enabled = excluded.enabled, updated_at = excluded.updated_at`,
     ).bind("manual", ...orNull, Number(cta.enabled), Date.now(), reel.media_id, env.IG_USER_ID, account.ig_user_id),
     env.DB.prepare(`UPDATE reels SET dm_template = ?, keywords = ? WHERE media_id = ? AND ${REEL_OF}`).bind(cta.dm, cta.phrases, reel.media_id, env.IG_USER_ID, account.ig_user_id),
@@ -484,15 +510,18 @@ function isWebLink(s: string): boolean {
 // ---------- analysis ----------
 
 const BUSY = new Set(["queued", "fetching", "analyzing"]);
-const usageKey = (id: string, now = Date.now()) => `analyses:${id}:${new Date(now).toISOString().slice(0, 10)}`;
-const analysesToday = async (env: Env, id: string) => Number(await env.TOKENS.get(usageKey(id))) || 0;
+type Metered = "analyses" | "tries";
+const usageKey = (what: Metered, id: string, now = Date.now()) => `${what}:${id}:${new Date(now).toISOString().slice(0, 10)}`;
+const usedToday = async (env: Env, what: Metered, id: string) => Number(await env.TOKENS.get(usageKey(what, id))) || 0;
 
-/** Room for one more analysis today? Approximate on purpose: it bounds the Gemini bill, not a right. */
-async function spendAnalysis({ env, account }: Ctx) {
-  const used = await analysesToday(env, account.ig_user_id);
-  if (used >= ANALYSES_PER_DAY) throw new HttpError(429, "You've reached today's limit for analysing Reels. Please try again tomorrow.");
-  await env.TOKENS.put(usageKey(account.ig_user_id), String(used + 1), { expirationTtl: 2 * 24 * 3600 });
+/** Room for one more today? Approximate on purpose: it bounds the Gemini bill, not a right. */
+async function spend({ env, account }: Ctx, what: Metered, limit: number, refusal: string) {
+  const used = await usedToday(env, what, account.ig_user_id);
+  if (used >= limit) throw new HttpError(429, refusal);
+  await env.TOKENS.put(usageKey(what, account.ig_user_id), String(used + 1), { expirationTtl: 2 * 24 * 3600 });
 }
+
+const spendAnalysis = (c: Ctx) => spend(c, "analyses", ANALYSES_PER_DAY, "You've reached today's limit for analysing Reels. Please try again tomorrow.");
 
 async function analyzeReel(c: Ctx): Promise<Response> {
   const reel = await ownedReel(c);
@@ -507,6 +536,76 @@ async function uploadVideo(c: Ctx): Promise<Response> {
   await spendAnalysis(c);
   await uploadReelVideo(c.env, reel.media_id, c.request);
   return json(await reelDetail(c), 202);
+}
+
+// ---------- try it ----------
+
+async function tryIt(c: Ctx): Promise<Response> {
+  const { env, server, account } = c;
+  const reel = await ownedReel(c);
+  const comment = text((await body(c.request)).comment, { what: "The comment", max: 500, required: true });
+  if (!env.GEMINI_API_KEY) throw new HttpError(503, "Trying comments isn't set up on this server yet.");
+  const acct = await loadAccount(server, account.ig_user_id); // reads the token's column, which `env` can't
+  if (!acct) throw new HttpError(401, "Please sign in again.");
+  await spend(c, "tries", TRIES_PER_DAY, "You've tried as many comments as you can today. Please come back tomorrow.");
+  const cta = ctaOut(reel, await ctaRow(env, reel.media_id));
+  const message = cta && cta.source !== "detected" ? dmText(cta.dm_message, cta.dm_link).trim() : reel.dm_template.trim();
+  return json(await tryComment(env, acct, reel, message, comment));
+}
+
+// ---------- review ----------
+
+/**
+ * Comments that may be a request (0.50–0.80), or that the AI couldn't judge, on this
+ * account's Reels, while a DM is still allowed. Not those of people who got the
+ * Reel's DM since. Binds reviewBinds.
+ */
+const TO_REVIEW = `FROM comments c JOIN reels r ON r.media_id = c.media_id
+  WHERE c.dm_status = 'review' AND c.commented_at > ? AND ${REEL_OF}
+    AND NOT EXISTS (SELECT 1 FROM dm_recipients d WHERE d.media_id = c.media_id AND d.user_id = c.user_id)`;
+const reviewBinds = ({ env, account }: Ctx, now: number) => [now - EXPIRE_AFTER_MS, env.IG_USER_ID, account.ig_user_id];
+
+const reviewCount = async (c: Ctx, now = Date.now()) =>
+  (await c.env.DB.prepare(`SELECT COUNT(*) AS n ${TO_REVIEW}`).bind(...reviewBinds(c, now)).first<{ n: number }>())?.n ?? 0;
+
+type Sendable = Pick<ReelRow, "dm_template" | "enabled">;
+const canSend = (env: Env, r: Sendable) => dmsEnabled(env) && Boolean(r.enabled) && r.dm_template.trim() !== "";
+
+async function review(c: Ctx): Promise<ApiReview> {
+  const now = Date.now();
+  const { results } = await c.env.DB.prepare(
+    `SELECT c.comment_id, c.username, c.text, c.commented_at, c.confidence, r.media_id, r.title, r.thumbnail_url, r.dm_template, r.enabled
+     ${TO_REVIEW} ORDER BY c.commented_at ASC, c.comment_id ASC LIMIT ${REVIEW_PAGE}`,
+  )
+    .bind(...reviewBinds(c, now))
+    .all<Sendable & Pick<ReelRow, "media_id" | "title" | "thumbnail_url"> & { comment_id: string; username: string | null; text: string | null; commented_at: number; confidence: number | null }>();
+  return {
+    comments: results.map((r) => ({
+      id: r.comment_id,
+      username: r.username,
+      text: r.text,
+      at: r.commented_at,
+      confidence: r.confidence,
+      hours_left: Math.max(0, Math.floor((r.commented_at + EXPIRE_AFTER_MS - now) / HOUR_MS)),
+      can_send: canSend(c.env, r),
+      reel: { id: r.media_id, title: r.title, thumbnail: r.thumbnail_url },
+    })),
+    total: results.length < REVIEW_PAGE ? results.length : await reviewCount(c, now),
+  };
+}
+
+async function decideOne(c: Ctx): Promise<Response> {
+  const { env, account, id } = c;
+  const row = await env.DB.prepare(`SELECT r.media_id, r.dm_template, r.enabled FROM comments c JOIN reels r ON r.media_id = c.media_id WHERE c.comment_id = ? AND ${REEL_OF}`)
+    .bind(id, env.IG_USER_ID, account.ig_user_id)
+    .first<Sendable & { media_id: string }>();
+  if (!row) throw new HttpError(404, "We can't find that comment.");
+  const action = oneOf((await body(c.request)).action, ["dm", "skip"] as const, "action");
+  // The consumer would skip it, and the comment would be gone from here.
+  if (action === "dm" && !canSend(env, row)) throw new HttpError(409, "DMs are off for this Reel. Turn its DM and its automation on first.");
+  await decideReview(env, id, { action });
+  await audit(env, account.ig_user_id, "creator", "review", { comment_id: id, action }).run();
+  return json(await review(c));
 }
 
 // ---------- activity ----------
@@ -566,7 +665,7 @@ async function adminOverview({ env, url }: Ctx): Promise<ApiAdmin> {
         paused_by: a.paused_at ? (a.paused_by ?? "creator") : null,
         dm_per_hour: dmLimit(env, a.ig_user_id, a.dm_per_hour),
         ...(byOwner.get(a.ig_user_id) ?? none),
-        analyses_today: await analysesToday(env, a.ig_user_id),
+        analyses_today: await usedToday(env, "analyses", a.ig_user_id),
       })),
     ),
     stats: {

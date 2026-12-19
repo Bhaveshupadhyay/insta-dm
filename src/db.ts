@@ -1,6 +1,6 @@
 import { commentsOf, REEL_OF } from "./accounts";
 import type { Classification } from "./classify";
-import type { CommentMessage, DmStatus, Env, ReelRow, ReplyStatus } from "./types";
+import type { CommentMessage, CtaRow, DmStatus, Env, ReelRow, ReplyStatus } from "./types";
 
 /** IDs of an account's Reels with automation turned on. */
 export async function enabledReelIds(env: Env, igUserId: string): Promise<string[]> {
@@ -15,17 +15,22 @@ export async function getReel(db: D1Database, mediaId: string): Promise<ReelRow 
   return db.prepare("SELECT * FROM reels WHERE media_id = ?").bind(mediaId).first<ReelRow>();
 }
 
+/** The call to action the creator saved. The AI's own draft (`detected`) doesn't count until then. */
+export async function savedCta(db: D1Database, mediaId: string): Promise<CtaRow | null> {
+  return db.prepare("SELECT * FROM ctas WHERE media_id = ? AND source <> 'detected'").bind(mediaId).first<CtaRow>();
+}
+
 export interface Claim {
   attempts: number;
   /** You approved this comment from review: send the DM without classifying. */
   approved: boolean;
   /**
-   * A retaken comment the Decisions API already approved (an earlier attempt
+   * A retaken comment already judged a request, by the Decisions API or an exact keyword (an earlier attempt
    * saved the label, then was held by the budget, a rate limit or a crash):
    * reuse that answer instead of asking again, so a DM Instagram may already
    * have delivered still reaches the already-sent handling.
    */
-  decided?: { confidence: number | null };
+  decided?: { confidence: number | null; source: "decisions" | "keyword" };
 }
 
 /**
@@ -64,8 +69,8 @@ export async function claimComment(
     .first<{ attempts: number; label: string | null; label_source: string | null; confidence: number | null }>();
   if (!retaken) return null;
   const approved = retaken.label_source === "manual" && retaken.label === "wants_link";
-  const decided =
-    retaken.label_source === "decisions" && retaken.label === "wants_link" ? { confidence: retaken.confidence } : undefined;
+  const source = (["decisions", "keyword"] as const).find((s) => s === retaken.label_source);
+  const decided = source && retaken.label === "wants_link" ? { confidence: retaken.confidence, source } : undefined;
   return { attempts: retaken.attempts, approved, decided };
 }
 

@@ -390,7 +390,7 @@ async function listReview(env: Env) {
  * comment goes back on the queue and through the normal DM path (budget,
  * one DM per user, pause, dry run), skipping classification.
  */
-async function decideReview(env: Env, commentId: string, b: Record<string, unknown>) {
+export async function decideReview(env: Env, commentId: string, b: Record<string, unknown>) {
   const action = b.action;
   if (action !== "dm" && action !== "skip") throw new HttpError(400, 'action must be "dm" or "skip"');
   const now = Date.now();
@@ -426,9 +426,13 @@ async function decideReview(env: Env, commentId: string, b: Record<string, unkno
     ts: row.commented_at,
     ...(row.owner && !isOwnAccount(env, row.owner) ? { account_id: row.owner } : {}),
   };
-  await env.COMMENTS_Q.send(msg, { contentType: "json" });
-  log("info", "admin.review_dm", { comment_id: commentId });
-  return { comment_id: commentId, dm_status: "pending", queued: true };
+  // The approval is saved: if the queue is down, the reconciler queues the comment.
+  const queued = await env.COMMENTS_Q.send(msg, { contentType: "json" }).then(
+    () => true,
+    (err) => (log("error", "admin.review_queue_failed", { comment_id: commentId, error: String(err) }), false),
+  );
+  log("info", "admin.review_dm", { comment_id: commentId, queued });
+  return { comment_id: commentId, dm_status: "pending", queued };
 }
 
 // ---------- kill switch ----------

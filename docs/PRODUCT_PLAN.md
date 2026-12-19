@@ -234,7 +234,7 @@ A viral account's comments wait as `pending` rows; the reconciler releases them 
 
 ### 4.5 Intent-based DMs (turn DMs on)
 
-The Decisions API already judges each comment's intent. What changes is the question it's given, built from the Reel's CTA instead of one global `wants_link`:
+The Decisions API already judges each comment's intent. What changes is the question it's given, built from the Reel's CTA instead of one global `wants_link` (built; the label is still called `wants_link` in the code and the database):
 
 ```
 The creator offers: "<cta.offer>".
@@ -244,7 +244,7 @@ For each comment: wants_offer | question | spam | other
 ```
 
 - Thresholds as today: ≥ 0.80 sends the DM, 0.50–0.80 goes to **Review** in the dashboard, lower takes the top label.
-- `strict_keywords` (off by default): an exact keyword match also sends the DM. Some creators will want ManyChat-style predictability; the intent model still filters "I don't need the course".
+- `strict_keywords` (off by default): a comment that is the keyword and nothing else (case, emoji and punctuation aside) sends the DM without asking the model. Some creators will want ManyChat-style predictability; the intent model still filters "I don't need the course".
 - The DM text is always the creator's `dm_message` + `dm_link`, never AI-written. One DM per person per Reel.
 - `dms_enabled` per account starts off. The creator turns it on per Reel by saving a CTA.
 
@@ -370,8 +370,8 @@ Rough effort for one developer. Meta's review time is outside our control, so st
 | 1 | **Port to the VPS, single tenant** (built; shadow run next, see [VPS_RUNBOOK.md](VPS_RUNBOOK.md)): Docker Compose with memory limits, Postgres 18 with roles and autovacuum settings (1.5), pg-boss, adapters (4.1), tests green, proxied DNS + Caddy, pgBackRest to R2 | your account runs on the VPS in `DRY_RUN` and matches the Worker's decisions for 3 days; one restore drill passed; then switch the webhook over | 1–1.5 weeks |
 | 2 | **Multi-tenancy + Instagram Login** (4.2–4.4; built, not yet tried with real tester accounts. The server's own account still runs from env and KV, and replies still go out one at a time for all accounts together): accounts, encrypted tokens, sessions, row-level security, webhook routing, per-account budgets, deauth + deletion callbacks | 3 tester accounts connect, each gets only its own comments, the cross-account test passes, a deauthorize removes one cleanly | 1.5 weeks |
 | 3 | **Reel analysis v2** (5.1–5.2; built, single-tenant: `reels` and `ctas` get `account_id` with the rest of phase 2; CTA eval so far 12/12 on captions, real videos still to label): structured output, CTA detection, states, upload/paste fallback, downloader and Supadata kept but switched off | 30 real Reels analysed; CTA found correctly on ≥ 90% of those that have one | 1 week |
-| 4 | **Dashboard** (5.3; built: screens 1–4, 6 and 7. Review and "Try it" come with phase 5, strict keywords too) | a new tester goes from login to a working CTA without help | 2 weeks |
-| 5 | **DMs on + closed alpha**: intent CTA question (4.5), review queue, "Try it", 10–20 friendly creators as Instagram testers | a week of real traffic with no wrong DMs in a manual check of 200; no spam blocks | 1 week + 1 week running |
+| 4 | **Dashboard** (5.3; built: screens 1–4, 6 and 7. Review, "Try it" and strict keywords came with phase 5) | a new tester goes from login to a working CTA without help | 2 weeks |
+| 5 | **DMs on + closed alpha** (code built; DMs are still off on the server, and the alpha hasn't started: see "Closed alpha" in [VPS_RUNBOOK.md](VPS_RUNBOOK.md)): intent CTA question (4.5), review queue, "Try it", 10–20 friendly creators as Instagram testers | a week of real traffic with no wrong DMs in a manual check of 200; no spam blocks | 1 week + 1 week running |
 | 6 | **App Review**: screencasts, test account, submission; fix and resubmit if asked | Advanced Access granted for the three permissions | 1–4 weeks waiting |
 | 7 | **Pilot in waves**: 50 → 200 → 1,000, a week each, watching queue depth, Gemini spend, Meta error rates, spam blocks | 1,000 accounts connected, p95 comment-to-DM under 2 min outside rate limits | 3–4 weeks |
 

@@ -26,6 +26,8 @@ export interface ApiMe {
   dry_run: boolean;
   /** Sending is stopped for this account from outside its settings: the operator's kill switch, or for the server's own account a token error. */
   server_paused: boolean;
+  /** Comments waiting on the Review page. */
+  review: number;
   settings: {
     /** null: not chosen yet; voice_default is what is used meanwhile. */
     voice: Voice | null;
@@ -56,6 +58,8 @@ export interface ApiCta {
   offer: string;
   intent: string;
   example_phrases: string[];
+  /** A comment that is exactly one of these gets the DM without asking the AI. */
+  strict_keywords: string[];
   dm_message: string;
   dm_link: string;
   enabled: boolean;
@@ -91,6 +95,40 @@ export interface ApiActivity {
   comments: ApiComment[];
   /** Pass as ?before= for the next page; null on the last one. */
   next: string | null;
+}
+
+export interface ApiReviewItem {
+  id: string;
+  username: string | null;
+  text: string | null;
+  at: number;
+  /** null: the AI couldn't be asked. */
+  confidence: number | null;
+  /** Until the DM can't be sent any more. */
+  hours_left: number;
+  /** The Reel's DM is on, so "Send DM" works. */
+  can_send: boolean;
+  reel: { id: string; title: string | null; thumbnail: string | null };
+}
+
+export interface ApiReview {
+  /** Oldest first: those run out of time first. */
+  comments: ApiReviewItem[];
+  /** All that wait; `comments` is the first page. */
+  total: number;
+}
+
+/** What a comment would get. Nothing is sent. */
+export interface ApiTry {
+  label: string;
+  confidence: number | null;
+  /** It is one of the exact keywords, so the AI wasn't asked. */
+  exact: boolean;
+  dm: { verdict: "send" | "review" | "no"; text: string | null };
+  /** The comment asks for the offer, but today gets no DM: no message is saved, or DMs are off for the Reel or the server. */
+  dm_off: "no_message" | "reel" | "server" | null;
+  /** `why` there is none. tags: it talks to someone else. */
+  reply: { text: string | null; why: "off" | "review" | "spam" | "tags" | "failed" | null };
 }
 
 export interface ApiAdmin {

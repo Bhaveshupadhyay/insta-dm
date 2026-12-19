@@ -62,7 +62,7 @@ export async function runCron(cron: string, env: Env, now = Date.now()) {
 
 /**
  * Every 15 min. Nothing here sends anything; it only puts work back on the queue.
- *   1. pending/sending rows older than 6.5 days → expired
+ *   1. pending, sending and review rows older than 6.5 days → expired
  *   2. rows stuck in `sending` > 10 min → pending (the DM may or may not have
  *      gone out; a resend is safe because Meta rejects a second private reply,
  *      which counts as sent)
@@ -73,7 +73,7 @@ export async function runCron(cron: string, env: Env, now = Date.now()) {
 export async function reconcile(env: Env, now: number) {
   const expired = await env.DB.prepare(
     `UPDATE comments SET dm_status = 'expired', updated_at = ?
-     WHERE dm_status IN ('pending', 'sending') AND commented_at < ?`,
+     WHERE dm_status IN ('pending', 'sending', 'review') AND commented_at < ?`,
   )
     .bind(now, now - EXPIRE_AFTER_MS)
     .run();
