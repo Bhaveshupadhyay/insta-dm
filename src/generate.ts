@@ -137,8 +137,9 @@ const NO_INVITE = String.raw`(?:(?!\b(?:pu+ch|pooch|aao|aa\s*ja|karo|kro|karna|k
 /** "send it", "send you the link"; not "send you a hug" or "sending the love back". */
 const SENT_THING = String.raw`(?:(?:you|u|ya)\s+)?(?:(?:it|them|this|that)\b|(?:(?:a|an|the)\s+(?:\w+\s+)?)?(?:dms?|messages?|links?|details?|info|list|pdf|guide|course|file|video|template|code|recipe)\b)`;
 const HINDI_DM = String.raw`(?:\bdms?|\binbox|डी\s?एम|इनबॉक्स|मैसेज)`;
-/** Not after asking them to write first in the same sentence: "DM mein pucho, bhej dunga". */
-const NOT_INVITED = String.raw`(?<!(?:\bdm\s+me\s*,|(?:${HINDI_DM}|\b(?:messages?|msg))\s*(?:(?:me|mein|mai|mei|main|pe|par)\b|में|पर|पे)?\s*(?:\b(?:pu+ch|pooch|aao|aa\s*ja|karo|kro|ka?r\s*(?:do|dena|dijiye|lo)\b|kijiye|kariye|bhejo|likho|bolo)|पूछ|करो|कर\s*दो|करें|कीजिए|भेजो|लिखो))[^.!?।]{0,40})`;
+/** Not after asking them to write first in the same sentence: "DM mein pucho, bhej dunga". "Don't DM me" and "DM karo mat" ask for nothing. */
+const ASKED_NOT_TO = String.raw`(?<!\b(?:(?:don['’]?t|do\s+not|never|no\s+need\s+to)\s+(?:\w+\s+){0,3}|mat\s+))`;
+const NOT_INVITED = String.raw`(?<!${ASKED_NOT_TO}(?:\bdm\s+me\s*,|(?:${HINDI_DM}|\b(?:messages?|msg))\s*(?:(?:me|mein|mai|mei|main|pe|par)\b|में|पर|पे)?\s*(?:\b(?:pu+ch|pooch|aao|aa\s*ja|karo|kro|ka?r\s*(?:do|dena|dijiye|lo)\b|kijiye|kariye|bhejo|likho|bolo)|पूछ|करो|कर\s*दो|करें|कीजिए|भेजो|लिखो)(?!\w*\s*(?:mat\b|मत)))[^.!?।]{0,40})`;
 /**
  * Promises a DM: "I'll DM you", "DM mein batate hain", "bhej dunga". Nobody sends one
  * by hand after a public reply, so it is as false as DM_CLAIM_RE. Inviting them to

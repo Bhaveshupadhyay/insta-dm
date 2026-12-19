@@ -1,6 +1,7 @@
 /** Phase 5 (docs/PRODUCT_PLAN.md): the creator's offer in the DM decision, exact keywords, Review and "Try it". */
 import { createExecutionContext, createMessageBatch, env, getQueueResult } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { decideReview } from "../src/admin";
 import type { ApiMe, ApiReelDetail, ApiReview, ApiTry } from "../src/api-types";
 import { initialClassification, isStrictKeyword } from "../src/classify";
 import { handleComments } from "../src/consumer";
@@ -203,6 +204,15 @@ describe("review", () => {
     await refused();
     await env.DB.prepare("UPDATE reels SET enabled = 1, dm_template = '' WHERE media_id = 'reel-a'").run();
     await refused();
+  });
+
+  it("checks the Reel again as it saves an approval, so one switched off just then keeps its comment", async () => {
+    await addComment("c1", "reel-a");
+    for (const off of ["enabled = 0", "enabled = 1, dm_template = ' '"]) {
+      await env.DB.prepare(`UPDATE reels SET ${off} WHERE media_id = 'reel-a'`).run();
+      await expect(decideReview(gemEnv(), "c1", { action: "dm" })).rejects.toMatchObject({ status: 409 });
+      expect(await commentRow("c1")).toMatchObject({ dm_status: "review", label_source: "decisions" });
+    }
   });
 
   it("expires with the DM window", async () => {

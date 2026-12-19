@@ -388,7 +388,8 @@ async function listReview(env: Env) {
 /**
  * Approve ("dm") or reject ("skip") a comment waiting in review. An approved
  * comment goes back on the queue and through the normal DM path (budget,
- * one DM per user, pause, dry run), skipping classification.
+ * one DM per user, pause, dry run), skipping classification. Not while the
+ * Reel or its DM is off: the consumer would skip the comment for good.
  */
 export async function decideReview(env: Env, commentId: string, b: Record<string, unknown>) {
   const action = b.action;
@@ -411,12 +412,13 @@ export async function decideReview(env: Env, commentId: string, b: Record<string
     `UPDATE comments SET dm_status = 'pending', label = 'wants_link', label_source = 'manual', confidence = 1,
        last_error = 'review:approved', updated_at = ?
      WHERE comment_id = ? AND dm_status = 'review' AND commented_at > ?
+       AND EXISTS (SELECT 1 FROM reels r WHERE r.media_id = comments.media_id AND r.enabled = 1 AND TRIM(r.dm_template) <> '')
      RETURNING comment_id, media_id, user_id, username, text, commented_at,
        (SELECT ig_user_id FROM reels WHERE reels.media_id = comments.media_id) AS owner`,
   )
     .bind(now, commentId, now - EXPIRE_AFTER_MS)
     .first<{ comment_id: string; media_id: string; user_id: string; username: string | null; text: string | null; commented_at: number; owner: string | null }>();
-  if (!row) throw new HttpError(409, "comment is not waiting for review, or is too old to DM");
+  if (!row) throw new HttpError(409, "This comment can't get a DM now: it was already decided, is too old, or its Reel's DM or automation is off.");
   const msg: CommentMessage = {
     comment_id: row.comment_id,
     media_id: row.media_id,
