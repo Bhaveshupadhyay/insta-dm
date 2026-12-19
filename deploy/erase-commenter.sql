@@ -15,8 +15,9 @@ CREATE TEMP TABLE person ON COMMIT DROP AS
 SELECT COUNT(*) > 1 AS ambiguous FROM person \gset
 \if :ambiguous
   \echo 'NOTHING ERASED: several people have used this username. Find out who asks, and run this again with their ID.'
-  SELECT user_id, STRING_AGG(DISTINCT username, ', ') AS usernames, COUNT(*) AS comments, TO_TIMESTAMP(MAX(commented_at) / 1000) AS last_comment
-    FROM comments WHERE user_id IN (SELECT user_id FROM person) GROUP BY user_id;
+  -- 0 comments: known from a dead letter only.
+  SELECT p.user_id, STRING_AGG(DISTINCT c.username, ', ') AS usernames, COUNT(c.comment_id) AS comments, TO_TIMESTAMP(MAX(c.commented_at) / 1000) AS last_comment
+    FROM person p LEFT JOIN comments c ON c.user_id = p.user_id GROUP BY p.user_id ORDER BY p.user_id;
   ROLLBACK;
   \quit
 \endif
