@@ -286,7 +286,9 @@ The privacy policy gives us 30 days. Put in their username, without the @. From 
 docker compose exec -T -u postgres postgres psql -d insta -v name='THEIR_USERNAME' -v id='' < erase-commenter.sql
 ```
 
-It erases their comments, also those under an older username, and the thread summaries and dead letters with them. The first lines say how many people and comments it found. `people` should be 1; more means that somebody else had this username before, and their comments are erased too.
+It erases their comments, also those under an older username, and their dead letters. It also clears all thread summaries, because one can retell a comment that we never stored; they are made again when a reply needs them.
+
+If several people have used that username, it erases nothing and lists them with their IDs. Find out which one is asking, for example by what they wrote, and run it again with `id='THEIR_ID'`.
 
 If it found 0 comments, they changed their username since they commented. Ask for the old one, or for the Reel and roughly what they wrote, and find their ID:
 
