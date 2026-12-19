@@ -5,7 +5,10 @@ export const MAX_DM_CHARS = 1000;
 
 /** Meta asks automated messages to say what they are (its Messenger Platform policy). */
 export const DM_FOOTER = "Sent automatically";
-export const FOOTER_CHARS = DM_FOOTER.length + 2;
+const FOOTER_CHARS = DM_FOOTER.length + 2;
+
+/** How long a saved DM can be, so that the footer, when it is on, still fits. */
+export const dmRoom = (footer: boolean) => MAX_DM_CHARS - (footer ? FOOTER_CHARS : 0);
 
 /**
  * The DM as it is sent, and as every preview shows it. A text with no room left for the
@@ -13,5 +16,5 @@ export const FOOTER_CHARS = DM_FOOTER.length + 2;
  */
 export function withFooter(saved: string, on: boolean): string {
   const text = saved.trim(); // the admin API stores spaces around it
-  return on && text && text.length + FOOTER_CHARS <= MAX_DM_CHARS ? `${text}\n\n${DM_FOOTER}` : text;
+  return on && text && text.length <= dmRoom(on) ? `${text}\n\n${DM_FOOTER}` : text;
 }

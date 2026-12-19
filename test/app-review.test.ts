@@ -122,6 +122,17 @@ describe("the DM's footer", () => {
     await call("PUT /api/settings", { dm_footer: false });
     expect((await save(MAX_DM_CHARS)).status).toBe(200); // no footer, no room kept for it
   });
+
+  it("fits on the admin API too, by the setting of the Reel's account", async () => {
+    const save = async () => {
+      const body = JSON.stringify({ media_id: "reel-a", dm_template: "x".repeat(MAX_DM_CHARS) });
+      const req = new Request(`${ORIGIN}/admin/reels`, { method: "POST", headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }, body });
+      return (await worker.fetch(req as Request<unknown, IncomingRequestCfProperties>, env, createExecutionContext())).status;
+    };
+    expect(await save()).toBe(400);
+    await env.DB.prepare("UPDATE accounts SET dm_footer = 0").run();
+    expect(await save()).toBe(200);
+  });
 });
 
 describe("Check for new comments", () => {

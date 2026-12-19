@@ -29,7 +29,7 @@ import { keywordForm } from "./classify";
 import { EXPIRE_AFTER_MS } from "./consumer";
 import { sweepReel } from "./cron";
 import { discoverReels, importReels } from "./discover";
-import { FOOTER_CHARS, MAX_DM_CHARS } from "./dm-text";
+import { dmRoom, MAX_DM_CHARS } from "./dm-text";
 import { MAX_SCRIPT_CHARS } from "./generate";
 import { getTokenRecord, PAUSED_KEY } from "./instagram";
 import { log } from "./log";
@@ -474,7 +474,7 @@ function checkCta(b: Record<string, unknown>, footer: boolean) {
   const link = text(b.dm_link, { what: "The link", max: 500 });
   if (link && !isWebLink(link)) throw new HttpError(400, "The link must be a full address, like https://example.com/course.");
   const dm = dmText(message, link);
-  const room = MAX_DM_CHARS - (footer ? FOOTER_CHARS : 0);
+  const room = dmRoom(footer);
   if (dm.length > room) throw new HttpError(400, `The message and link together can be at most ${room} characters (they have ${dm.length}).`);
   return {
     enabled,

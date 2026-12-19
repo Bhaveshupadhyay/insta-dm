@@ -107,7 +107,7 @@ describe("reels", () => {
     [{ keywords: ["link"], dm_template: "x" }, "media_id"],
     [{ media_id: "new", keywords: ["link"] }, "keywords and dm_template"],
     [{ media_id: "new", keywords: "link", dm_template: "x" }, "keywords"],
-    [{ media_id: "new", keywords: ["link"], dm_template: "x".repeat(1001) }, "1000"],
+    [{ media_id: "new", keywords: ["link"], dm_template: "x".repeat(981) }, "980"],
     [{ media_id: "reel-1", public_reply_rate: 2 }, "public_reply_rate"],
     [{ media_id: "reel-1", enabled: "yes" }, "enabled"],
     [{ media_id: "reel-1", script: 5 }, "script"],

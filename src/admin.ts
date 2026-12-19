@@ -13,11 +13,11 @@
  *   POST /admin/replay-dlq {limit?}      POST /admin/discard-dlq {limit?}
  *   POST /admin/sweep                    run the hourly sweep now (new Reels + missed comments)
  */
-import { endKeptPause, isOwnAccount } from "./accounts";
-import { MAX_DM_CHARS } from "./dm-text";
+import { endKeptPause, isOwnAccount, loadAccount } from "./accounts";
 import { queueAnalysis } from "./analyze";
 import { EXPIRE_AFTER_MS } from "./consumer";
 import { buildSummary, sweep } from "./cron";
+import { dmRoom } from "./dm-text";
 import { deleteFile, MAX_VIDEO_BYTES, uploadVideo, type GeminiFile } from "./gemini-files";
 import { MAX_SCRIPT_CHARS } from "./generate";
 import { MAX_THREAD_REPLIES_LIMIT } from "./thread";
@@ -267,8 +267,9 @@ async function upsertReel(env: Env, b: Record<string, unknown>) {
   let dmTemplate: string | undefined;
   if (b.dm_template !== undefined) {
     if (typeof b.dm_template !== "string" || !b.dm_template.trim()) throw new HttpError(400, "dm_template must be a non-empty string");
-    if (b.dm_template.length > MAX_DM_CHARS) throw new HttpError(400, `dm_template must be at most ${MAX_DM_CHARS} characters`);
-    dmTemplate = b.dm_template;
+    dmTemplate = b.dm_template.trim();
+    const room = dmRoom((await loadAccount(env, existing?.ig_user_id))?.dmFooter ?? true);
+    if (dmTemplate.length > room) throw new HttpError(400, `dm_template must be at most ${room} characters (it has ${dmTemplate.length})`);
   }
   let faq: string | null | undefined;
   if (b.faq !== undefined) {

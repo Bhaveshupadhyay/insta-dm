@@ -188,7 +188,7 @@ Every request needs `Authorization: Bearer $ADMIN_TOKEN`. Without the secret set
 | `GET /admin/reels/:media_id` | One Reel with its analysis and its call to action. |
 | `POST /admin/reels/:media_id/analyze` | Analyse it (again). |
 | `POST /admin/reels/:media_id/video` | Upload the video of a Reel we can't watch: the file is the body, at most 100 MB, with its `Content-Type` (`video/mp4`). |
-| `POST /admin/reels` | Add a Reel (`media_id`, `keywords`, `dm_template` required; `title`, `faq`, `script`, `public_reply_rate`, `max_thread_replies` (1–50, or null for the default), `enabled` optional) or update one (send only what changes). `dm_template` is at most 1,000 characters, `script` at most 4,000. |
+| `POST /admin/reels` | Add a Reel (`media_id`, `keywords`, `dm_template` required; `title`, `faq`, `script`, `public_reply_rate`, `max_thread_replies` (1–50, or null for the default), `enabled` optional) or update one (send only what changes). `dm_template` is at most 980 characters, or 1,000 when the account has "Sent automatically" switched off, `script` at most 4,000. |
 | `POST /admin/reels/:media_id/disable` · `/enable` | Turn one Reel off or on. |
 | `GET /admin/review` | Comments waiting for your decision, oldest first, with hours left before the 6.5-day DM window closes. |
 | `POST /admin/review/:comment_id` | `{"action": "dm"}` queues the DM, which still respects the budget, one DM per person, pause and dry run, without being classified again. `{"action": "skip"}` drops it. |
@@ -234,7 +234,7 @@ TEST_PG_ADMIN_URL=postgres://postgres:devsuper@localhost:55432/postgres npm run 
 |---|---|
 | `GET /connect` (and `/`) | "Continue with Instagram" page, listing what the app will do |
 | `GET /auth/instagram` | redirects to `facebook.com/dialog/oauth` with `config_id`, `prompt=login` and a one-time `state` (KV + cookie) |
-| `GET /auth/instagram/callback` | code → Business Integration System User Access Token (`graph.facebook.com/oauth/access_token`, Meta app secret) → `/me?fields=client_business_id` → `/me/assigned_instagram_accounts` → `POST /{ig-id}/subscribed_apps` (`comments,messages`) → one `accounts` row per shared account → imports their recent Reels → `/app` for the first |
+| `GET /auth/instagram/callback` | code → Business Integration System User Access Token (`graph.facebook.com/oauth/access_token`, Meta app secret) → `/me?fields=client_business_id` → `/me/assigned_instagram_accounts` → `POST /{ig-id}/subscribed_apps` (`comments`) → one `accounts` row per shared account → imports their recent Reels → `/app` for the first |
 | `GET /account` | the connected account (picture, @username, permissions, webhook status), behind a signed 30-day session cookie |
 | `POST /account/disconnect` | unsubscribes webhooks and deletes every account of that connection: token, Reels, comments, settings (same-origin only). The server's own Reels (`IG_USER_ID`) stay |
 | `POST /auth/instagram/deauthorize`, `POST /auth/instagram/data-deletion` | Meta's callbacks: verify `signed_request` and delete the account with its data |
