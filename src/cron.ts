@@ -18,6 +18,7 @@ import { log } from "./log";
 import { encryptStoredTokens } from "./token-crypto";
 import { sameName } from "./webhook";
 import { dmBudgetLeft, HOUR_MS } from "./ratelimit";
+import { eraseOldComments } from "./retention";
 import type { CommentMessage, Env } from "./types";
 
 export const CRON_RECONCILE = "*/15 * * * *";
@@ -53,6 +54,9 @@ export async function runCron(cron: string, env: Env, now = Date.now()) {
       return sweep(env, now);
     case CRON_DAILY:
       await forgetOldUsage(env, now).catch((err) => log("error", "cron.usage_cleanup_failed", { error: String(err) }));
+      await eraseOldComments(env, now).catch((err) =>
+        notify(env, "cron.retention_failed", `Old comments were not erased (${String(err).slice(0, 300)}). The privacy policy promises 90 days; the next daily run tries again.`),
+      );
       await refreshTokenIfDue(env, now);
       await renewFbTokenIfDue(env, now);
       return dailySummary(env, now);
@@ -261,54 +265,76 @@ async function sweepOwn(env: Env, now: number): Promise<number> {
 async function sweepReels(env: Env, acct: Account, token: string, now: number): Promise<number> {
   let queued = 0;
   for (const mediaId of await enabledReelIds(env, acct.id)) {
-    let cursor: string | null = mediaId;
-    for (let page = 0; cursor && page < SWEEP_MAX_PAGES; page++) {
-      const { result, comments, next } = await listComments(acct.api, token, cursor);
-      if (result.outcome === "auth" || result.outcome === "permission") {
-        await pauseOnTokenError(env, acct, `sweep:${result.outcome}:${result.code}`, now, {
-          event: "cron.sweep_paused",
-          text: `Paused sending for your own account: Instagram returned ${result.outcome} (${result.code}) during the polling sweep.`,
-          fields: { body: result.body },
-        });
-        return queued;
-      }
-      if (result.outcome !== "ok") {
-        log("warn", "cron.sweep_page_failed", { media_id: mediaId, outcome: result.outcome, status: result.status, body: result.body });
-        break;
-      }
-
-      const known = await knownCommentIds(env.DB, comments.map((c) => c.id));
-      const fresh: CommentMessage[] = [];
-      let reachedOld = false;
-      for (const c of comments) {
-        const ts = parseIgTime(c.timestamp) ?? now;
-        if (now - ts > EXPIRE_AFTER_MS) {
-          reachedOld = true;
-          continue;
-        }
-        const userId = c.from?.id;
-        const username = c.from?.username ?? c.username ?? null;
-        if (known.has(c.id) || !userId || userId === acct.id) continue;
-        if (!acct.own && acct.username && sameName(username, acct.username)) continue; // the creator's own comment
-        fresh.push({
-          comment_id: c.id,
-          media_id: mediaId,
-          user_id: userId,
-          username,
-          text: c.text ?? null,
-          ts,
-          ...(acct.own ? {} : { account_id: acct.id }),
-        });
-      }
-      for (let i = 0; i < fresh.length; i += SEND_BATCH_MAX) {
-        await env.COMMENTS_Q.sendBatch(fresh.slice(i, i + SEND_BATCH_MAX).map((body) => ({ body, contentType: "json" })));
-      }
-      queued += fresh.length;
-      if (known.size > 0 || reachedOld) break;
-      cursor = next;
-    }
+    const found = await sweepReel(env, acct, token, mediaId, now);
+    queued += found.queued;
+    if (found.failed === "token") break;
   }
   return queued;
+}
+
+export interface SweptReel {
+  queued: number;
+  /** Comments Instagram gave without their author: nobody to answer. */
+  no_author: number;
+  /** token: refused, and the account is paused. page: Instagram didn't answer. */
+  failed?: "token" | "page";
+}
+
+/** One Reel of the hourly sweep; also "Check for new comments" in the dashboard. */
+export async function sweepReel(env: Env, acct: Account, token: string, mediaId: string, now: number): Promise<SweptReel> {
+  const out: SweptReel = { queued: 0, no_author: 0 };
+  let cursor: string | null = mediaId;
+  for (let page = 0; cursor && page < SWEEP_MAX_PAGES; page++) {
+    const { result, comments, next } = await listComments(acct.api, token, cursor);
+    if (result.outcome === "auth" || result.outcome === "permission") {
+      await pauseOnTokenError(env, acct, `sweep:${result.outcome}:${result.code}`, now, {
+        event: "cron.sweep_paused",
+        text: `Paused sending for your own account: Instagram returned ${result.outcome} (${result.code}) during the polling sweep.`,
+        fields: { body: result.body },
+      });
+      return { ...out, failed: "token" };
+    }
+    if (result.outcome !== "ok") {
+      log("warn", "cron.sweep_page_failed", { media_id: mediaId, outcome: result.outcome, status: result.status, body: result.body });
+      return { ...out, failed: "page" };
+    }
+
+    const known = await knownCommentIds(env.DB, comments.map((c) => c.id));
+    const fresh: CommentMessage[] = [];
+    let reachedOld = false;
+    for (const c of comments) {
+      const ts = parseIgTime(c.timestamp) ?? now;
+      if (now - ts > EXPIRE_AFTER_MS) {
+        reachedOld = true;
+        continue;
+      }
+      const userId = c.from?.id;
+      const username = c.from?.username ?? c.username ?? null;
+      if (known.has(c.id) || userId === acct.id) continue;
+      if (!acct.own && acct.username && sameName(username, acct.username)) continue; // the creator's own comment
+      if (!userId) {
+        out.no_author++;
+        continue;
+      }
+      fresh.push({
+        comment_id: c.id,
+        media_id: mediaId,
+        user_id: userId,
+        username,
+        text: c.text ?? null,
+        ts,
+        ...(acct.own ? {} : { account_id: acct.id }),
+      });
+    }
+    for (let i = 0; i < fresh.length; i += SEND_BATCH_MAX) {
+      await env.COMMENTS_Q.sendBatch(fresh.slice(i, i + SEND_BATCH_MAX).map((body) => ({ body, contentType: "json" })));
+    }
+    out.queued += fresh.length;
+    if (known.size > 0 || reachedOld) break;
+    cursor = next;
+  }
+  if (out.no_author) log("warn", "cron.sweep_no_author", { media_id: mediaId, comments: out.no_author });
+  return out;
 }
 
 /**

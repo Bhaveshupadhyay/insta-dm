@@ -5,7 +5,7 @@
  *
  *   GET   /api/me                      the account, its settings, what is live
  *   POST  /api/switch {id}             another account of the same connection
- *   PUT   /api/settings                {voice?, dm_per_hour?}
+ *   PUT   /api/settings                {voice?, dm_per_hour?, dm_footer?}
  *   POST  /api/pause  /api/resume
  *   GET   /api/reels                   POST /api/reels/import: look for new ones now
  *   GET   /api/reels/:id               PATCH /api/reels/:id  {automation_on?, reply_rate?, max_thread_replies?, faq?, script?}
@@ -13,6 +13,7 @@
  *   POST  /api/reels/:id/analyze       POST /api/reels/:id/video  (the body is the file)
  *   GET   /api/reels/:id/comments      ?filter=all|dm|replied|skipped&before=
  *   POST  /api/reels/:id/try {comment}  what that comment would get; nothing is sent
+ *   POST  /api/reels/:id/check         look for comments now, not at the next webhook or hourly sweep
  *   GET   /api/review                  comments we weren't sure about
  *   POST  /api/review/:id {action}     "dm" or "skip"; answers with what is left
  *   GET   /api/admin                   the operator only, as are:
@@ -22,16 +23,19 @@
  * Disconnecting (which deletes the account's data) is POST /account/disconnect.
  */
 import { audit, isOwnAccount, loadAccount, REEL_OF, stopped } from "./accounts";
-import { analyseGivenScript, body, decideReview, HttpError, MAX_DM_CHARS, parseMaxThreadReplies, pause, reanalyze, replayDlq, resume, safeParse, stats, uploadReelVideo, waitsForScript } from "./admin";
-import type { ActivityFilter, ApiAccount, ApiActivity, ApiAdmin, ApiComment, ApiCta, ApiMe, ApiReel, ApiReelDetail, ApiReview } from "./api-types";
+import { analyseGivenScript, body, decideReview, HttpError, parseMaxThreadReplies, pause, reanalyze, replayDlq, resume, safeParse, stats, uploadReelVideo, waitsForScript } from "./admin";
+import type { ActivityFilter, ApiAccount, ApiActivity, ApiAdmin, ApiCheck, ApiComment, ApiCta, ApiMe, ApiReel, ApiReelDetail, ApiReview } from "./api-types";
 import { keywordForm } from "./classify";
 import { EXPIRE_AFTER_MS } from "./consumer";
+import { sweepReel } from "./cron";
 import { discoverReels, importReels } from "./discover";
+import { FOOTER_CHARS, MAX_DM_CHARS } from "./dm-text";
 import { MAX_SCRIPT_CHARS } from "./generate";
 import { getTokenRecord, PAUSED_KEY } from "./instagram";
 import { log } from "./log";
 import { connectionAccounts, getAccount, loginConfigured, sameOrigin, sessionAccount, sessionCookie, type AccountRow } from "./onboarding";
 import { dmLimit, HOUR_MS, serverDmLimit } from "./ratelimit";
+import { isErased } from "./retention";
 import { tryComment } from "./try-it";
 import { dmsEnabled, isDryRun, type CtaRow, type Env, type ReelRow } from "./types";
 import { DEFAULT_VOICE, EXAMPLE_REPLIES, parseVoice, VOICE_FORMS, VOICE_LANGUAGES, type Voice } from "./voice";
@@ -41,6 +45,7 @@ import { resetReelCache } from "./webhook";
 export const ANALYSES_PER_DAY = 30;
 /** Each one costs a classification and a reply. */
 export const TRIES_PER_DAY = 50;
+const CHECKS_PER_DAY = 200;
 const ACTIVITY_PAGE = 30;
 const REVIEW_PAGE = 50;
 const REELS_MAX = 200;
@@ -80,6 +85,7 @@ export const ROUTES: Record<string, Handler> = {
   "POST /reels/:id/video": uploadVideo,
   "GET /reels/:id/comments": async (c) => json(await activity(c)),
   "POST /reels/:id/try": tryIt,
+  "POST /reels/:id/check": checkComments,
   "GET /review": async (c) => json(await review(c)),
   "POST /review/:id": decideOne,
   "GET /admin": async (c) => json(await adminOverview(c)),
@@ -167,6 +173,7 @@ async function me(c: Ctx): Promise<ApiMe> {
       voice_default: defaultVoice(env, account.ig_user_id),
       dm_per_hour: dmLimit(env, account.ig_user_id, account.dm_per_hour),
       dm_per_hour_max: max,
+      dm_footer: Boolean(account.dm_footer),
       paused_by: account.paused_at ? (account.paused_by ?? "creator") : null,
     },
   };
@@ -190,6 +197,10 @@ async function saveSettings({ request, env, account }: Ctx): Promise<Response> {
   if (b.dm_per_hour !== undefined) {
     sets.push("dm_per_hour = ?");
     values.push(numberIn(b.dm_per_hour, { what: "The hourly DM limit", min: 0, max: serverDmLimit(env), whole: true }));
+  }
+  if (b.dm_footer !== undefined) {
+    sets.push("dm_footer = ?");
+    values.push(bool(b.dm_footer, "dm_footer") ? 1 : 0);
   }
   if (!sets.length) throw new HttpError(400, "Nothing to save.");
   await env.DB.batch([
@@ -463,7 +474,8 @@ function checkCta(b: Record<string, unknown>) {
   const link = text(b.dm_link, { what: "The link", max: 500 });
   if (link && !isWebLink(link)) throw new HttpError(400, "The link must be a full address, like https://example.com/course.");
   const dm = dmText(message, link);
-  if (dm.length > MAX_DM_CHARS) throw new HttpError(400, `The message and link together can be at most ${MAX_DM_CHARS} characters (they have ${dm.length}).`);
+  const room = MAX_DM_CHARS - FOOTER_CHARS;
+  if (dm.length > room) throw new HttpError(400, `The message and link together can be at most ${room} characters (they have ${dm.length}).`);
   return {
     enabled,
     offer: text(b.offer, { what: "The offer", max: 200 }),
@@ -510,7 +522,7 @@ function isWebLink(s: string): boolean {
 // ---------- analysis ----------
 
 const BUSY = new Set(["queued", "fetching", "analyzing"]);
-type Metered = "analyses" | "tries";
+type Metered = "analyses" | "tries" | "checks";
 const usageDay = (now = Date.now()) => new Date(now).toISOString().slice(0, 10);
 const usedToday = async (env: Env, what: Metered, id: string) =>
   (await env.DB.prepare("SELECT used FROM daily_usage WHERE ig_user_id = ? AND what = ? AND day = ?").bind(id, what, usageDay()).first<number>("used")) ?? 0;
@@ -556,6 +568,27 @@ async function tryIt(c: Ctx): Promise<Response> {
   const cta = ctaOut(reel, await ctaRow(env, reel.media_id));
   const message = cta && cta.source !== "detected" ? dmText(cta.dm_message, cta.dm_link).trim() : reel.dm_template.trim();
   return json(await tryComment(env, acct, { reel, message, comment }));
+}
+
+// ---------- comments, now ----------
+
+/**
+ * Without Meta's Advanced Access no comment webhook arrives, and then only the hourly
+ * sweep finds comments. This is that sweep for one Reel.
+ */
+async function checkComments(c: Ctx): Promise<Response> {
+  const { server, account } = c; // needs the token
+  const reel = await ownedReel(c);
+  if (!reel.enabled) throw new HttpError(409, "This Reel isn't answering comments. Turn that on at the top of the page first.");
+  const acct = await loadAccount(server, account.ig_user_id);
+  if (!acct || acct.paused || (await stopped(server, account.ig_user_id))) throw new HttpError(409, "Sending is paused, so we don't look for comments now.");
+  const token = await acct.token();
+  if (!token) throw new HttpError(409, "We have no access to this account. Please connect it again.");
+  await spend(c, "checks", CHECKS_PER_DAY, "You've checked as often as you can today. New comments are still found by themselves.");
+  const found = await sweepReel(server, acct, token, reel.media_id, Date.now());
+  if (found.failed === "token") throw new HttpError(409, "Instagram stopped accepting our access to your account. Please connect again.");
+  if (found.failed) throw new HttpError(502, "We couldn't reach Instagram. Please try again in a minute.");
+  return json({ found: found.queued, no_author: found.no_author } satisfies ApiCheck);
 }
 
 // ---------- review ----------
@@ -631,16 +664,16 @@ async function activity(c: Ctx): Promise<ApiActivity> {
   const before = cursor ? " AND (commented_at < ? OR (commented_at = ? AND comment_id < ?))" : "";
   const at = Number(cursor?.[1]);
   const { results } = await c.env.DB.prepare(
-    `SELECT comment_id, username, text, commented_at, label, confidence, dm_status, reply_status, reply_text
+    `SELECT comment_id, user_id, username, text, commented_at, label, confidence, dm_status, reply_status, reply_text
      FROM comments WHERE media_id = ? AND ${filter}${before}
      ORDER BY commented_at DESC, comment_id DESC LIMIT ${ACTIVITY_PAGE + 1}`,
   )
     .bind(reel.media_id, ...(cursor ? [at, at, cursor[2]] : []))
-    .all<Omit<ApiComment, "id" | "at"> & { comment_id: string; commented_at: number }>();
+    .all<Omit<ApiComment, "id" | "at" | "erased"> & { comment_id: string; user_id: string; commented_at: number }>();
   const page = results.slice(0, ACTIVITY_PAGE);
   const last = page.at(-1);
   return {
-    comments: page.map(({ comment_id, commented_at, ...r }) => ({ id: comment_id, at: commented_at, ...r })),
+    comments: page.map(({ comment_id, user_id, commented_at, ...r }) => ({ id: comment_id, at: commented_at, erased: isErased({ user_id }), ...r })),
     next: results.length > ACTIVITY_PAGE && last ? `${last.commented_at}.${last.comment_id}` : null,
   };
 }

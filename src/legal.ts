@@ -1,11 +1,11 @@
 // Public pages Meta App Review asks for: Privacy Policy, Terms of Service and
 // user data deletion instructions (docs/PRODUCT_PLAN.md §6.3). They describe the
-// product as planned (multi-creator, Instagram Login), not only today's single account.
+// product as planned (multi-creator, Unified Login), not only today's single account.
 
 const PRODUCT = "Makable DM";
 const OPERATOR = "Makable";
 const CONTACT = "support@makable.tech";
-const UPDATED = "17 December 2026";
+const UPDATED = "19 December 2026";
 
 const page = (title: string, body: string) => `<!DOCTYPE html>
 <html lang="en">
@@ -40,11 +40,11 @@ const PRIVACY = page(
 
 <h2>What we collect</h2>
 <ul>
-  <li><strong>From creators</strong>, through Instagram Login: Instagram user ID, username, account type, profile picture, an access token, and the creator's posts (captions, thumbnails, links, and the video for analysis). Settings the creator enters: call-to-action text, the message to send, links, and reply preferences.</li>
+  <li><strong>From creators</strong>, when they log in with Instagram or Facebook: Instagram user ID, username, name, profile picture, the ID of the business portfolio they connect, an access token, and the creator's posts (captions, thumbnails, links, and the video for analysis). Settings the creator enters: call-to-action text, the message to send, links, and reply preferences.</li>
   <li><strong>From commenters</strong>: the comment text, the commenter's Instagram user ID and username, the time, and which post it was on. We receive these only because the creator connected their account.</li>
   <li><strong>What we generate</strong>: a summary of each post, a label for each comment (for example "wants the offer", "question", "spam"), and the replies we sent.</li>
 </ul>
-<p>We do not collect passwords, payment details, or anything from accounts that have not connected.</p>
+<p>We do not read the creator's inbox. We do not collect passwords, payment details, or anything from accounts that have not connected.</p>
 
 <h2>How we use it</h2>
 <ul>
@@ -66,8 +66,9 @@ const PRIVACY = page(
 <h2>How long we keep it</h2>
 <ul>
   <li>Comment text and commenter usernames: deleted after 90 days. We keep counts (for example, how many replies were sent) without the text.</li>
+  <li>The Instagram user ID of people who got a private reply: while the account stays connected, so that nobody gets the same message twice.</li>
   <li>Post analysis and creator settings: while the account stays connected.</li>
-  <li>When a creator disconnects or removes the app in Instagram, we stop processing at once and delete their data within 30 days.</li>
+  <li>When a creator disconnects or removes the app from Instagram or from their Meta business portfolio, we stop processing at once and delete their data within 30 days.</li>
   <li>Backups roll over within 14 days.</li>
 </ul>
 
@@ -108,7 +109,7 @@ const TERMS = page(
 
 <h2>Your content and responsibility</h2>
 <ul>
-  <li>You write the private reply message and choose its links. You are responsible for them and for what you offer.</li>
+  <li>You write the private reply message and choose its links. We add a short line saying it was sent automatically, unless you turn that off; where the law requires you to say so, keep it on. You are responsible for them and for what you offer.</li>
   <li>Public replies are written by AI in your voice. You can turn them off. Check them from time to time.</li>
   <li>You give us permission to process your posts and the comments on them only to run the service for you.</li>
   <li>You must follow Instagram's Terms of Use, Community Guidelines and Platform Terms. Do not use the service for spam, misleading offers, or anything illegal.</li>
@@ -142,7 +143,7 @@ const DELETION = page(
 <p>Any of these deletes your data:</p>
 <ol>
   <li>Sign in at <a href="/app/settings">insta.makable.tech/app/settings</a> and choose <strong>Disconnect and delete</strong>.</li>
-  <li>In Instagram: <strong>Settings → Website permissions → Apps and websites</strong>, find ${PRODUCT}, and remove it. We stop at once and delete your data.</li>
+  <li>Remove ${PRODUCT} from the apps connected to your Meta business portfolio (in Meta Business settings), or from <strong>Settings → Website permissions → Apps and websites</strong> in Instagram. We stop at once and delete your data.</li>
   <li>Email ${CONTACT} from your account's contact address, or with your Instagram username, asking us to delete your data.</li>
 </ol>
 <p>We delete your account, access token, settings, post analysis, and the comments and replies we stored, within 30 days. Backups roll over within 14 days after that.</p>

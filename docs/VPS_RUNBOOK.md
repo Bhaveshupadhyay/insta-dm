@@ -260,7 +260,7 @@ Backups made before this still hold those tokens unencrypted (inside the encrypt
    ```
 3. Set `DRY_RUN=true` and `DMS_ENABLED=true` in `app.env`, then `docker compose up -d`. **A dry run also stops public replies.** Comments now show "DM (test only, not sent)" in Activity. People counted in a dry run don't get that Reel's DM later, so keep it short or use a test Reel.
 4. Set `DRY_RUN=false`, `docker compose up -d`, and comment on a test Reel from another account: the DM must arrive.
-5. Add the creators as Instagram testers in the Meta app (Standard Access works for them only), and send them `https://insta.makable.tech/connect`.
+5. Add the creators as testers in the Meta app (Standard Access works for them only), and send them `https://insta.makable.tech/connect`. Until App Review grants Advanced Access, Meta sends no comment webhooks for them: the hourly sweep answers, or "Check for new comments" on the Reel ([APP_REVIEW.md](APP_REVIEW.md)).
 
 **The check of 200** (phase 5 is done after a week with no wrong DM in it and no spam block). A random sample of what was really sent:
 
@@ -277,6 +277,16 @@ Put wrong ones in `fixtures/eval-offers.json` and run the eval before changing t
 Spam blocks come as a Slack/Telegram alert.
 
 To stop: "Stop all sending" on the Admin page, or `DMS_ENABLED=false` for DMs only.
+
+## A commenter asks for their data to be deleted
+
+The privacy policy gives us 30 days. Put their username, without the @, in both places:
+
+```bash
+docker compose exec -u postgres postgres psql -d insta -c "DELETE FROM threads WHERE root_comment_id IN (SELECT COALESCE(parent_id, comment_id) FROM comments WHERE LOWER(username) = LOWER('THEIR_USERNAME'))" -c "UPDATE comments SET user_id = '', username = NULL, text = NULL, reply_text = NULL WHERE LOWER(username) = LOWER('THEIR_USERNAME')"
+```
+
+Their row in `dm_recipients` (an ID, no name) stays, so they don't get the same DM again; delete it too if they ask for that.
 
 ## Develop and test locally
 

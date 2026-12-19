@@ -9,6 +9,7 @@ import type { ApiTry } from "./api-types";
 import { initialClassification, parseKeywords, reelContext, type Classification } from "./classify";
 import { recentReplies, savedCta } from "./db";
 import { decide } from "./decisions";
+import { withFooter } from "./dm-text";
 import { generateReply, parseModelList, type ReplyKind } from "./generate";
 import { log } from "./log";
 import { replyContext, replyKind } from "./replies";
@@ -30,7 +31,7 @@ export async function tryComment(env: Env, acct: Account, attempt: Attempt): Pro
     label: cls.label,
     confidence: cls.confidence,
     exact: cls.source === "keyword",
-    dm: { verdict, text: verdict === "no" ? null : message },
+    dm: { verdict, text: verdict === "no" ? null : withFooter(message, acct.dmFooter) },
     dm_off: asks ? dmOff(env, reel, message) : null,
     reply: await reply(env, acct, attempt, { label: cls.label, verdict }),
   };

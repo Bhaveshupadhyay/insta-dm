@@ -265,7 +265,7 @@ describe("live sending (DRY_RUN=false, Instagram mocked)", () => {
     expect(new Headers(init.headers).get("authorization")).toBe("Bearer tok-123");
     expect(JSON.parse(init.body as string)).toEqual({
       recipient: { comment_id: "c-1" },
-      message: { text: "Here is the link: https://example.com" },
+      message: { text: "Here is the link: https://example.com\n\nSent automatically" },
     });
     expect(await commentRow("c-1")).toMatchObject({ dm_status: "sent" });
   });

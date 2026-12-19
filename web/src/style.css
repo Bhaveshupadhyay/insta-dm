@@ -94,3 +94,4 @@ details { margin:8px 0; } summary { cursor:pointer; font-weight:500; }
   .detail,.two { grid-template-columns:minmax(0,1fr); } aside { position:static; flex-direction:row; flex-wrap:wrap; align-items:center; } aside .thumb { width:72px; }
   .grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; } .tried dl { grid-template-columns:minmax(0,1fr); gap:2px; } .tried dd { margin-bottom:10px; } .example { grid-template-columns:1fr auto; } .example input:first-child { grid-column:1/-1; }
 }
+.savebar + .switch { margin-top:18px; } .hint + .tabs { margin-top:14px; }

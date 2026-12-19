@@ -154,7 +154,7 @@ describe("Unified login", () => {
     expect(row!.access_token).toMatch(/^enc:v1:/); // encrypted at rest
     expect(await accountToken(env, IG_ID)).toBe("suat-token");
     const sub = spy.mock.calls.find((c) => String(c[0]).includes("/subscribed_apps"))!;
-    expect(String(sub[0])).toContain(`${GRAPH}/${IG_ID}/subscribed_apps?subscribed_fields=comments,messages`);
+    expect(String(sub[0])).toContain(`${GRAPH}/${IG_ID}/subscribed_apps?subscribed_fields=comments&`);
     expect(sub[1]?.method).toBe("POST");
     expect(spy.mock.calls.every((c) => String(c[0]).startsWith(GRAPH))).toBe(true);
 

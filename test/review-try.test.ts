@@ -229,7 +229,7 @@ describe("review", () => {
 
 describe("try it", () => {
   const attempt = (text: string, e?: Env) => ok<ApiTry>("POST /reels/reel-a/try", A, { comment: text }, e);
-  const DM = "Here you go!\nhttps://example.com/c";
+  const DM = "Here you go!\nhttps://example.com/c\n\nSent automatically";
 
   it("shows the DM and the public reply, and sends and stores nothing", async () => {
     await saveCta();

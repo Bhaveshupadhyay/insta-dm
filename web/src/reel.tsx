@@ -1,5 +1,6 @@
-import { useState } from "react";
-import type { ActivityFilter, ApiActivity, ApiComment, ApiCta, ApiMe, ApiReelDetail } from "../../src/api-types";
+import { useEffect, useState } from "react";
+import type { ActivityFilter, ApiActivity, ApiCheck, ApiComment, ApiCta, ApiMe, ApiReelDetail } from "../../src/api-types";
+import { withFooter } from "../../src/dm-text";
 import { api, useAction, useApi, useChanges, useDraft } from "./api";
 import { LABELS } from "./labels";
 import { Link } from "./router";
@@ -40,7 +41,7 @@ export function ReelPage({ id, me }: { id: string; me: ApiMe }) {
           <TryCard detail={data} />
           <UnderstoodCard detail={data} change={change} />
           <RepliesCard detail={data} change={change} />
-          <ActivityCard id={id} />
+          <ActivityCard id={id} on={reel.automation_on} />
         </div>
       </div>
     </>
@@ -141,12 +142,12 @@ function CtaCard({ detail, change, me }: Part & { me: ApiMe }) {
           <Field label="Exact keywords (optional)" hint="A comment that is only this word always gets the DM, without the AI deciding. Capitals, emoji and punctuation don't matter.">
             {(p) => <input {...p} value={v.exact} placeholder="COURSE" onChange={(e) => form.edit({ exact: e.target.value })} />}
           </Field>
-          <Field label="Your message" hint="Sent exactly as you write it. One DM per person for this Reel.">
+          <Field label="Your message" hint="Your words, never rewritten. One DM per person for this Reel.">
             {(p) => <textarea {...p} rows={3} value={v.dm_message} maxLength={1000} placeholder="Hey! Here's the course I promised 🙌" onChange={(e) => message(e.target.value)} />}
           </Field>
           <Field label="Link">{(p) => <input {...p} type="url" inputMode="url" value={v.dm_link} placeholder="https://" onChange={(e) => form.edit({ dm_link: e.target.value })} />}</Field>
         </div>
-        <Preview message={v.dm_message.trim()} link={v.dm_link.trim()} />
+        <Preview message={v.dm_message.trim()} link={v.dm_link.trim()} footer={me.settings.dm_footer} />
       </div>
       <Switch label="Send this DM" checked={v.enabled} onChange={(enabled) => form.edit({ enabled })} />
       {v.enabled && <NotSentYet me={me} automationOn={detail.reel.automation_on} />}
@@ -164,8 +165,8 @@ function FoundCta({ detail: { analysis, reel } }: { detail: ApiReelDetail }) {
   return <p className="muted">We didn't find a “comment and I'll DM you” call to action in this Reel. You can still set one up.</p>;
 }
 
-function Preview({ message, link }: { message: string; link: string }) {
-  const dm = message.includes(link) ? message : `${message}\n${link}`.trim();
+function Preview({ message, link, footer }: { message: string; link: string; footer: boolean }) {
+  const dm = withFooter(message.includes(link) ? message : `${message}\n${link}`.trim(), footer);
   return (
     <div className="preview" aria-label="Preview of the DM">
       <span className="muted">Preview</span>
@@ -309,21 +310,47 @@ function outcomes(c: ApiComment): string[] {
   return out.length ? out : ["No answer"];
 }
 
-function ActivityCard({ id }: { id: string }) {
+/** How long the list keeps itself fresh after a check: the answers take a few seconds. */
+const WATCH_MS = 60_000;
+
+function ActivityCard({ id, on }: { id: string; on: boolean }) {
   const [filter, setFilter] = useState<ActivityFilter>("all");
+  const [checked, setChecked] = useState<{ at: number; result: ApiCheck } | null>(null);
+  const [watching, setWatching] = useState(false);
+  const check = useAction(async () => {
+    const result = await api<ApiCheck>("POST", `/reels/${id}/check`);
+    setChecked({ at: Date.now(), result });
+    setWatching(result.found > 0);
+  });
+  useEffect(() => {
+    if (!watching) return;
+    const t = setTimeout(() => setWatching(false), WATCH_MS);
+    return () => clearTimeout(t);
+  }, [watching, checked]);
   return (
     <section className="card">
       <h2>Activity</h2>
+      <div className="row">
+        <button className="secondary" onClick={check.run} disabled={check.busy || !on}>{check.busy ? "Checking…" : "Check for new comments"}</button>
+        <Outcome action={check} done="" />
+      </div>
+      <p className="hint" role="status">{checked && !check.error ? checkedText(checked.result) : "We find new comments by ourselves. This looks for them right now."}</p>
       <div className="tabs" role="group" aria-label="Show">
         {TABS.map(([f, text]) => <button key={f} aria-pressed={f === filter} onClick={() => setFilter(f)}>{text}</button>)}
       </div>
-      <CommentList key={filter} path={`/reels/${id}/comments?filter=${filter}`} />
+      <CommentList key={filter} path={`/reels/${id}/comments?filter=${filter}`} watch={watching} />
     </section>
   );
 }
 
-function CommentList({ path }: { path: string }) {
-  const { data, error, reload, set } = useApi<ApiActivity>(path);
+function checkedText({ found, no_author }: ApiCheck): string {
+  const hidden = no_author ? ` Instagram didn't tell us who wrote ${no_author === 1 ? "1 comment" : `${no_author} comments`}, so we can't answer ${no_author === 1 ? "it" : "them"}.` : "";
+  if (!found) return `No new comments to answer.${hidden}`;
+  return `Found ${found === 1 ? "1 new comment" : `${found} new comments`}. The answers show up below in a few seconds; public replies can take a minute or two.${hidden}`;
+}
+
+function CommentList({ path, watch }: { path: string; watch: boolean }) {
+  const { data, error, reload, set } = useApi<ApiActivity>(path, () => watch, 3000);
   const more = useAction(async () => {
     const page = await api<ApiActivity>("GET", `${path}&before=${data!.next}`);
     set({ comments: [...data!.comments, ...page.comments], next: page.next });
@@ -349,7 +376,7 @@ function Comment({ comment: c }: { comment: ApiComment }) {
         <span className="muted">{dateTime(c.at)}</span>
         {c.label && <LabelChip label={c.label} confidence={c.confidence} />}
       </div>
-      <p>{c.text || <em className="muted">GIF or sticker</em>}</p>
+      <p>{c.text || <em className="muted">{c.erased ? "Deleted after 90 days" : "GIF or sticker"}</em>}</p>
       <span className="muted">{outcomes(c).join(" · ")}</span>
       {c.reply_text && <p className="reply">{c.reply_text}</p>}
     </li>

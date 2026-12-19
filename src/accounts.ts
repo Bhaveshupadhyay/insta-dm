@@ -55,6 +55,8 @@ export interface Account {
   paused: boolean;
   /** Set in the dashboard; null = the default (src/ratelimit.ts, dmLimit). */
   dmPerHour: number | null;
+  /** DMs end with "Sent automatically" (src/dm-text.ts). */
+  dmFooter: boolean;
   /** null: the server's own persona in src/voice.ts. Never null for another account. */
   voice: Voice | null;
   /** null: there is none. Throws when the stored one can't be decrypted. */
@@ -63,13 +65,13 @@ export interface Account {
   storedToken: string | null;
 }
 
-type Row = { username: string; access_token: string; paused_at: number | null; dm_per_hour: number | null; voice: string | null };
+type Row = { username: string; access_token: string; paused_at: number | null; dm_per_hour: number | null; dm_footer: number; voice: string | null };
 
 /** An account by its ID, or a Reel's owner (null = the server's own). Null when it isn't connected any more. */
 export async function loadAccount(env: Env, owner: string | null | undefined): Promise<Account | null> {
   const id = owner || env.IG_USER_ID;
   const own = isOwnAccount(env, id);
-  const row = await env.DB.prepare("SELECT username, access_token, paused_at, dm_per_hour, voice FROM accounts WHERE ig_user_id = ?").bind(id).first<Row>();
+  const row = await env.DB.prepare("SELECT username, access_token, paused_at, dm_per_hour, dm_footer, voice FROM accounts WHERE ig_user_id = ?").bind(id).first<Row>();
   if (!row && !own) return null;
   const voice = parseVoice(row?.voice);
   return {
@@ -79,6 +81,7 @@ export async function loadAccount(env: Env, owner: string | null | undefined): P
     api: own ? env : { ...envFor(env, id), IG_USERNAME: row!.username },
     paused: row ? row.paused_at !== null : await pauseKept(env),
     dmPerHour: row?.dm_per_hour ?? null,
+    dmFooter: Boolean(row?.dm_footer ?? 1),
     voice: own ? voice : (voice ?? DEFAULT_VOICE),
     token: () => (own ? getAccessToken(env) : decryptToken(env, id, row!.access_token)),
     storedToken: row?.access_token ?? null,
@@ -232,7 +235,10 @@ export function audit(env: Env, igUserId: string, actor: "creator" | "operator" 
 function deleteAccountData(env: Env, c: Connection): D1PreparedStatement[] {
   const still = `EXISTS (SELECT 1 FROM accounts WHERE ${CONNECTION})`;
   const remove = (from: string) => env.DB.prepare(`DELETE FROM ${from} AND ${still}`).bind(c.ig_user_id, ...connectionKey(c));
+  // Its comments that ran out of retries: the message names the account (CommentMessage).
+  const deadLetters = env.DB.prepare(`DELETE FROM dead_letters WHERE body LIKE ? AND ${still}`).bind(`%"account_id":"${c.ig_user_id}"%`, ...connectionKey(c));
   return [
+    deadLetters,
     ...["comments", "dm_recipients", "threads", "ctas"].map((t) => remove(`${t} WHERE media_id IN (SELECT media_id FROM reels WHERE ig_user_id = ?)`)),
     remove("reels WHERE ig_user_id = ?"),
     remove("audit_log WHERE ig_user_id = ?"),
