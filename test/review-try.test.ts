@@ -171,10 +171,13 @@ describe("review", () => {
     expect(await env.DB.prepare("SELECT action, detail FROM audit_log").first()).toEqual({ action: "review", detail: '{"comment_id":"c1","action":"dm"}' });
   });
 
-  it("keeps an approval when the queue is down, for the reconciler", async () => {
+  it("keeps an approval when the queue is down, for the reconciler, and says the DM will be late", async () => {
     await addComment("c1", "reel-a");
-    await ok("POST /review/c1", A, { action: "dm" }, gemEnv({ COMMENTS_Q: { send: async () => { throw new Error("down"); } } }));
+    await addComment("c2", "reel-a");
+    const late = await ok<ApiReview>("POST /review/c1", A, { action: "dm" }, gemEnv({ COMMENTS_Q: { send: async () => { throw new Error("down"); } } }));
+    expect(late).toMatchObject({ delayed: true, total: 1 });
     expect(await commentRow("c1")).toMatchObject({ dm_status: "pending", label_source: "manual" });
+    expect(await ok<ApiReview>("POST /review/c2", A, { action: "dm" }, gemEnv({ COMMENTS_Q: { send: async () => {} } }))).not.toHaveProperty("delayed");
   });
 
   it("skips a comment for good", async () => {

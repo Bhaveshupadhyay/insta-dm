@@ -116,6 +116,8 @@ export interface ApiReview {
   comments: ApiReviewItem[];
   /** All that wait; `comments` is the first page. */
   total: number;
+  /** In the answer to an approval: it is saved, but the queue is down, so the DM goes out later. */
+  delayed?: boolean;
 }
 
 /** What a comment would get. Nothing is sent. */

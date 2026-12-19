@@ -608,9 +608,10 @@ async function decideOne(c: Ctx): Promise<Response> {
   const action = oneOf((await body(c.request)).action, ["dm", "skip"] as const, "action");
   // decideReview checks the Reel again as it saves; this is for the server's switch and a clearer answer.
   if (action === "dm" && !canSend(env, row)) throw new HttpError(409, "DMs are off for this Reel. Turn its DM and its automation on first.");
-  await decideReview(env, id, { action });
+  const { queued } = await decideReview(env, id, { action });
   await audit(env, account.ig_user_id, "creator", "review", { comment_id: id, action }).run();
-  return json(await review(c));
+  const left = await review(c);
+  return json(queued === false ? { ...left, delayed: true } : left);
 }
 
 // ---------- activity ----------

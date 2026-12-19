@@ -18,6 +18,7 @@ export function ReviewPage({ me, refresh: refreshMe }: { me: ApiMe; refresh: () 
     <div className="medium">
       <h1>Review</h1>
       <p className="lead">We weren't sure if these people want what you offer, so nobody got a DM yet. You decide.</p>
+      {data.delayed && <p className="notice warn" role="status">Your choice is saved, but we can't send DMs right this moment. We'll try again by ourselves, usually within half an hour.</p>}
       {data.comments.length ? (
         <ul className="card comments">
           {data.comments.map((c) => <ReviewItem key={c.id} item={c} me={me} decide={decide} />)}
