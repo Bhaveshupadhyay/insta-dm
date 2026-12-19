@@ -395,7 +395,8 @@ describe("public-replies consumer", () => {
   });
 });
 
-const T0 = Date.UTC(2026, 11, 14, 10, 0, 0);
+/** Recent, whenever the tests run: summaries of old comments aren't saved. Whole seconds, like Instagram's times. */
+const T0 = Math.floor(Date.now() / 1000) * 1000 - 5 * 24 * 3600_000;
 const igTime = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "+0000");
 const igComment = (id: string, text: string, user: { id: string; username: string }, ms: number) => ({ id, text, username: user.username, from: user, timestamp: igTime(ms) });
 const RIYA = { id: "1111", username: "riya" };
@@ -566,6 +567,16 @@ describe("reply threads", () => {
     expect((await runReplies("c-2", { ...live, MAX_THREAD_REPLIES: "50", REPLY_BACKUP_MODELS: "" } as Env)).acked).toBe(true);
     expect(prompts).toHaveLength(1);
     expect(JSON.parse(prompts[0]).contents[0].parts[0].text).toContain("6 earlier messages, summarized");
+  });
+
+  it("doesn't save a summary that retells a comment older than 90 days", async () => {
+    const long = "bahut lambi baat ".repeat(120);
+    const at = (i: number) => (i === 0 ? T0 - 100 * 24 * 3600_000 : T0 + i * 60_000);
+    const { prompts } = threadFetch(Array.from({ length: 10 }, (_, i) => igComment(`m${i}`, `Riya ${i}: ${long}`, RIYA, at(i))), "Bas itna hi yaar, enjoy karo!");
+    await queuedRow({ text: "aur kuch?", parent_id: "root", username: "riya", dm_status: "skipped", label: "question", ts: T0 + 20 * 60_000 });
+    expect((await runReplies("c-1", live)).acked).toBe(true);
+    expect(JSON.parse(prompts[1]).contents[0].parts[0].text).toContain("6 earlier messages, summarized"); // this reply still knows
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM threads").first()).toMatchObject({ n: 0 });
   });
 
   it("sends the whole thread when the summary can't be written", async () => {

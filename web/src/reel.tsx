@@ -317,10 +317,13 @@ function ActivityCard({ id, on }: { id: string; on: boolean }) {
   const [filter, setFilter] = useState<ActivityFilter>("all");
   const [checked, setChecked] = useState<{ at: number; result: ApiCheck } | null>(null);
   const [watching, setWatching] = useState(false);
+  const [list, setList] = useState(0);
   const check = useAction(async () => {
     const result = await api<ApiCheck>("POST", `/reels/${id}/check`);
     setChecked({ at: Date.now(), result });
-    setWatching(result.found > 0);
+    if (!result.found) return;
+    setWatching(true);
+    setList((n) => n + 1); // from the first page, where the new ones are
   });
   useEffect(() => {
     if (!watching) return;
@@ -338,21 +341,24 @@ function ActivityCard({ id, on }: { id: string; on: boolean }) {
       <div className="tabs" role="group" aria-label="Show">
         {TABS.map(([f, text]) => <button key={f} aria-pressed={f === filter} onClick={() => setFilter(f)}>{text}</button>)}
       </div>
-      <CommentList key={filter} path={`/reels/${id}/comments?filter=${filter}`} watch={watching} />
+      <CommentList key={`${filter} ${list}`} path={`/reels/${id}/comments?filter=${filter}`} watch={watching} />
     </section>
   );
 }
 
-function checkedText({ found, no_author }: ApiCheck): string {
+function checkedText({ found, no_author, partial }: ApiCheck): string {
   const hidden = no_author ? ` Instagram didn't tell us who wrote ${no_author === 1 ? "1 comment" : `${no_author} comments`}, so we can't answer ${no_author === 1 ? "it" : "them"}.` : "";
   if (!found) return `No new comments to answer.${hidden}`;
-  return `Found ${found === 1 ? "1 new comment" : `${found} new comments`}. The answers show up below in a few seconds; public replies can take a minute or two.${hidden}`;
+  return `Found ${found === 1 ? "1 new comment" : `${found} new comments`}. The answers show up below in a few seconds; public replies can take a minute or two.${hidden}${partial ? " Instagram stopped answering halfway, so some older comments may be missing." : ""}`;
 }
 
 function CommentList({ path, watch }: { path: string; watch: boolean }) {
-  const { data, error, reload, set } = useApi<ApiActivity>(path, () => watch, 3000);
+  // A refresh reads the first page only, so it would take away what "Show more" added.
+  const [paged, setPaged] = useState(false);
+  const { data, error, reload, set } = useApi<ApiActivity>(path, () => watch && !paged, 3000);
   const more = useAction(async () => {
     const page = await api<ApiActivity>("GET", `${path}&before=${data!.next}`);
+    setPaged(true);
     set({ comments: [...data!.comments, ...page.comments], next: page.next });
   });
   if (!data) return <LoadState error={error} retry={reload} />;

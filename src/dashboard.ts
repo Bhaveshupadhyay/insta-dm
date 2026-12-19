@@ -466,15 +466,15 @@ function checkKeywords(v: unknown): string[] {
   return [...new Map(words.map((k) => [keywordForm(k), k])).values()];
 }
 
-/** The checked call to action. `dm` is the text to send. */
-function checkCta(b: Record<string, unknown>) {
+/** The checked call to action. `dm` is the text to send; with the footer on, it must leave room for it. */
+function checkCta(b: Record<string, unknown>, footer: boolean) {
   const enabled = bool(b.enabled, "enabled");
   const phrases = list(b.example_phrases ?? [], { what: "example comments", max: 20 }).map((p) => text(p, { what: "An example comment", max: 60, required: true }));
   const message = text(b.dm_message, { what: "The message", max: MAX_DM_CHARS, required: enabled });
   const link = text(b.dm_link, { what: "The link", max: 500 });
   if (link && !isWebLink(link)) throw new HttpError(400, "The link must be a full address, like https://example.com/course.");
   const dm = dmText(message, link);
-  const room = MAX_DM_CHARS - FOOTER_CHARS;
+  const room = MAX_DM_CHARS - (footer ? FOOTER_CHARS : 0);
   if (dm.length > room) throw new HttpError(400, `The message and link together can be at most ${room} characters (they have ${dm.length}).`);
   return {
     enabled,
@@ -491,7 +491,7 @@ function checkCta(b: Record<string, unknown>) {
 async function saveCta(c: Ctx): Promise<Response> {
   const { env, account } = c;
   const reel = await ownedReel(c);
-  const cta = checkCta(await body(c.request));
+  const cta = checkCta(await body(c.request), Boolean(account.dm_footer));
   const orNull = [cta.offer, cta.intent, cta.phrases, cta.strict, cta.message, cta.link].map((s) => s || null);
 
   // The consumer sends dm_template, asks the model about the offer, and gives it the phrases as context.
@@ -587,8 +587,9 @@ async function checkComments(c: Ctx): Promise<Response> {
   await spend(c, "checks", CHECKS_PER_DAY, "You've checked as often as you can today. New comments are still found by themselves.");
   const found = await sweepReel(server, acct, token, reel.media_id, Date.now());
   if (found.failed === "token") throw new HttpError(409, "Instagram stopped accepting our access to your account. Please connect again.");
-  if (found.failed) throw new HttpError(502, "We couldn't reach Instagram. Please try again in a minute.");
-  return json({ found: found.queued, no_author: found.no_author } satisfies ApiCheck);
+  // What an earlier page gave is being answered already, so say so.
+  if (found.failed && !found.queued) throw new HttpError(502, "We couldn't reach Instagram. Please try again in a minute.");
+  return json({ found: found.queued, no_author: found.no_author, partial: Boolean(found.failed) } satisfies ApiCheck);
 }
 
 // ---------- review ----------

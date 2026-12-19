@@ -15,11 +15,14 @@ const BATCH = 1000;
 /** Per night. What is left goes the next one. */
 const MAX_BATCHES = 500;
 
+/** Comments from before this are erased, and nothing may retell them. */
+export const keepSince = (now: number) => now - KEEP_COMMENTS_DAYS * DAY;
+
 /** Its text and author are gone. A real commenter always has an ID. */
 export const isErased = (c: { user_id: string }) => c.user_id === "";
 
 export async function eraseOldComments(env: Env, now: number): Promise<{ comments: number; threads: number; dead_letters: number }> {
-  const before = now - KEEP_COMMENTS_DAYS * DAY;
+  const before = keepSince(now);
   // Small batches: no long lock on a table the webhook writes to all day.
   let comments = 0;
   for (let i = 0; i < MAX_BATCHES; i++) {
@@ -32,13 +35,8 @@ export async function eraseOldComments(env: Env, now: number): Promise<{ comment
     comments += meta.changes;
     if (meta.changes < BATCH) break;
   }
-  // A summary retells its thread's comments. An active thread gets a new one when it needs it.
-  const threads = await env.DB.prepare(
-    `DELETE FROM threads WHERE updated_at < ?
-       OR EXISTS (SELECT 1 FROM comments c WHERE c.comment_id = threads.root_comment_id AND c.commented_at < ?)`,
-  )
-    .bind(before, before)
-    .run();
+  // A summary retells its thread's comments, so it goes with the oldest of them (src/thread.ts).
+  const threads = await env.DB.prepare("DELETE FROM threads WHERE oldest_at < ?").bind(before).run();
   const dead = await env.DB.prepare("DELETE FROM dead_letters WHERE received_at < ?").bind(before).run();
   const erased = { comments, threads: threads.meta.changes, dead_letters: dead.meta.changes };
   log("info", "retention.erased", erased);

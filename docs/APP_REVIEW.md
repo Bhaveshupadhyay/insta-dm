@@ -90,6 +90,8 @@ These steps also make the successful API call per permission that Meta wants fro
 
 One screen recording per permission: 1080p or better, browser window at most 1440 wide, large cursor, no sound, English everywhere. Add short captions for what isn't obvious. Start each one **signed out** and show the whole login, including Meta's permission screen.
 
+**Every take that shows a DM needs a fan who hasn't had this Reel's DM yet.** Each person gets it once per Reel, so a second take with the same fan and Reel only shows "Already got the DM". Signing in again doesn't change that. Use another fan account or another Reel, also after the test in part 3.
+
 **`instagram_basic`** (about 1 minute)
 1. `/connect`, Continue with Instagram, pick the account, approve.
 2. The dashboard shows the username and the Reels. *Caption: "Profile and Reels, read with instagram_basic".*
@@ -103,7 +105,7 @@ One screen recording per permission: 1080p or better, browser window at most 144
 
 **`instagram_manage_messages`** (about 2 minutes)
 1. Login as above. Open the Reel; type the message and link, turn it on. *Caption: "The creator writes the message".*
-2. The fan comments "can I get the course?". Click Check for new comments.
+2. A fan who hasn't had this Reel's DM comments "can I get the course?". Click Check for new comments.
 3. Activity shows "DM sent". Open the fan's Instagram inbox and show the message arriving. Meta wants the real inbox, not a screenshot.
 4. Settings: the switch for "Sent automatically", and Pause.
 

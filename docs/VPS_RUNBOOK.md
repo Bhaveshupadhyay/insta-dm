@@ -280,11 +280,21 @@ To stop: "Stop all sending" on the Admin page, or `DMS_ENABLED=false` for DMs on
 
 ## A commenter asks for their data to be deleted
 
-The privacy policy gives us 30 days. Put their username, without the @, in both places:
+The privacy policy gives us 30 days. Put in their username, without the @. From `deploy/`:
 
 ```bash
-docker compose exec -u postgres postgres psql -d insta -c "DELETE FROM threads WHERE root_comment_id IN (SELECT COALESCE(parent_id, comment_id) FROM comments WHERE LOWER(username) = LOWER('THEIR_USERNAME'))" -c "UPDATE comments SET user_id = '', username = NULL, text = NULL, reply_text = NULL WHERE LOWER(username) = LOWER('THEIR_USERNAME')"
+docker compose exec -T -u postgres postgres psql -d insta -v name='THEIR_USERNAME' -v id='' < erase-commenter.sql
 ```
+
+It erases their comments, also those under an older username, and the thread summaries and dead letters with them. The first lines say how many people and comments it found. `people` should be 1; more means that somebody else had this username before, and their comments are erased too.
+
+If it found 0 comments, they changed their username since they commented. Ask for the old one, or for the Reel and roughly what they wrote, and find their ID:
+
+```bash
+docker compose exec -u postgres postgres psql -d insta -c "SELECT user_id, username, text FROM comments WHERE text ILIKE '%WORDS_THEY_WROTE%' AND user_id <> ''"
+```
+
+Then run the first command again with that ID in `id=''`.
 
 Their row in `dm_recipients` (an ID, no name) stays, so they don't get the same DM again; delete it too if they ask for that.
 

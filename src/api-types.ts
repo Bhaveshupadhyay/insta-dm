@@ -107,6 +107,8 @@ export interface ApiCheck {
   found: number;
   /** Instagram didn't say who wrote these, so they can't be answered. */
   no_author: number;
+  /** Instagram stopped answering before the last page. */
+  partial: boolean;
 }
 
 export interface ApiReviewItem {

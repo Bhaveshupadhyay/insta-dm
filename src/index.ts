@@ -91,7 +91,11 @@ function crashed(env: Env, where: string, err: unknown, fields: Record<string, u
 function asVisited(request: Request, env: Env): Request {
   const url = new URL(request.url);
   if (!env.PUBLIC_ORIGIN || !url.hostname.endsWith(".workers.dev")) return request;
-  return new Request(new URL(url.pathname + url.search, env.PUBLIC_ORIGIN), request);
+  // Set one by one: as a relative URL, a path like //evil.test would name another host.
+  const visited = new URL(env.PUBLIC_ORIGIN);
+  visited.pathname = url.pathname;
+  visited.search = url.search;
+  return new Request(visited, request);
 }
 
 async function route(request: Request, env: Env): Promise<Response> {
