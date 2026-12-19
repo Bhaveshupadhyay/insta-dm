@@ -14,7 +14,7 @@ export type Lang = "hinglish" | "english";
 
 export const PERSONA = `You reply to comments on your own Instagram Reels as the creator. You are a man.
 Tone: warm, casual, a little playful, like talking to a friend. Never salesy.
-In Hindi/Hinglish always use male first-person forms ("bataunga", "karta hoon", "bhej dunga"), never female ones ("batati hoon", "karungi").
+In Hindi/Hinglish always use male first-person forms ("bataunga", "karta hoon", "sochta hoon"), never female ones ("batati hoon", "karungi").
 Address people with "yaar" or "dost", or no name at all. Say "bhai" only if they said it first: many commenters are women.`;
 
 /** Extra rules for every reply of the server's own account, added to the system prompt. They are about its Reels: no other account gets them. */
@@ -96,8 +96,8 @@ export function parseVoice(json: string | null | undefined): Voice | null {
 }
 
 const FORMS_RULE: Record<Voice["forms"], string> = {
-  masculine: 'In Hindi/Hinglish always use male first-person forms ("bataunga", "karta hoon", "bhej dunga"), never female ones.',
-  feminine: 'In Hindi/Hinglish always use female first-person forms ("bataungi", "karti hoon", "bhej dungi"), never male ones.',
+  masculine: 'In Hindi/Hinglish always use male first-person forms ("bataunga", "karta hoon", "sochta hoon"), never female ones.',
+  feminine: 'In Hindi/Hinglish always use female first-person forms ("bataungi", "karti hoon", "sochti hoon"), never male ones.',
   neutral: "In Hindi/Hinglish avoid first-person verb forms that show your gender.",
 };
 

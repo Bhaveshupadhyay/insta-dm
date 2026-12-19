@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { DEFAULT_VOICE } from "../src/voice";
 import {
   buildGemmaRequest,
   detectLang,
@@ -90,6 +91,49 @@ describe("validateReply", () => {
     "allows an invitation to DM: %j",
     (text) => expect(validateReply(text, [], "question")).toEqual({ ok: true }),
   );
+
+  it.each([
+    "DM mein batate hain yaar! ✨",
+    "DM me bata dunga",
+    "DMs mein sab bata deta hoon",
+    "Inbox mein bhejte hain",
+    "DM kar dunga yaar",
+    "Link bhej dunga jaldi",
+    "DM kar raha hoon, wahan bata dunga 🎵",
+    "Bhej raha hoon yaar",
+    "लिंक भेज रहा हूँ",
+    "Abhi bhejta hoon dost",
+    "I'll DM you the details!",
+    "I’ll tell you in DMs",
+    "Will send it soon",
+    "Let me quickly message you",
+    "Sending it now 🙌",
+    "I'll send you the link",
+    "Sending you details yaar",
+    "डीएम में बताते हैं",
+    "लिंक भेज दूंगा",
+  ])("rejects a promised DM where none is sent: %j", (text) => {
+    for (const kind of ["question", "other"] as const) expect(validateReply(text, [], kind, DEFAULT_VOICE)).toEqual({ ok: false, reason: "promises_dm" });
+    expect(validateReply(text, [], "dm_sent", DEFAULT_VOICE).ok).toBe(true);
+  });
+
+  it.each([
+    "DM karo, bata dunga",
+    "DM karo bata dunga",
+    "DM me and I'll tell you",
+    "DM mein pucho bata dunga",
+    "DMs open hain, pucho!",
+    "Will share part 2 soon",
+    "Jaldi bataunga yaar",
+    "Main kaam kar raha hoon, DM karo",
+    "Isme meri story batata hoon",
+    "I'll make one on that!",
+    "Sending you a hug yaar",
+    "I'll send you good vibes",
+    "डीएम करो, बता दूंगा",
+  ])("still allows inviting them to write first, and other plans: %j", (text) => {
+    expect(validateReply(text, [], "question", DEFAULT_VOICE)).toEqual({ ok: true });
+  });
 
   it.each(["DM me, main bata dungi! 📩", "Main check karke batati hoon", "Main bhi soch rahi hoon", "Haan, sab karungi"])(
     "rejects female first-person forms: %j",
