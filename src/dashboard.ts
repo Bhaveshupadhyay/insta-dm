@@ -511,14 +511,19 @@ function isWebLink(s: string): boolean {
 
 const BUSY = new Set(["queued", "fetching", "analyzing"]);
 type Metered = "analyses" | "tries";
-const usageKey = (what: Metered, id: string, now = Date.now()) => `${what}:${id}:${new Date(now).toISOString().slice(0, 10)}`;
-const usedToday = async (env: Env, what: Metered, id: string) => Number(await env.TOKENS.get(usageKey(what, id))) || 0;
+const usageDay = (now = Date.now()) => new Date(now).toISOString().slice(0, 10);
+const usedToday = async (env: Env, what: Metered, id: string) =>
+  (await env.DB.prepare("SELECT used FROM daily_usage WHERE ig_user_id = ? AND what = ? AND day = ?").bind(id, what, usageDay()).first<number>("used")) ?? 0;
 
-/** Room for one more today? Approximate on purpose: it bounds the Gemini bill, not a right. */
+/** Takes one of today's, or refuses. One statement, so requests at the same time can't all pass: it bounds the Gemini bill. */
 async function spend({ env, account }: Ctx, what: Metered, limit: number, refusal: string) {
-  const used = await usedToday(env, what, account.ig_user_id);
-  if (used >= limit) throw new HttpError(429, refusal);
-  await env.TOKENS.put(usageKey(what, account.ig_user_id), String(used + 1), { expirationTtl: 2 * 24 * 3600 });
+  const { meta } = await env.DB.prepare(
+    `INSERT INTO daily_usage (ig_user_id, what, day, used) VALUES (?, ?, ?, 1)
+     ON CONFLICT(ig_user_id, what, day) DO UPDATE SET used = daily_usage.used + 1 WHERE daily_usage.used < ?`,
+  )
+    .bind(account.ig_user_id, what, usageDay(), limit)
+    .run();
+  if (!meta.changes) throw new HttpError(429, refusal);
 }
 
 const spendAnalysis = (c: Ctx) => spend(c, "analyses", ANALYSES_PER_DAY, "You've reached today's limit for analysing Reels. Please try again tomorrow.");
@@ -550,7 +555,7 @@ async function tryIt(c: Ctx): Promise<Response> {
   await spend(c, "tries", TRIES_PER_DAY, "You've tried as many comments as you can today. Please come back tomorrow.");
   const cta = ctaOut(reel, await ctaRow(env, reel.media_id));
   const message = cta && cta.source !== "detected" ? dmText(cta.dm_message, cta.dm_link).trim() : reel.dm_template.trim();
-  return json(await tryComment(env, acct, reel, message, comment));
+  return json(await tryComment(env, acct, { reel, message, comment }));
 }
 
 // ---------- review ----------

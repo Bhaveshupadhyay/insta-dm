@@ -14,8 +14,15 @@ import { log } from "./log";
 import { replyContext, replyKind } from "./replies";
 import { dmsEnabled, type CtaRow, type Env, type ReelRow } from "./types";
 
-/** `message` is the DM as saved, whether it is switched on or not; "" when there is none. */
-export async function tryComment(env: Env, acct: Account, reel: ReelRow, message: string, comment: string): Promise<ApiTry> {
+interface Attempt {
+  reel: ReelRow;
+  /** The DM as saved, whether it is switched on or not; "" when there is none. */
+  message: string;
+  comment: string;
+}
+
+export async function tryComment(env: Env, acct: Account, attempt: Attempt): Promise<ApiTry> {
+  const { reel, message, comment } = attempt;
   const cls = await classify(env, reel, await savedCta(env.DB, reel.media_id), comment);
   const asks = cls.label === "wants_link" || cls.label === "review";
   const verdict = !message || !asks ? "no" : cls.label === "wants_link" ? "send" : "review";
@@ -25,7 +32,7 @@ export async function tryComment(env: Env, acct: Account, reel: ReelRow, message
     exact: cls.source === "keyword",
     dm: { verdict, text: verdict === "no" ? null : message },
     dm_off: asks ? dmOff(env, reel, message) : null,
-    reply: await reply(env, acct, reel, comment, cls.label, verdict),
+    reply: await reply(env, acct, attempt, { label: cls.label, verdict }),
   };
 }
 
@@ -48,7 +55,7 @@ function dmOff(env: Env, reel: ReelRow, message: string): ApiTry["dm_off"] {
   return dmsEnabled(env) ? null : "server";
 }
 
-async function reply(env: Env, acct: Account, reel: ReelRow, comment: string, label: string, verdict: ApiTry["dm"]["verdict"]): Promise<ApiTry["reply"]> {
+async function reply(env: Env, acct: Account, { reel, comment }: Attempt, { label, verdict }: { label: string; verdict: ApiTry["dm"]["verdict"] }): Promise<ApiTry["reply"]> {
   if (reel.public_reply_rate <= 0) return { text: null, why: "off" };
   if (verdict === "review") return { text: null, why: "review" };
   const kind: ReplyKind | null = replyKind(verdict === "send" ? "sent" : "skipped", label, comment, acct.username);

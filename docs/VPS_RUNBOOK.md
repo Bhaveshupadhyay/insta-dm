@@ -268,7 +268,13 @@ Backups made before this still hold those tokens unencrypted (inside the encrypt
 docker compose exec -u postgres postgres psql -d insta -c "SELECT c.text, c.label_source, ROUND(c.confidence::numeric, 2) AS sure, t.offer, r.title FROM comments c JOIN reels r ON r.media_id = c.media_id LEFT JOIN ctas t ON t.media_id = c.media_id WHERE c.dm_status = 'sent' AND c.dm_sent_at > (EXTRACT(EPOCH FROM now()) - 7 * 86400) * 1000 ORDER BY random() LIMIT 200"
 ```
 
-Put wrong ones in `fixtures/eval-offers.json` and run `node scripts/eval.mjs fixtures/eval-offers.json` before changing the question. Spam blocks come as a Slack/Telegram alert.
+Put wrong ones in `fixtures/eval-offers.json` and run the eval before changing the question. It needs Node 22.18+ and `GEMINI_API_KEY` (exported, or in `.dev.vars` in the repository's root), so your own machine is the easiest place. From `deploy/`:
+
+```bash
+(cd .. && node scripts/eval.mjs fixtures/eval-offers.json)
+```
+
+Spam blocks come as a Slack/Telegram alert.
 
 To stop: "Stop all sending" on the Admin page, or `DMS_ENABLED=false` for DMs only.
 

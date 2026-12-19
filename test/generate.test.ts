@@ -112,6 +112,11 @@ describe("validateReply", () => {
     "Sending you details yaar",
     "डीएम में बताते हैं",
     "लिंक भेज दूंगा",
+    "Bhej dunga yaar",
+    "DM mat karo, main bhej dunga",
+    "DM me bhej dunga",
+    "Sending the link now",
+    "I'll send you the full list",
   ])("rejects a promised DM where none is sent: %j", (text) => {
     for (const kind of ["question", "other"] as const) expect(validateReply(text, [], kind, DEFAULT_VOICE)).toEqual({ ok: false, reason: "promises_dm" });
     expect(validateReply(text, [], "dm_sent", DEFAULT_VOICE).ok).toBe(true);
@@ -131,6 +136,12 @@ describe("validateReply", () => {
     "Sending you a hug yaar",
     "I'll send you good vibes",
     "डीएम करो, बता दूंगा",
+    "DM mein pucho, bhej dunga",
+    "DM karo, link bhej dunga",
+    "DM kar do yaar, bhejta hoon",
+    "DM me, bhej dunga",
+    "डीएम करो, भेज दूंगा",
+    "Sending the love back ❤️",
   ])("still allows inviting them to write first, and other plans: %j", (text) => {
     expect(validateReply(text, [], "question", DEFAULT_VOICE)).toEqual({ ok: true });
   });

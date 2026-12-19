@@ -134,9 +134,11 @@ const DM_CLAIM_RE = new RegExp(
 const I_WILL = String.raw`\w*(?:[ou]nga|[ou]ngi|enge|ange)\b|\w+t[aei]\s+(?:hoon|hu|hun|hoo|hai|hain|h)\b|rah[aie]\s+(?:hoon|hu|hun|hoo|hain)\b`;
 /** Up to a few words with no pause and nothing asked of them: "DM mein pucho, bata dunga" is an invitation. */
 const NO_INVITE = String.raw`(?:(?!\b(?:pu+ch|pooch|aao|aa\s*ja|karo|kro|karna|karke|kijiye|kariye|bhejo|likho|bolo)|पूछ|करो|कीजिए|करें|भेजो|लिखो)[^.!?,।]){0,25}?`;
-/** "send it", "send you the link"; not "send you a hug" or "send you love". */
-const SENT_THING = String.raw`(?:(?:you|u|ya)\s+)?(?:(?:it|them|this|that|the)\b|(?:a\s+|an\s+)?(?:dms?|messages?|links?|details?|info|list|pdf|guide)\b)`;
+/** "send it", "send you the link"; not "send you a hug" or "sending the love back". */
+const SENT_THING = String.raw`(?:(?:you|u|ya)\s+)?(?:(?:it|them|this|that)\b|(?:(?:a|an|the)\s+(?:\w+\s+)?)?(?:dms?|messages?|links?|details?|info|list|pdf|guide|course|file|video|template|code|recipe)\b)`;
 const HINDI_DM = String.raw`(?:\bdms?|\binbox|डी\s?एम|इनबॉक्स|मैसेज)`;
+/** Not after asking them to write first in the same sentence: "DM mein pucho, bhej dunga". */
+const NOT_INVITED = String.raw`(?<!(?:\bdm\s+me\s*,|(?:${HINDI_DM}|\b(?:messages?|msg))\s*(?:(?:me|mein|mai|mei|main|pe|par)\b|में|पर|पे)?\s*(?:\b(?:pu+ch|pooch|aao|aa\s*ja|karo|kro|ka?r\s*(?:do|dena|dijiye|lo)\b|kijiye|kariye|bhejo|likho|bolo)|पूछ|करो|कर\s*दो|करें|कीजिए|भेजो|लिखो))[^.!?।]{0,40})`;
 /**
  * Promises a DM: "I'll DM you", "DM mein batate hain", "bhej dunga". Nobody sends one
  * by hand after a public reply, so it is as false as DM_CLAIM_RE. Inviting them to
@@ -149,9 +151,9 @@ const DM_PROMISE_RE = new RegExp(
     String.raw`\b(?:dming|messaging)\s+(?:you|u|ya)\b|\bsending\s+${SENT_THING}`,
     String.raw`(?:${HINDI_DM}|\b(?:messages?|msg))\s*(?:me|mein|mai|mei|main|pe|par)\s${NO_INVITE}(?:${I_WILL})`,
     String.raw`\b(?:dm|inbox|msg|message)\s+(?:kar|kr|bhej|send)\s*(?:${I_WILL})`,
-    String.raw`\b(?:bhej|send\s+kar|send\s+kr)\s*(?:${I_WILL})|\bbhej(?:unga|ungi|oonga|oongi|enge)\b|\bbhejt[aei]\s+(?:hoon|hu|hun|hoo|hai|hain|h)\b`,
+    String.raw`${NOT_INVITED}(?:\b(?:bhej|send\s+kar|send\s+kr)\s*(?:${I_WILL})|\bbhej(?:unga|ungi|oonga|oongi|enge)\b|\bbhejt[aei]\s+(?:hoon|hu|hun|hoo|hai|hain|h)\b)`,
     String.raw`${HINDI_DM}\s*(?:में|पर|पे)?\s${NO_INVITE}(?:ूँग[ाी]|ूंग[ाी]|ेंगे|ाएंगे|(?:त|रह)[ाीे]\s+(?:हूँ|हूं|हैं))`,
-    String.raw`भेज\s*(?:दूँग[ाी]|दूंग[ाी]|देंगे|ूँग[ाी]|ूंग[ाी]|ेंगे|(?:त|रह)[ाीे]\s+(?:हूँ|हूं|हैं))`,
+    String.raw`${NOT_INVITED}भेज\s*(?:दूँग[ाी]|दूंग[ाी]|देंगे|ूँग[ाी]|ूंग[ाी]|ेंगे|(?:त|रह)[ाीे]\s+(?:हूँ|हूं|हैं))`,
   ].join("|"),
   "i",
 );

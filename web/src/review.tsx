@@ -3,9 +3,11 @@ import { useAction, useApi, useChanges } from "./api";
 import { Link } from "./router";
 import { dateTime, LoadState, Outcome, Thumb } from "./ui";
 
+const always = () => true;
+
 /** Comments we weren't sure about: the creator decides who gets the DM. */
 export function ReviewPage({ me, refresh: refreshMe }: { me: ApiMe; refresh: () => Promise<void> }) {
-  const { data, error, reload, refresh, set } = useApi<ApiReview>("/review");
+  const { data, error, reload, refresh, set } = useApi<ApiReview>("/review", always, 60_000); // the time left runs out
   const change = useChanges<ApiReview>({ set, refresh });
   if (!data) return <LoadState error={error} retry={reload} />;
   const decide = async (id: string, action: "dm" | "skip") => {

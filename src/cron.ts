@@ -52,12 +52,18 @@ export async function runCron(cron: string, env: Env, now = Date.now()) {
     case CRON_SWEEP:
       return sweep(env, now);
     case CRON_DAILY:
+      await forgetOldUsage(env, now).catch((err) => log("error", "cron.usage_cleanup_failed", { error: String(err) }));
       await refreshTokenIfDue(env, now);
       await renewFbTokenIfDue(env, now);
       return dailySummary(env, now);
     default:
       log("error", "cron.unknown", { cron });
   }
+}
+
+/** Daily limits count one UTC day (src/dashboard.ts, spend); days before yesterday's are of no use. */
+async function forgetOldUsage(env: Env, now: number) {
+  await env.DB.prepare("DELETE FROM daily_usage WHERE day < ?").bind(new Date(now - DAY).toISOString().slice(0, 10)).run();
 }
 
 /**

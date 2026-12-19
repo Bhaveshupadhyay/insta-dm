@@ -52,8 +52,8 @@ interface Shown<T> {
 /** What is loaded, if it is for this path. */
 const shownFor = <T,>(s: Shown<T>, path: string): Shown<T> => (s.path === path ? s : { path, data: null, error: null });
 
-/** GET, again every 5 s while `poll` says so. An answer that arrives after a newer one, or after set(), is dropped. */
-export function useApi<T>(path: string, poll?: (data: T) => boolean): Loaded<T> {
+/** GET, again every `every` ms while `poll` says so. An answer that arrives after a newer one, or after set(), is dropped. */
+export function useApi<T>(path: string, poll?: (data: T) => boolean, every = 5000): Loaded<T> {
   const [state, setState] = useState<Shown<T>>({ path, data: null, error: null });
   const [loads] = useState(() => newestOnly<T>());
 
@@ -77,12 +77,12 @@ export function useApi<T>(path: string, poll?: (data: T) => boolean): Loaded<T> 
 
   useEffect(() => void reload(), [reload]);
   const current = shownFor(state, path);
-  usePolling(current.data !== null && Boolean(poll?.(current.data)), reload);
+  usePolling(current.data !== null && Boolean(poll?.(current.data)), every, reload);
   return { data: current.data, error: current.error, reload, refresh, set };
 }
 
-/** Every 5 s while `on` and the page is visible. A slow answer is waited for: asking again would drop it. */
-function usePolling(on: boolean, load: () => Promise<void>) {
+/** Every `every` ms while `on` and the page is visible. A slow answer is waited for: asking again would drop it. */
+function usePolling(on: boolean, every: number, load: () => Promise<void>) {
   useEffect(() => {
     if (!on) return;
     let waiting = false;
@@ -90,9 +90,9 @@ function usePolling(on: boolean, load: () => Promise<void>) {
       if (waiting || document.visibilityState !== "visible") return;
       waiting = true;
       void load().finally(() => (waiting = false));
-    }, 5000);
+    }, every);
     return () => clearInterval(t);
-  }, [on, load]);
+  }, [on, every, load]);
 }
 
 /**

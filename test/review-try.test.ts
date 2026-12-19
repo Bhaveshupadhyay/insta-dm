@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ApiMe, ApiReelDetail, ApiReview, ApiTry } from "../src/api-types";
 import { initialClassification, isStrictKeyword } from "../src/classify";
 import { handleComments } from "../src/consumer";
-import { reconcile } from "../src/cron";
+import { CRON_DAILY, reconcile, runCron } from "../src/cron";
 import { TRIES_PER_DAY } from "../src/dashboard";
 import { buildRequest, CRITERIA, OFFER_CRITERIA } from "../src/decisions";
 import worker from "../src/index";
@@ -20,7 +20,9 @@ const B = "17841400000000002";
 const HOUR = 3600_000;
 const DAY = 24 * HOUR;
 
-async function call(method: string, path: string, as: string, body?: unknown, e: Env = gemEnv()) {
+/** `route`: "POST /review/c1". */
+async function call(route: string, as: string, body?: unknown, e: Env = gemEnv()) {
+  const [method, path] = route.split(" ");
   const headers = { origin: ORIGIN, cookie: `mdm_session=${await sessionValue(env, { ig_user_id: as, connected_at: 1000 })}` };
   const req = new Request(`${ORIGIN}/api${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   return worker.fetch(req as Request<unknown, IncomingRequestCfProperties>, e, createExecutionContext());
@@ -31,6 +33,9 @@ async function ok<T>(...args: Parameters<typeof call>): Promise<T> {
   expect(res.ok, JSON.stringify(data)).toBe(true);
   return data as T;
 }
+
+const usedSoFar = (used: number) =>
+  env.DB.prepare("INSERT INTO daily_usage (ig_user_id, what, day, used) VALUES (?, 'tries', ?, ?)").bind(A, new Date().toISOString().slice(0, 10), used).run();
 
 async function addComment(id: string, mediaId: string, over: Record<string, unknown> = {}) {
   const row = { user_id: `u-${id}`, username: "fan", text: "can I have it?", commented_at: Date.now() - HOUR, label: "review", label_source: "decisions", confidence: 0.6, dm_status: "review", reply_status: "pending", updated_at: Date.now(), ...over };
@@ -50,7 +55,7 @@ const comment = (text: string, over: Partial<CommentMessage> = {}): CommentMessa
 });
 
 const cta = { offer: "Notion course", intent: "People who want the course", example_phrases: ["COURSE"], strict_keywords: [] as string[], dm_message: "Here you go!", dm_link: "https://example.com/c", enabled: true };
-const saveCta = (over: Partial<typeof cta> = {}) => ok<ApiReelDetail>("PUT", "/reels/reel-a/cta", A, { ...cta, ...over });
+const saveCta = (over: Partial<typeof cta> = {}) => ok<ApiReelDetail>("PUT /reels/reel-a/cta", A, { ...cta, ...over });
 
 const gemmaSays = (text: string) => (url: string) => {
   if (!url.includes(":generateContent")) throw new Error(`unexpected fetch ${url}`);
@@ -59,7 +64,7 @@ const gemmaSays = (text: string) => (url: string) => {
 const inputOf = (c: unknown[]) => JSON.parse(JSON.parse((c[1] as RequestInit).body as string).input);
 
 beforeEach(async () => {
-  for (const t of ["comments", "reels", "ctas", "accounts", "audit_log", "dm_recipients"]) await env.DB.prepare(`DELETE FROM ${t}`).run();
+  for (const t of ["comments", "reels", "ctas", "accounts", "audit_log", "dm_recipients", "daily_usage"]) await env.DB.prepare(`DELETE FROM ${t}`).run();
   await env.TOKENS.delete(PAUSED_KEY);
   await env.TOKENS.delete(`tries:${A}:${new Date().toISOString().slice(0, 10)}`);
   resetReelCache();
@@ -129,12 +134,12 @@ describe("exact keywords", () => {
 
   it("are saved once each, and checked", async () => {
     expect((await saveCta({ strict_keywords: ["COURSE", "course!", "link"] })).cta!.strict_keywords).toEqual(["course!", "link"]);
-    for (const strict_keywords of [["🔥"], [""], "COURSE", Array(11).fill("x")]) expect((await call("PUT", "/reels/reel-a/cta", A, { ...cta, strict_keywords })).status).toBe(400);
+    for (const strict_keywords of [["🔥"], [""], "COURSE", Array(11).fill("x")]) expect((await call("PUT /reels/reel-a/cta", A, { ...cta, strict_keywords })).status).toBe(400);
   });
 });
 
 describe("review", () => {
-  const list = (as = A, e?: Env) => ok<ApiReview>("GET", "/review", as, undefined, e);
+  const list = (as = A, e?: Env) => ok<ApiReview>("GET /review", as, undefined, e);
   const ids = (r: ApiReview) => r.comments.map((c) => c.id);
 
   it("lists this account's unsure comments, oldest first, while a DM is possible", async () => {
@@ -148,13 +153,13 @@ describe("review", () => {
     const r = await list();
     expect(ids(r)).toEqual(["old", "new"]);
     expect(r).toMatchObject({ total: 2, comments: [{ hours_left: 107, can_send: true, confidence: 0.6, reel: { id: "reel-a" } }, {}] });
-    expect((await ok<ApiMe>("GET", "/me", A)).review).toBe(2);
+    expect((await ok<ApiMe>("GET /me", A)).review).toBe(2);
   });
 
   it("sends an approved comment through the normal DM path, without asking again", async () => {
     await addComment("c1", "reel-a", { user_id: "u1" });
     const send = vi.fn(async () => undefined);
-    const left = await ok<ApiReview>("POST", "/review/c1", A, { action: "dm" }, gemEnv({ COMMENTS_Q: { send } }));
+    const left = await ok<ApiReview>("POST /review/c1", A, { action: "dm" }, gemEnv({ COMMENTS_Q: { send } }));
     expect(left).toEqual({ comments: [], total: 0 });
     const [queued] = send.mock.calls[0] as unknown as [CommentMessage];
     expect(queued).toMatchObject({ comment_id: "c1", account_id: A });
@@ -167,30 +172,30 @@ describe("review", () => {
 
   it("keeps an approval when the queue is down, for the reconciler", async () => {
     await addComment("c1", "reel-a");
-    await ok("POST", "/review/c1", A, { action: "dm" }, gemEnv({ COMMENTS_Q: { send: async () => { throw new Error("down"); } } }));
+    await ok("POST /review/c1", A, { action: "dm" }, gemEnv({ COMMENTS_Q: { send: async () => { throw new Error("down"); } } }));
     expect(await commentRow("c1")).toMatchObject({ dm_status: "pending", label_source: "manual" });
   });
 
   it("skips a comment for good", async () => {
     await addComment("c1", "reel-a");
-    await ok("POST", "/review/c1", A, { action: "skip" });
+    await ok("POST /review/c1", A, { action: "skip" });
     expect(await commentRow("c1")).toMatchObject({ dm_status: "skipped", reply_status: "skipped" });
-    expect((await call("POST", "/review/c1", A, { action: "dm" })).status).toBe(409);
+    expect((await call("POST /review/c1", A, { action: "dm" })).status).toBe(409);
   });
 
   it("refuses another account's comment, and a wrong action", async () => {
     await addComment("theirs", "reel-b");
-    for (const action of ["dm", "skip"]) expect((await call("POST", "/review/theirs", A, { action })).status).toBe(404);
+    for (const action of ["dm", "skip"]) expect((await call("POST /review/theirs", A, { action })).status).toBe(404);
     expect((await commentRow("theirs"))!.dm_status).toBe("review");
     await addComment("c1", "reel-a");
-    expect((await call("POST", "/review/c1", A, { action: "maybe" })).status).toBe(400);
+    expect((await call("POST /review/c1", A, { action: "maybe" })).status).toBe(400);
   });
 
   it("doesn't lose a comment by approving it while the DM is off", async () => {
     await addComment("c1", "reel-a");
     const refused = async (e?: Env) => {
       expect((await list(A, e)).comments[0].can_send).toBe(false);
-      expect((await call("POST", "/review/c1", A, { action: "dm" }, e)).status).toBe(409);
+      expect((await call("POST /review/c1", A, { action: "dm" }, e)).status).toBe(409);
       expect((await commentRow("c1"))!.dm_status).toBe("review");
     };
     await refused(gemEnv({ DMS_ENABLED: "false" }));
@@ -210,7 +215,7 @@ describe("review", () => {
 });
 
 describe("try it", () => {
-  const attempt = (text: string, e?: Env) => ok<ApiTry>("POST", "/reels/reel-a/try", A, { comment: text }, e);
+  const attempt = (text: string, e?: Env) => ok<ApiTry>("POST /reels/reel-a/try", A, { comment: text }, e);
   const DM = "Here you go!\nhttps://example.com/c";
 
   it("shows the DM and the public reply, and sends and stores nothing", async () => {
@@ -246,15 +251,30 @@ describe("try it", () => {
 
   it("says when the AI can't be reached, instead of guessing", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response("{}", { status: 503 }));
-    expect((await call("POST", "/reels/reel-a/try", A, { comment: "link" })).status).toBe(502);
-    expect((await call("POST", "/reels/reel-a/try", A, { comment: "link" }, env)).status).toBe(503);
+    expect((await call("POST /reels/reel-a/try", A, { comment: "link" })).status).toBe(502);
+    expect((await call("POST /reels/reel-a/try", A, { comment: "link" }, env)).status).toBe(503);
   });
 
   it("has a daily limit, and asks for a comment", async () => {
     const spy = stubFetch(gemmaSays("Thanks!"));
-    expect((await call("POST", "/reels/reel-a/try", A, { comment: "  " })).status).toBe(400);
-    await env.TOKENS.put(`tries:${A}:${new Date().toISOString().slice(0, 10)}`, String(TRIES_PER_DAY));
-    expect((await call("POST", "/reels/reel-a/try", A, { comment: "link" })).status).toBe(429);
+    expect((await call("POST /reels/reel-a/try", A, { comment: "  " })).status).toBe(400);
+    await usedSoFar(TRIES_PER_DAY);
+    expect((await call("POST /reels/reel-a/try", A, { comment: "link" })).status).toBe(429);
     expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("doesn't let requests at the same time past the daily limit", async () => {
+    stubFetch(gemmaSays("Thanks!"));
+    await usedSoFar(TRIES_PER_DAY - 2);
+    const all = await Promise.all(Array.from({ length: 6 }, () => call("POST /reels/reel-a/try", A, { comment: "check my profile" })));
+    expect(all.map((r) => r.status).sort()).toEqual([200, 200, 429, 429, 429, 429]);
+    expect(await env.DB.prepare("SELECT used FROM daily_usage").first("used")).toBe(TRIES_PER_DAY);
+  });
+
+  it("forgets the counts of past days, not today's", async () => {
+    await usedSoFar(3);
+    await env.DB.prepare("INSERT INTO daily_usage (ig_user_id, what, day, used) VALUES (?, 'tries', '2020-01-01', 9)").bind(A).run();
+    await runCron(CRON_DAILY, env).catch(() => undefined); // the rest of the daily job isn't set up here
+    expect((await env.DB.prepare("SELECT used FROM daily_usage").all()).results).toEqual([{ used: 3 }]);
   });
 });

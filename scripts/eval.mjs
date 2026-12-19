@@ -25,7 +25,7 @@ import { decide } from "../src/decisions.ts";
 
 const file = process.argv[2] ?? new URL("../fixtures/eval-comments.json", import.meta.url);
 const data = JSON.parse(readFileSync(file, "utf8"));
-const reels = data.reels ?? [{ id: "-", reel_title: data.reel_title ?? null, keywords: data.keywords ?? [], comments: data.comments }];
+const reels = data.reels ?? [{ id: "-", reel_title: data.reel_title ?? null, keywords: data.keywords ?? [], offer: data.offer, intent: data.intent, comments: data.comments }];
 const apiKey = process.env.GEMINI_API_KEY;
 if (!apiKey) {
   console.error("GEMINI_API_KEY is not set. Put it in .dev.vars (GEMINI_API_KEY=...) or export it in your shell.");
