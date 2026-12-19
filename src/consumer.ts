@@ -11,6 +11,7 @@ import {
   setDmStatus,
   setLabel,
 } from "./db";
+import { withFooter } from "./dm-text";
 import { decide } from "./decisions";
 import { ensureReel } from "./discover";
 import { sendPrivateReply, type IgResult } from "./instagram";
@@ -369,7 +370,7 @@ async function finish(p: Prepared, env: Env) {
     // Send (or pretend to)
     if (isDryRun(env)) {
       await markSent(env.DB, c.comment_id, "dry_run", now);
-      log("info", "consumer.dry_run_dm", { comment_id: c.comment_id, text: reel.dm_template });
+      log("info", "consumer.dry_run_dm", { comment_id: c.comment_id, text: withFooter(reel.dm_template, acct.dmFooter) });
       await maybeQueueReply(env, c.comment_id, "dm_sent", reel.public_reply_rate, now);
       return msg.ack();
     }
@@ -380,7 +381,7 @@ async function finish(p: Prepared, env: Env) {
     }
 
     igCalled = true;
-    const res = await sendPrivateReply(acct.api, token, c.comment_id, reel.dm_template);
+    const res = await sendPrivateReply(acct.api, token, c.comment_id, withFooter(reel.dm_template, acct.dmFooter));
     await noteUsage(env, acct.id, res.usagePct);
     await handleIgResult(acct, res);
   }

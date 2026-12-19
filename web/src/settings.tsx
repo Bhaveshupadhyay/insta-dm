@@ -1,7 +1,8 @@
 import { useState } from "react";
 import type { ApiMe } from "../../src/api-types";
 import { api, useAction, useDraft } from "./api";
-import { date, Field, Outcome, SaveBar } from "./ui";
+import { DM_FOOTER } from "../../src/dm-text";
+import { date, Field, Outcome, SaveBar, Switch } from "./ui";
 import { blankExamplesRemoved, VoiceForm } from "./voice-form";
 
 export function SettingsPage({ me, refresh }: { me: ApiMe; refresh: () => Promise<void> }) {
@@ -46,13 +47,20 @@ function LimitCard({ me, refresh }: Props) {
     await refresh();
     form.saved(sent);
   });
+  const footer = useAction(async (on: boolean) => {
+    await api("PUT", "/settings", { dm_footer: on });
+    await refresh();
+  });
   return (
     <section className="card">
-      <h2>DM limit</h2>
+      <h2>DMs</h2>
       <Field label="Most DMs per hour" hint={`Up to ${s.dm_per_hour_max}. People over the limit get their DM later, oldest comment first.`}>
         {(p) => <input {...p} type="number" min={0} max={s.dm_per_hour_max} value={form.value.limit} onChange={(e) => form.edit({ limit: e.target.value })} />}
       </Field>
       <SaveBar action={save} dirty={form.dirty} onSave={save.run} />
+      <Switch label={`End each DM with “${DM_FOOTER}”`} checked={s.dm_footer} disabled={footer.busy} onChange={footer.run} />
+      <p className="hint">Instagram recommends telling people when a message is automatic, and in some places the law requires it.</p>
+      <Outcome action={footer} done="Saved" />
     </section>
   );
 }

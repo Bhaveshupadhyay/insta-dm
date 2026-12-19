@@ -16,6 +16,7 @@
 import { summarizeThread, type ThreadMessage, type ThreadPrompt } from "./generate";
 import { getComment, listReplies, parseIgTime, type IgComment, type IgResult } from "./instagram";
 import { log } from "./log";
+import { keepSince } from "./retention";
 import type { Env } from "./types";
 
 export const DEFAULT_THREAD_REPLIES = 3;
@@ -146,6 +147,8 @@ interface ThreadRow {
   summary_through: number;
   through_id: string | null;
   summarized_count: number;
+  /** When the oldest comment it retells was written; 0 when unknown. */
+  oldest_at: number;
 }
 
 const after = (m: ThreadMessage, ts: number, id: string | null) => m.ts > ts || (m.ts === ts && id !== null && m.id > id);
@@ -159,6 +162,9 @@ const after = (m: ThreadMessage, ts: number, id: string | null) => m.ts > ts || 
  * KEEP_RECENT stay word for word and the rest is folded into the saved
  * summary. If the summary can't be written, every message goes in: a long
  * prompt is better than a reply that missed part of the conversation.
+ *
+ * Instagram also gives us comments older than we may keep. A summary that retells
+ * one is used for this reply and not saved.
  */
 export async function threadContext(
   env: Env,
@@ -170,7 +176,7 @@ export async function threadContext(
   const before = args.messages.slice(0, -1); // the newest is the comment itself
   const current = args.messages[args.messages.length - 1];
 
-  const saved = await env.DB.prepare("SELECT summary, summary_through, through_id, summarized_count FROM threads WHERE root_comment_id = ?")
+  const saved = await env.DB.prepare("SELECT summary, summary_through, through_id, summarized_count, oldest_at FROM threads WHERE root_comment_id = ?")
     .bind(rootId)
     .first<ThreadRow>();
   // A summary saved while replying to a later comment covers messages this
@@ -194,18 +200,21 @@ export async function threadContext(
 
   const last = fold[fold.length - 1];
   const count = covered + fold.length;
+  const thread: ThreadPrompt = { root, summary: res.summary, summarizedCount: count, messages: keep };
+  const oldest = Math.min(root.ts, usable?.oldest_at ?? Infinity, ...fold.map((m) => m.ts));
+  if (oldest < keepSince(now)) return thread;
   // Only move the summary forward: a later comment may have saved a newer one meanwhile.
   await env.DB.prepare(
-    `INSERT INTO threads (root_comment_id, media_id, summary, summary_through, through_id, summarized_count, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO threads (root_comment_id, media_id, summary, summary_through, through_id, summarized_count, oldest_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(root_comment_id) DO UPDATE SET
        summary = excluded.summary, summary_through = excluded.summary_through, through_id = excluded.through_id,
-       summarized_count = excluded.summarized_count, updated_at = excluded.updated_at
+       summarized_count = excluded.summarized_count, oldest_at = excluded.oldest_at, updated_at = excluded.updated_at
      WHERE excluded.summary_through > threads.summary_through
         OR (excluded.summary_through = threads.summary_through AND excluded.through_id > threads.through_id)`,
   )
-    .bind(rootId, args.mediaId, res.summary, last.ts, last.id, count, now)
+    .bind(rootId, args.mediaId, res.summary, last.ts, last.id, count, oldest, now)
     .run();
   log("info", "thread.summarized", { root_comment_id: rootId, summarized: count, kept: keep.length });
-  return { root, summary: res.summary, summarizedCount: count, messages: keep };
+  return thread;
 }

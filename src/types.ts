@@ -91,6 +91,11 @@ export interface Env {
   TOKEN_ENC_KEY?: string;
   /** Postgres only: a DB that shows one account's rows and no others (row-level security, server/d1.ts). */
   tenantDb?: (igUserId: string) => D1Database;
+  /**
+   * Worker only: the address visitors use, e.g. https://insta.makable.tech. The proxy in front
+   * (deploy/insta-proxy) calls us on workers.dev, and the login is built from the visitor's.
+   */
+  PUBLIC_ORIGIN?: string;
   /** The built dashboard, dist/web (web/, served by src/app-shell.ts). */
   ASSETS?: { fetch(request: Request): Promise<Response> };
 }

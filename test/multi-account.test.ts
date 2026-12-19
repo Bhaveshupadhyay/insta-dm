@@ -178,8 +178,9 @@ describe("answering", () => {
         `own-token ${own}/co/replies`,
       ].sort(),
     );
+    const sent = (text: string) => `${text}\n\nSent automatically`;
     const dms = callsTo(spy, "/messages").map((c) => JSON.parse((c[1] as RequestInit).body as string));
-    expect(dms.map((d) => [d.recipient.comment_id, d.message.text])).toEqual([["ca", "DM of reel-a"], ["cb", "DM of reel-b"], ["co", "DM of own-reel"]]);
+    expect(dms.map((d) => [d.recipient.comment_id, d.message.text])).toEqual([["ca", sent("DM of reel-a")], ["cb", sent("DM of reel-b")], ["co", sent("DM of own-reel")]]);
     for (const id of ["ca", "cb", "co"]) expect(await commentRow(id)).toMatchObject({ dm_status: "sent", reply_status: "sent" });
   });
 

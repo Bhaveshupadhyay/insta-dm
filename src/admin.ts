@@ -14,6 +14,7 @@
  *   POST /admin/sweep                    run the hourly sweep now (new Reels + missed comments)
  */
 import { endKeptPause, isOwnAccount } from "./accounts";
+import { MAX_DM_CHARS } from "./dm-text";
 import { queueAnalysis } from "./analyze";
 import { EXPIRE_AFTER_MS } from "./consumer";
 import { buildSummary, sweep } from "./cron";
@@ -26,7 +27,6 @@ import { dmBudgetLeft, HOUR_MS } from "./ratelimit";
 import type { CommentMessage, CtaRow, Env, ReelRow, ReplyMessage } from "./types";
 import { safeEqual, resetReelCache } from "./webhook";
 
-export const MAX_DM_CHARS = 1000; // Instagram's message text limit
 const DLQ_BATCH_MAX = 100;
 
 export class HttpError extends Error {

@@ -38,7 +38,7 @@ import { resetReelCache, safeEqual } from "./webhook";
 
 /** What the login configuration asks for. The configuration enforces them; we only show them. */
 export const SCOPES = ["instagram_basic", "instagram_manage_comments", "instagram_manage_messages"] as const;
-export const WEBHOOK_FIELDS = "comments,messages";
+export const WEBHOOK_FIELDS = "comments";
 
 const SESSION_TTL_S = 30 * 24 * 3600;
 const STATE_TTL_S = 600;
@@ -55,6 +55,7 @@ const AUTHORIZE_URL = "https://www.facebook.com/dialog/oauth";
 const graph = (env: Env) => `https://graph.facebook.com/${env.FB_API_VERSION ?? "v27.0"}`;
 const DELETION_INFO_URL = "/data-deletion"; // src/legal.ts, same Worker
 const PRIVACY_URL = "/privacy";
+const TERMS_URL = "/terms";
 
 export interface AccountRow {
   ig_user_id: string;
@@ -75,6 +76,8 @@ export interface AccountRow {
   /** Set in the dashboard (src/dashboard.ts). */
   voice: string | null;
   dm_per_hour: number | null;
+  /** 1: DMs end with "Sent automatically". */
+  dm_footer: number;
   paused_at: number | null;
   /** token: Instagram refused its token; connecting again lifts it. */
   paused_by: "creator" | "operator" | "token" | null;
@@ -82,7 +85,7 @@ export interface AccountRow {
 }
 
 /** What a login knows about an account; the rest is set in the dashboard, and kept when connecting again. */
-type NewAccount = Omit<AccountRow, "voice" | "dm_per_hour" | "paused_at" | "paused_by" | "pause_reason">;
+type NewAccount = Omit<AccountRow, "voice" | "dm_per_hour" | "dm_footer" | "paused_at" | "paused_by" | "pause_reason">;
 
 export const loginConfigured = (env: Env) =>
   Boolean(env.LOGIN_APP_ID && env.LOGIN_APP_SECRET && env.LOGIN_CONFIG_ID && env.SESSION_SECRET && tokenKeySet(env));
@@ -292,7 +295,7 @@ async function fetchInstagramAccounts(env: Env, token: Token): Promise<Profile[]
   return rows.map((r) => ({ igUserId: String(r.id), username: r.username!, name: r.name ?? null, pictureUrl: r.profile_picture_url ?? null }));
 }
 
-/** 4. Comment and message webhooks for this account. Not fatal: shown on /account. */
+/** 4. Comment webhooks for this account, and no others: we never read its inbox. Not fatal: shown on /account. */
 async function subscribeWebhooks(env: Env, token: Token, profile: Profile): Promise<boolean> {
   const res = await callJson(
     `${graph(env)}/${enc(profile.igUserId)}/subscribed_apps?subscribed_fields=${WEBHOOK_FIELDS}&access_token=${enc(token.accessToken)}`,
@@ -556,6 +559,7 @@ async function connectPage(request: Request, env: Env, url: URL): Promise<Respon
       <p class="small">You need an Instagram professional account (Business or Creator). You can log in with Instagram or Facebook;
       Meta then asks which business portfolio and Instagram account to share (it can create a portfolio for you). You can disconnect at any time.</p>
       <a class="button" href="/auth/instagram">Continue with Instagram</a>
+      <p class="small">By continuing you agree to the <a href="${TERMS_URL}">Terms of Service</a> and the <a href="${PRIVACY_URL}">Privacy Policy</a>.</p>
       ${signedIn ? `<p class="small"><a href="/app">Already connected? Open your dashboard</a></p>` : ""}
     </div>`,
   );
@@ -677,7 +681,7 @@ function page(title: string, body: string, status = 200, cookies: string[] = [])
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex"><title>${esc(title)} · Makable DM</title><style>${STYLE}</style></head>
 <body><header>makable <span>DM</span></header><main>${body}</main>
-<footer><a href="${PRIVACY_URL}">Privacy policy</a><a href="${DELETION_INFO_URL}">Data deletion</a><a href="mailto:support@makable.tech">support@makable.tech</a></footer>
+<footer><a href="${PRIVACY_URL}">Privacy policy</a><a href="${TERMS_URL}">Terms</a><a href="${DELETION_INFO_URL}">Data deletion</a><a href="mailto:support@makable.tech">support@makable.tech</a></footer>
 </body></html>`;
   const headers = new Headers({
     "content-type": "text/html; charset=utf-8",

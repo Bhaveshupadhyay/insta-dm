@@ -260,7 +260,7 @@ Backups made before this still hold those tokens unencrypted (inside the encrypt
    ```
 3. Set `DRY_RUN=true` and `DMS_ENABLED=true` in `app.env`, then `docker compose up -d`. **A dry run also stops public replies.** Comments now show "DM (test only, not sent)" in Activity. People counted in a dry run don't get that Reel's DM later, so keep it short or use a test Reel.
 4. Set `DRY_RUN=false`, `docker compose up -d`, and comment on a test Reel from another account: the DM must arrive.
-5. Add the creators as Instagram testers in the Meta app (Standard Access works for them only), and send them `https://insta.makable.tech/connect`.
+5. Add the creators as testers in the Meta app (Standard Access works for them only), and send them `https://insta.makable.tech/connect`. Until App Review grants Advanced Access, Meta sends no comment webhooks for them: the hourly sweep answers, or "Check for new comments" on the Reel ([APP_REVIEW.md](APP_REVIEW.md)).
 
 **The check of 200** (phase 5 is done after a week with no wrong DM in it and no spam block). A random sample of what was really sent:
 
@@ -277,6 +277,28 @@ Put wrong ones in `fixtures/eval-offers.json` and run the eval before changing t
 Spam blocks come as a Slack/Telegram alert.
 
 To stop: "Stop all sending" on the Admin page, or `DMS_ENABLED=false` for DMs only.
+
+## A commenter asks for their data to be deleted
+
+The privacy policy gives us 30 days. Put in their username, without the @. From `deploy/`:
+
+```bash
+docker compose exec -T -u postgres postgres psql -d insta -v name='THEIR_USERNAME' -v id='' < erase-commenter.sql
+```
+
+It erases their comments, also those under an older username, and their dead letters. It also clears all thread summaries, because one can retell a comment that we never stored; they are made again when a reply needs them.
+
+If several people have used that username, it erases nothing and lists them with their IDs. Find out which one is asking, for example by what they wrote, and run it again with `id='THEIR_ID'`.
+
+If it found 0 comments, they changed their username since they commented. Ask for the old one, or for the Reel and roughly what they wrote, and find their ID:
+
+```bash
+docker compose exec -u postgres postgres psql -d insta -c "SELECT user_id, username, text FROM comments WHERE text ILIKE '%WORDS_THEY_WROTE%' AND user_id <> ''"
+```
+
+Then run the first command again with that ID in `id=''`.
+
+Their row in `dm_recipients` (an ID, no name) stays, so they don't get the same DM again; delete it too if they ask for that.
 
 ## Develop and test locally
 

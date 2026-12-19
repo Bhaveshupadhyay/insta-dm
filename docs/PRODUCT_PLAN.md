@@ -112,9 +112,9 @@ Video uploads (the `needs_input` fallback) are **streamed** straight to Gemini's
 ```
 Instagram ──webhook──▶ Cloudflare (DNS) ─▶ caddy ─▶ api (Hono)
                                                     ├─ POST /webhook: verify signature, route by entry.id → account, insert, enqueue
-                                                    ├─ /auth/instagram/*: Instagram Login (connect = sign in)
+                                                    ├─ /auth/instagram/*: Unified Login (connect = sign in)
                                                     ├─ /api/*: dashboard API (session cookie, scoped to one account)
-                                                    ├─ /meta/deauthorize, /meta/data-deletion: Meta callbacks
+                                                    ├─ /auth/instagram/deauthorize, …/data-deletion: Meta callbacks
                                                     └─ static dashboard (React)
 Postgres ◀──────────────────────────────────────────┘
    ▲  pg-boss jobs
@@ -207,18 +207,18 @@ Set up Postgres as in 1.5 from the first day (roles, pgBackRest, autovacuum sett
 - Global kill switch (you) + per-account pause (the creator, or automatic on token errors 190/permission).
 - Alerts: creator-facing ones (token expired, Reel needs your input, spam block) go to the dashboard and email. Operator alerts (DLQ, crashes, Gemini quota) stay on Slack/Telegram.
 
-### 4.3 Instagram Login (connect = sign in)
+### 4.3 Instagram API with Unified Login (connect = sign in)
 
-Use **Instagram API with Instagram Login** (Business Login for Instagram), host `graph.instagram.com`. It needs no Facebook Page, which most creators don't have. Today's app uses Facebook Login tokens on `graph.facebook.com`; switch to the Instagram Login product in the same Meta app.
+Meta no longer offers "API setup with Instagram login" to new apps (seen on the Makable DM app, 2026-12-17); new integrations use the **Instagram API with Unified Login**, built on Facebook Login for Business. It needs no Facebook Page. The creator logs in with Instagram or Facebook and picks a **business portfolio** (Meta can create one in the flow) and the Instagram account to share. Done in [src/onboarding.ts](../src/onboarding.ts).
 
-1. "Continue with Instagram" → `https://www.instagram.com/oauth/authorize?client_id=…&redirect_uri=…&response_type=code&scope=instagram_business_basic,instagram_business_manage_comments,instagram_business_manage_messages&state=<csrf>`
-2. Callback: exchange `code` → short-lived token → long-lived token (60 days). Verify `state`.
-3. `GET /me?fields=user_id,username,account_type,profile_picture_url` → upsert `accounts`, create a session (httpOnly, Secure, SameSite=Lax cookie).
-4. `POST /{ig_user_id}/subscribed_apps?subscribed_fields=comments` so webhooks for this account reach us. Add `messages` only if a later feature needs DM replies (section 7).
+1. "Continue with Instagram" → `https://www.facebook.com/dialog/oauth?client_id=<Meta app ID>&config_id=<configuration>&redirect_uri=…&response_type=code&override_default_response_type=true&prompt=login&state=<csrf>`. The configuration (**Makable DM creator connect**, `1146801281448686`) fixes the permissions: `instagram_basic`, `instagram_manage_comments`, `instagram_manage_messages`, and one Instagram account, required.
+2. Callback: verify `state`, exchange `code` at `graph.facebook.com/oauth/access_token` with the **Meta** app ID and secret. The result is a Business Integration System User Access Token: it belongs to the creator's portfolio, covers every account they shared, and never expires (configuration setting).
+3. `GET /me?fields=client_business_id` (stored: needed to manage or refresh the token) and `GET /me/assigned_instagram_accounts?fields=id,username,name,profile_picture_url` → one `accounts` row per shared account; create a session (httpOnly, Secure, SameSite=Lax cookie).
+4. `POST graph.facebook.com/{ig_user_id}/subscribed_apps?subscribed_fields=comments` so webhooks for this account reach us. Not `messages`: we tell creators we never read their inbox.
 5. Import the last 6.5 days of Reels and queue their analysis.
-6. Only professional accounts (Business or Creator) can connect. A personal account gets a page explaining how to switch, free, in the Instagram app.
+6. Only professional accounts (Business or Creator) can be shared. A personal account gets a page explaining how to switch, free, in the Instagram app.
 
-Token refresh: daily job refreshes tokens with under 15 days left (`GET graph.instagram.com/refresh_access_token`). An auth or permission failure (error 190, or a missing permission) marks the account `token_invalid`, pauses it, and asks the creator to reconnect. Other failures (network, Meta 5xx, rate limits) send an alert and retry the next day, as `src/cron.ts` does today.
+All API calls go to `graph.facebook.com` with the Instagram account ID in the path (`/me` is the system user, not the account). No refresh job: a token stops working only if the creator removes the app from their portfolio or moves the account; error 190 then marks the account `token_invalid`, pauses it, and asks the creator to reconnect.
 
 ### 4.4 Limits per account (fairness)
 
@@ -315,13 +315,13 @@ Jobs: `discover` (every 15 min per account, plus right after connect) → `analy
 
 | Permission | Used for | Shown in the screencast as |
 |---|---|---|
-| `instagram_business_basic` | profile, list of Reels, media URL for analysis | login, then the Reels grid |
-| `instagram_business_manage_comments` | read comments, webhooks, post public replies | Activity tab; a comment arriving and getting a reply |
-| `instagram_business_manage_messages` | Private Reply DM to a commenter | comment on a test Reel → DM arrives in the commenter's inbox |
+| `instagram_basic` | profile, list of Reels, media URL for analysis | login, then the Reels grid |
+| `instagram_manage_comments` | read comments, webhooks, post public replies | Activity tab; a comment arriving and getting a reply |
+| `instagram_manage_messages` | Private Reply DM to a commenter | comment on a test Reel → DM arrives in the commenter's inbox |
 
-Webhook field: `comments`. Not needed for the pilot: content publishing, insights, `messages`, Facebook Login (likes stay off; they need a Facebook Page).
+Webhook field: `comments`. Not needed for the pilot: `messages`, content publishing, insights, ads permissions (Meta's default Unified Login configuration asks for them; ours doesn't), likes (they need a Facebook Page).
 
-**Standard Access** only works for accounts with a role on the app (Instagram testers). **Advanced Access** (any creator) needs Business Verification + App Review, and the app in Live mode. So: run the closed alpha (sections 8, phase 5) with tester accounts while review is pending.
+**Standard Access** only works for accounts with a role on the app (Instagram testers). **Advanced Access** (any creator) needs Business Verification + App Review, and the app in Live mode. **Comment webhooks also need Advanced Access and Live mode**, so until approval only the hourly sweep and the dashboard's "Check for new comments" find comments. So: run the closed alpha (sections 8, phase 5) with tester accounts while review is pending.
 
 ### 6.2 What would fail review or break the Terms today, and the fix
 
@@ -334,21 +334,22 @@ Webhook field: `comments`. Not needed for the pilot: content publishing, insight
 ### 6.3 Required before submitting
 
 - [ ] **Business Verification** in Meta Business Manager (you have the documents). Do this first: it can take days to weeks.
-- [ ] App configured for **Instagram Login**, redirect URIs, app icon, category, contact email.
-- [ ] **Privacy Policy** URL: what data (profile, media, comments, commenter username and text), why, Google Gemini as processor, retention, deletion, contact.
-- [ ] **Terms of Service** URL.
-- [ ] **Deauthorize callback** (`/meta/deauthorize`, signed_request): mark the account disconnected, stop all jobs.
-- [ ] **Data deletion callback** (`/meta/data-deletion`): delete the account's data, return `{url, confirmation_code}` with a status page.
-- [ ] **Retention**: comment text and usernames purged after 90 days (nightly, in batches; see 1.5), counts kept. Analysis kept while connected. Everything deleted within 30 days of disconnect (sooner is better).
+- [x] App owned by the Makable business portfolio; Unified Login configuration with the three permissions; redirect URL `https://insta.makable.tech/auth/instagram/callback`; app icon, category, contact email.
+- [ ] Deploy phases 2–6, then set the deauthorize and data deletion callback URLs under Facebook Login for Business → Settings.
+- [x] **Privacy Policy** URL (`https://insta.makable.tech/privacy`): what data (profile, media, comments, commenter username and text), why, Google Gemini as processor, retention, deletion, contact.
+- [x] **Terms of Service** URL (`https://insta.makable.tech/terms`).
+- [x] **Deauthorize callback** (`/auth/instagram/deauthorize`, signed_request): mark the account disconnected, stop all jobs.
+- [x] **Data deletion callback** (`/auth/instagram/data-deletion`): delete the account's data, return `{url, confirmation_code}` with a status page.
+- [x] **Retention** ([src/retention.ts](../src/retention.ts)): comment text and usernames purged after 90 days (nightly, in batches; see 1.5), counts kept. Analysis kept while connected. Everything deleted within 30 days of disconnect (sooner is better).
 - [ ] **Screencast per permission**, in English, showing login, where the permission is used, and the result in Instagram. A dashboard makes this easy: each permission is visible in-app.
 - [ ] **Test account for reviewers** (a tester IG account + instructions), and a Reel with a CTA they can comment on.
-- [ ] Clear use-case text: "Creators connect their professional account. When someone comments on a Reel asking for what the creator offers, we send one Private Reply with the creator's own message and post a short public reply."
+- [x] Clear use-case text (per permission in [APP_REVIEW.md](APP_REVIEW.md)): "Creators connect their professional account. When someone comments on a Reel asking for what the creator offers, we send one Private Reply with the creator's own message and post a short public reply."
 
 ### 6.4 Product rules that keep us inside policy
 
 - One Private Reply per comment, within 7 days, with text the creator wrote. No follow-up messages unless the person writes back (and then only inside the 24-hour window; not in the pilot).
 - No follow-gating ("follow me to get the link") in the pilot: it's a policy grey area on Instagram and an easy reviewer objection.
-- Optional "Sent automatically" footer on DMs, on by default.
+- Optional "Sent automatically" footer on DMs, on by default (built: Settings → DMs).
 - No buying, selling or sharing data; no training models on it; data is used only to run that creator's automations.
 - Expect Meta's annual **Data Use Checkup**, and possibly a Data Protection Assessment for messaging. Keep the audit log and retention job so the answers are easy.
 
@@ -366,13 +367,13 @@ Rough effort for one developer. Meta's review time is outside our control, so st
 
 | # | Phase | Done when | Effort |
 |---|---|---|---|
-| 0 | **Meta setup (start today, runs in parallel)**: Business Verification, Instagram Login product, privacy/terms pages, tester accounts | business verified; a tester can complete OAuth on a staging URL | days of work, weeks of waiting |
+| 0 | **Meta setup (start today, runs in parallel)**: Business Verification, Unified Login configuration, privacy/terms pages, tester accounts | business verified; a tester can complete OAuth on a staging URL | days of work, weeks of waiting |
 | 1 | **Port to the VPS, single tenant** (built; shadow run next, see [VPS_RUNBOOK.md](VPS_RUNBOOK.md)): Docker Compose with memory limits, Postgres 18 with roles and autovacuum settings (1.5), pg-boss, adapters (4.1), tests green, proxied DNS + Caddy, pgBackRest to R2 | your account runs on the VPS in `DRY_RUN` and matches the Worker's decisions for 3 days; one restore drill passed; then switch the webhook over | 1–1.5 weeks |
-| 2 | **Multi-tenancy + Instagram Login** (4.2–4.4; built, not yet tried with real tester accounts. The server's own account still runs from env and KV, and replies still go out one at a time for all accounts together): accounts, encrypted tokens, sessions, row-level security, webhook routing, per-account budgets, deauth + deletion callbacks | 3 tester accounts connect, each gets only its own comments, the cross-account test passes, a deauthorize removes one cleanly | 1.5 weeks |
+| 2 | **Multi-tenancy + Unified Login** (4.2–4.4; built, not yet tried with real tester accounts. The server's own account still runs from env and KV, and replies still go out one at a time for all accounts together): accounts, encrypted tokens, sessions, row-level security, webhook routing, per-account budgets, deauth + deletion callbacks | 3 tester accounts connect, each gets only its own comments, the cross-account test passes, a deauthorize removes one cleanly | 1.5 weeks |
 | 3 | **Reel analysis v2** (5.1–5.2; built, single-tenant: `reels` and `ctas` get `account_id` with the rest of phase 2; CTA eval so far 12/12 on captions, real videos still to label): structured output, CTA detection, states, upload/paste fallback, downloader and Supadata kept but switched off | 30 real Reels analysed; CTA found correctly on ≥ 90% of those that have one | 1 week |
 | 4 | **Dashboard** (5.3; built: screens 1–4, 6 and 7. Review, "Try it" and strict keywords came with phase 5) | a new tester goes from login to a working CTA without help | 2 weeks |
 | 5 | **DMs on + closed alpha** (code built; DMs are still off on the server, and the alpha hasn't started: see "Closed alpha" in [VPS_RUNBOOK.md](VPS_RUNBOOK.md)): intent CTA question (4.5), review queue, "Try it", 10–20 friendly creators as Instagram testers | a week of real traffic with no wrong DMs in a manual check of 200; no spam blocks | 1 week + 1 week running |
-| 6 | **App Review**: screencasts, test account, submission; fix and resubmit if asked | Advanced Access granted for the three permissions | 1–4 weeks waiting |
+| 6 | **App Review** (code ready; testing, recording and submitting are in [APP_REVIEW.md](APP_REVIEW.md)): screencasts, test account, submission; fix and resubmit if asked | Advanced Access granted for the three permissions | 1–4 weeks waiting |
 | 7 | **Pilot in waves**: 50 → 200 → 1,000, a week each, watching queue depth, Gemini spend, Meta error rates, spam blocks | 1,000 accounts connected, p95 comment-to-DM under 2 min outside rate limits | 3–4 weeks |
 
 Rough total: ~8 weeks of building, with App Review overlapping phase 5–6.

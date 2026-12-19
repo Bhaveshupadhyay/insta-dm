@@ -34,6 +34,8 @@ export interface ApiMe {
     voice_default: Voice;
     dm_per_hour: number;
     dm_per_hour_max: number;
+    /** DMs end with "Sent automatically". */
+    dm_footer: boolean;
     paused_by: "creator" | "operator" | "token" | null;
   };
 }
@@ -89,12 +91,24 @@ export interface ApiComment {
   dm_status: DmStatus;
   reply_status: ReplyStatus;
   reply_text: string | null;
+  /** Older than 90 days: its text and author are deleted. */
+  erased: boolean;
 }
 
 export interface ApiActivity {
   comments: ApiComment[];
   /** Pass as ?before= for the next page; null on the last one. */
   next: string | null;
+}
+
+/** "Check for new comments". */
+export interface ApiCheck {
+  /** Being answered now. */
+  found: number;
+  /** Instagram didn't say who wrote these, so they can't be answered. */
+  no_author: number;
+  /** Instagram stopped answering before the last page. */
+  partial: boolean;
 }
 
 export interface ApiReviewItem {

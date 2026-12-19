@@ -280,7 +280,7 @@ A React app in [web/](web/), served under `/app` by [src/app-shell.ts](src/app-s
 | Reels | thumbnail, processing state, automation on/off, comments / DMs / replies |
 | A Reel | the call to action we found and the DM it sends (with a preview), "Try it", what the AI understood, the script, public replies, activity |
 | Review | comments we weren't sure about, with the time left to DM: Send DM or Skip |
-| Settings | voice, hourly DM limit (it can only lower `DM_PER_HOUR`), pause, disconnect and delete |
+| Settings | voice, hourly DM limit (it can only lower `DM_PER_HOUR`), the "Sent automatically" line under DMs, pause, disconnect and delete |
 | Admin | only for the account in `IG_USER_ID`: accounts, counts, pause an account, stop all sending, replay dead letters |
 
 - **Whose data:** `reels.ig_user_id` is the owner; `NULL` is the server's own account. Every `/api/reels/:id` route starts from `ownedReel()`, and `test/dashboard.test.ts` runs every route against another account's data. A new route in `ROUTES` is covered by that test automatically.
@@ -290,16 +290,20 @@ A React app in [web/](web/), served under `/app` by [src/app-shell.ts](src/app-s
 - **Review** holds comments at 0.50–0.80, and those the AI couldn't judge, until the 6.5-day DM window closes; then they become `expired`. An approved one goes through the normal DM path.
 - **Pausing in the dashboard** holds DMs as `pending` rows (the reconciler requeues them after resume) and skips public replies. The kill switch (KV `paused`) is separate. If the server's own account is disconnected while paused, it stays paused until it is connected again and resumed, or until `POST /admin/resume`.
 - A creator can start at most 30 analyses a day.
+- **Check for new comments** (a Reel's Activity) runs the hourly sweep for that Reel now. Meta sends comment webhooks only to apps with Advanced Access, so before App Review this is how comments are found within seconds.
+- **After 90 days** the daily cron erases comment text, usernames and commenter IDs ([src/retention.ts](src/retention.ts)), as the privacy policy says. Counts stay.
+
+App Review: [docs/APP_REVIEW.md](docs/APP_REVIEW.md), and `node scripts/review-check.mjs` for the deployed site.
 
 ```bash
 npm run build:web     # into dist/web; wrangler dev/deploy and the Docker image do this themselves
 ```
 
-**Migrate before you deploy:** the code needs `accounts.pause_reason` (migration 0010). On the Worker, run `npm run db:migrate:remote` before `npm run deploy`; on the VPS `docker compose up` already migrates first, but a database made before phase 2 needs one step by hand (see "Upgrading to several accounts" in [docs/VPS_RUNBOOK.md](docs/VPS_RUNBOOK.md)).
+**Migrate before you deploy:** the code needs `accounts.dm_footer` (migration 0012). On the Worker, run `npm run db:migrate:remote` before `npm run deploy`; on the VPS `docker compose up` already migrates first, but a database made before phase 2 needs one step by hand (see "Upgrading to several accounts" in [docs/VPS_RUNBOOK.md](docs/VPS_RUNBOOK.md)).
 
 ## Legal pages and domain
 
-`/privacy`, `/terms` and `/data-deletion` ([src/legal.ts](src/legal.ts)) are the URLs for the Meta app's Basic settings and App Review. The Worker is reached at `https://insta.makable.tech`: the `makable.tech` zone is in a different Cloudflare account, so a small Worker there, `makable-insta-proxy` ([deploy/insta-proxy/worker.js](deploy/insta-proxy/worker.js), deployed from the dashboard), owns that domain and forwards every request here unchanged. Keep `workers_dev` on (the default while `wrangler.jsonc` has no `routes`): the proxy and the Instagram webhook use the workers.dev URL.
+`/privacy`, `/terms` and `/data-deletion` ([src/legal.ts](src/legal.ts)) are the URLs for the Meta app's Basic settings and App Review. The Worker is reached at `https://insta.makable.tech`: the `makable.tech` zone is in a different Cloudflare account, so a small Worker there, `makable-insta-proxy` ([deploy/insta-proxy/worker.js](deploy/insta-proxy/worker.js), deployed from the dashboard), owns that domain and forwards every request here. The Worker then sees its workers.dev address, so `PUBLIC_ORIGIN` in `wrangler.jsonc` says which one visitors use; the login URL sent to Meta is built from it. Keep `workers_dev` on (the default while `wrangler.jsonc` has no `routes`): the proxy and the Instagram webhook use the workers.dev URL.
 
 ## Develop
 

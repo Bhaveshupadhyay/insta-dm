@@ -19,7 +19,7 @@ export default {
       if (env.SHADOW_WEBHOOK_URL && request.method === "POST" && new URL(request.url).pathname === "/webhook") {
         ctx.waitUntil(forwardToShadow(request.clone(), env.SHADOW_WEBHOOK_URL));
       }
-      return await route(request, env);
+      return await route(asVisited(request, env), env);
     } catch (err) {
       ctx.waitUntil(crashed(env, "fetch", err, { path: new URL(request.url).pathname }));
       return new Response("internal error", { status: 500 });
@@ -81,6 +81,21 @@ function crashed(env: Env, where: string, err: unknown, fields: Record<string, u
     },
     { cooldownS: 15 * 60, throttleKey: `worker.crashed:${where}` },
   );
+}
+
+/**
+ * The URL the visitor used. The proxy in front of insta.makable.tech calls us on
+ * workers.dev; Meta only accepts the login URL registered with it, and the same-origin
+ * check compares with the address in the browser.
+ */
+function asVisited(request: Request, env: Env): Request {
+  const url = new URL(request.url);
+  if (!env.PUBLIC_ORIGIN || !url.hostname.endsWith(".workers.dev")) return request;
+  // Set one by one: as a relative URL, a path like //evil.test would name another host.
+  const visited = new URL(env.PUBLIC_ORIGIN);
+  visited.pathname = url.pathname;
+  visited.search = url.search;
+  return new Request(visited, request);
 }
 
 async function route(request: Request, env: Env): Promise<Response> {
