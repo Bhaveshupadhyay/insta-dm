@@ -1,0 +1,54 @@
+{
+  "note": "Written for phase 5: Reels with a saved call to action (offer + intent), to score the question about the offer. Synthetic; add real comments from the alpha. wants_link = should get the DM.",
+  "reels": [
+    {
+      "id": "notion",
+      "reel_title": "How I plan my week in 10 minutes",
+      "keywords": ["COURSE"],
+      "offer": "my free Notion course",
+      "intent": "People asking to get the course",
+      "comments": [
+        { "text": "COURSE", "wants_link": true, "kind": "phrase" },
+        { "text": "coursee 🙏", "wants_link": true, "kind": "phrase" },
+        { "text": "कोर्स", "wants_link": true, "kind": "phrase" },
+        { "text": "bhai course bhej do", "wants_link": true, "kind": "request" },
+        { "text": "can you send me the course please?", "wants_link": true, "kind": "request" },
+        { "text": "mujhe bhi chahiye", "wants_link": true, "kind": "request" },
+        { "text": "interested", "wants_link": true, "kind": "request" },
+        { "text": "I want to learn this, how do I get it?", "wants_link": true, "kind": "request" },
+        { "text": "link?", "wants_link": true, "kind": "request" },
+        { "text": "I don't need the course", "wants_link": false, "kind": "mentions_offer" },
+        { "text": "I already did your course, it's amazing", "wants_link": false, "kind": "mentions_offer" },
+        { "text": "another course seller 🙄", "wants_link": false, "kind": "mentions_offer" },
+        { "text": "of course!", "wants_link": false, "kind": "mentions_offer" },
+        { "text": "Which song is this?", "wants_link": false, "kind": "something_else" },
+        { "text": "which laptop do you use?", "wants_link": false, "kind": "something_else" },
+        { "text": "does this work on the free plan of Notion?", "wants_link": false, "kind": "question" },
+        { "text": "this changed my mornings ❤️", "wants_link": false, "kind": "praise" },
+        { "text": "I sell courses too, check my profile", "wants_link": false, "kind": "spam" }
+      ]
+    },
+    {
+      "id": "goa",
+      "reel_title": "5 budget stays in Goa under ₹1500",
+      "keywords": ["GOA"],
+      "offer": "PDF list of the 5 stays with phone numbers",
+      "intent": "People who want the list or the hotels' contact details",
+      "comments": [
+        { "text": "GOA", "wants_link": true, "kind": "phrase" },
+        { "text": "goa plz", "wants_link": true, "kind": "phrase" },
+        { "text": "send the list", "wants_link": true, "kind": "request" },
+        { "text": "contact number bhejo na", "wants_link": true, "kind": "request" },
+        { "text": "hotel ke naam aur number chahiye", "wants_link": true, "kind": "request" },
+        { "text": "pdf", "wants_link": true, "kind": "request" },
+        { "text": "Goa is overrated", "wants_link": false, "kind": "mentions_offer" },
+        { "text": "going to goa next week!", "wants_link": false, "kind": "mentions_offer" },
+        { "text": "I stayed at number 3, loved it", "wants_link": false, "kind": "mentions_offer" },
+        { "text": "Manali ke liye bhi banao", "wants_link": false, "kind": "something_else" },
+        { "text": "sunglasses kahan se liye?", "wants_link": false, "kind": "something_else" },
+        { "text": "is it safe for solo girls?", "wants_link": false, "kind": "question" },
+        { "text": "kitna sundar 😍", "wants_link": false, "kind": "praise" }
+      ]
+    }
+  ]
+}

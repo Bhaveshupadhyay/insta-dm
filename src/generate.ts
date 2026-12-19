@@ -130,6 +130,35 @@ const DM_CLAIM_RE = new RegExp(
   "i",
 );
 
+/** "bata dunga", "bhejenge", "batate hain", "kar raha hoon": the speaker will do it. */
+const I_WILL = String.raw`\w*(?:[ou]nga|[ou]ngi|enge|ange)\b|\w+t[aei]\s+(?:hoon|hu|hun|hoo|hai|hain|h)\b|rah[aie]\s+(?:hoon|hu|hun|hoo|hain)\b`;
+/** Up to a few words with no pause and nothing asked of them: "DM mein pucho, bata dunga" is an invitation. */
+const NO_INVITE = String.raw`(?:(?!\b(?:pu+ch|pooch|aao|aa\s*ja|karo|kro|karna|karke|kijiye|kariye|bhejo|likho|bolo)|पूछ|करो|कीजिए|करें|भेजो|लिखो)[^.!?,।]){0,25}?`;
+/** "send it", "send you the link"; not "send you a hug" or "sending the love back". */
+const SENT_THING = String.raw`(?:(?:you|u|ya)\s+)?(?:(?:it|them|this|that)\b|(?:(?:a|an|the)\s+(?:\w+\s+)?)?(?:dms?|messages?|links?|details?|info|list|pdf|guide|course|file|video|template|code|recipe)\b)`;
+const HINDI_DM = String.raw`(?:\bdms?|\binbox|डी\s?एम|इनबॉक्स|मैसेज)`;
+/** Not after asking them to write first in the same sentence: "DM mein pucho, bhej dunga". "Don't DM me" and "DM karo mat" ask for nothing. */
+const ASKED_NOT_TO = String.raw`(?<!\b(?:(?:don['’]?t|do\s+not|never|no\s+need\s+to)\s+(?:\w+\s+){0,3}|mat\s+))`;
+const NOT_INVITED = String.raw`(?<!${ASKED_NOT_TO}(?:\bdm\s+me\s*,|(?:${HINDI_DM}|\b(?:messages?|msg))\s*(?:(?:me|mein|mai|mei|main|pe|par)\b|में|पर|पे)?\s*(?:\b(?:pu+ch|pooch|aao|aa\s*ja|karo|kro|ka?r\s*(?:do|dena|dijiye|lo)\b|kijiye|kariye|bhejo|likho|bolo)|पूछ|करो|कर\s*दो|करें|कीजिए|भेजो|लिखो)(?!\w*\s*(?:mat\b|मत)))[^.!?।]{0,40})`;
+/**
+ * Promises a DM: "I'll DM you", "DM mein batate hain", "bhej dunga". Nobody sends one
+ * by hand after a public reply, so it is as false as DM_CLAIM_RE. Inviting them to
+ * write first ("DM me, I'll tell you") is fine.
+ */
+const DM_PROMISE_RE = new RegExp(
+  [
+    String.raw`(?:['’]ll|\bwill|\blet me|\bgonna|\bgoing to)\s+(?:\w+\s+)?(?:(?:dm|message|msg|inbox)\s+(?:you|u|ya|it|them)\b|send\s+${SENT_THING})`,
+    String.raw`(?:['’]ll|\bwill|\blet me|\bgonna|\bgoing to)\s[^.!?,]{0,30}\b(?:in|on|via|over|through|by)\s+(?:a\s+|the\s+|your\s+|ur\s+)?(?:dms?|inbox|messages?)\b`,
+    String.raw`\b(?:dming|messaging)\s+(?:you|u|ya)\b|\bsending\s+${SENT_THING}`,
+    String.raw`(?:${HINDI_DM}|\b(?:messages?|msg))\s*(?:me|mein|mai|mei|main|pe|par)\s${NO_INVITE}(?:${I_WILL})`,
+    String.raw`\b(?:dm|inbox|msg|message)\s+(?:kar|kr|bhej|send)\s*(?:${I_WILL})`,
+    String.raw`${NOT_INVITED}(?:\b(?:bhej|send\s+kar|send\s+kr)\s*(?:${I_WILL})|\bbhej(?:unga|ungi|oonga|oongi|enge)\b|\bbhejt[aei]\s+(?:hoon|hu|hun|hoo|hai|hain|h)\b)`,
+    String.raw`${HINDI_DM}\s*(?:में|पर|पे)?\s${NO_INVITE}(?:ूँग[ाी]|ूंग[ाी]|ेंगे|ाएंगे|(?:त|रह)[ाीे]\s+(?:हूँ|हूं|हैं))`,
+    String.raw`${NOT_INVITED}भेज\s*(?:दूँग[ाी]|दूंग[ाी]|देंगे|ूँग[ाी]|ूंग[ाी]|ेंगे|(?:त|रह)[ाीे]\s+(?:हूँ|हूं|हैं))`,
+  ].join("|"),
+  "i",
+);
+
 /**
  * Gemma talking like a chatbot instead of the creator: "Please provide the
  * comment you want me to reply to!", "I'm sorry, I didn't quite get that".
@@ -141,7 +170,7 @@ export type ValidationResult = { ok: true } | { ok: false; reason: string };
 
 /**
  * Every check must pass (plan §7). `recent` = the last 20 replies sent.
- * With `kind`, a reply to a comment that got no DM may not claim one was sent.
+ * With `kind`, a reply to a comment that got no DM may not claim or promise one.
  */
 export function validateReply(text: string, recent: string[], kind?: ReplyKind, voice?: Voice | null): ValidationResult {
   const t = text.trim();
@@ -155,6 +184,7 @@ export function validateReply(text: string, recent: string[], kind?: ReplyKind, 
   // An injected "reply wants_link" echoed back: internal labels never go public.
   if (/\b[a-z]+_[a-z_]+\b/i.test(t) || /^(spam|review|other|question)[.!]?$/i.test(t)) return { ok: false, reason: "label_leak" };
   if (kind && kind !== "dm_sent" && DM_CLAIM_RE.test(t)) return { ok: false, reason: "claims_dm" };
+  if (kind && kind !== "dm_sent" && DM_PROMISE_RE.test(t)) return { ok: false, reason: "promises_dm" };
   const lower = t.toLowerCase();
   const blocked = BLOCKED_WORDS.find((w) => new RegExp(`(^|[^a-z])${escapeRe(w)}([^a-z]|$)`, "i").test(lower));
   if (blocked) return { ok: false, reason: `blocked_word:${blocked}` };
@@ -173,12 +203,15 @@ function escapeRe(s: string) {
 
 // ---------- Gemma ----------
 
+const NO_DM =
+  'You have not sent them anything and you won\'t: never say you sent something, never tell them to check their DMs, and never promise a DM ("I\'ll DM you", "DM mein batate hain", "bhej dunga").';
+
 const KIND_GOAL: Record<ReplyKind, string> = {
   dm_sent: "You just sent this person the link in a DM. Tell them to check their DMs (or message requests), in a fresh way.",
   question:
-    "Answer the question only from the FACTS and the SCRIPT below, or the rules above. If none of them covers it, invite them to DM you instead. Never guess. You have not sent them anything: never say you sent something or tell them to check their DMs.",
+    `Answer the question only from the FACTS and the SCRIPT below, or the rules above. If none of them covers it, invite them to DM you first, in your own words. Never guess. ${NO_DM}`,
   other:
-    "Thank them briefly, or react naturally to what they said (the SCRIPT below says what the Reel is about). You have not sent them anything: never say you sent something or tell them to check their DMs.",
+    `Thank them briefly, or react naturally to what they said (the SCRIPT below says what the Reel is about). ${NO_DM}`,
 };
 
 /** REPLY_BACKUP_MODELS: comma-separated model ids, tried in order. */

@@ -78,7 +78,7 @@ async function consume(msg: CommentMessage, e: Env = gemEnv()) {
 }
 
 beforeEach(async () => {
-  for (const t of ["comments", "reels", "ctas", "accounts", "audit_log", "dm_recipients"]) await env.DB.prepare(`DELETE FROM ${t}`).run();
+  for (const t of ["comments", "reels", "ctas", "accounts", "audit_log", "dm_recipients", "daily_usage"]) await env.DB.prepare(`DELETE FROM ${t}`).run();
   await env.TOKENS.delete(PAUSED_KEY);
   resetReelCache();
   await addAccount(A);
@@ -239,24 +239,27 @@ describe("a Reel", () => {
     expect(d.reel.status).toBe("queued");
   });
 
+  const analysedSoFar = (used: number) =>
+    env.DB.prepare("INSERT INTO daily_usage (ig_user_id, what, day, used) VALUES (?, 'analyses', ?, ?) ON CONFLICT(ig_user_id, what, day) DO UPDATE SET used = excluded.used")
+      .bind(A, new Date().toISOString().slice(0, 10), used)
+      .run();
+
   it("counts a pasted script's analysis toward the daily limit, and other script edits not", async () => {
-    const key = `analyses:${A}:${new Date().toISOString().slice(0, 10)}`;
-    await env.TOKENS.put(key, String(ANALYSES_PER_DAY));
+    await analysedSoFar(ANALYSES_PER_DAY);
     await ok("PATCH", "/api/reels/reel-a", { as: A, body: { script: "An edit" } }, gemEnv());
     await env.DB.prepare("UPDATE reels SET analysis_status = 'failed' WHERE media_id = 'reel-a'").run();
     expect((await call("PATCH", "/api/reels/reel-a", { as: A, body: { script: "What I say" } }, gemEnv())).status).toBe(429);
     expect(await reel("reel-a")).toMatchObject({ script: "An edit", analysis_status: "failed" });
-    await env.TOKENS.put(key, "1");
+    await analysedSoFar(1);
     await ok("PATCH", "/api/reels/reel-a", { as: A, body: { script: "What I say" } }, gemEnv());
-    expect(await env.TOKENS.get(key)).toBe("2");
-    await env.TOKENS.delete(key);
+    expect(await env.DB.prepare("SELECT used FROM daily_usage").first("used")).toBe(2);
   });
 
   it("analyses on request, once at a time and up to a daily limit", async () => {
     expect((await call("POST", "/api/reels/reel-a/analyze", { as: A }, gemEnv())).status).toBe(202);
     expect((await call("POST", "/api/reels/reel-a/analyze", { as: A }, gemEnv())).status).toBe(409);
     await env.DB.prepare("UPDATE reels SET analysis_status = 'failed' WHERE media_id = 'reel-a'").run();
-    await env.TOKENS.put(`analyses:${A}:${new Date().toISOString().slice(0, 10)}`, String(ANALYSES_PER_DAY));
+    await analysedSoFar(ANALYSES_PER_DAY);
     expect((await call("POST", "/api/reels/reel-a/analyze", { as: A }, gemEnv())).status).toBe(429);
   });
 

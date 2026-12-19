@@ -52,6 +52,7 @@ export async function runCron(cron: string, env: Env, now = Date.now()) {
     case CRON_SWEEP:
       return sweep(env, now);
     case CRON_DAILY:
+      await forgetOldUsage(env, now).catch((err) => log("error", "cron.usage_cleanup_failed", { error: String(err) }));
       await refreshTokenIfDue(env, now);
       await renewFbTokenIfDue(env, now);
       return dailySummary(env, now);
@@ -60,9 +61,14 @@ export async function runCron(cron: string, env: Env, now = Date.now()) {
   }
 }
 
+/** Daily limits count one UTC day (src/dashboard.ts, spend); days before yesterday's are of no use. */
+async function forgetOldUsage(env: Env, now: number) {
+  await env.DB.prepare("DELETE FROM daily_usage WHERE day < ?").bind(new Date(now - DAY).toISOString().slice(0, 10)).run();
+}
+
 /**
  * Every 15 min. Nothing here sends anything; it only puts work back on the queue.
- *   1. pending/sending rows older than 6.5 days → expired
+ *   1. pending, sending and review rows older than 6.5 days → expired
  *   2. rows stuck in `sending` > 10 min → pending (the DM may or may not have
  *      gone out; a resend is safe because Meta rejects a second private reply,
  *      which counts as sent)
@@ -73,7 +79,7 @@ export async function runCron(cron: string, env: Env, now = Date.now()) {
 export async function reconcile(env: Env, now: number) {
   const expired = await env.DB.prepare(
     `UPDATE comments SET dm_status = 'expired', updated_at = ?
-     WHERE dm_status IN ('pending', 'sending') AND commented_at < ?`,
+     WHERE dm_status IN ('pending', 'sending', 'review') AND commented_at < ?`,
   )
     .bind(now, now - EXPIRE_AFTER_MS)
     .run();

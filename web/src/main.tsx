@@ -1,10 +1,11 @@
-import { StrictMode, useEffect } from "react";
+import { StrictMode, useEffect, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import type { ApiMe } from "../../src/api-types";
 import { AdminPage } from "./admin";
 import { api, useAction, useApi } from "./api";
 import { ReelPage } from "./reel";
 import { ReelsPage } from "./reels";
+import { ReviewPage } from "./review";
 import { Link, navigate, usePath } from "./router";
 import { SettingsPage } from "./settings";
 import "./style.css";
@@ -40,6 +41,7 @@ function Page({ path, me, refresh }: { path: string; me: ApiMe; refresh: () => P
   const reel = /^\/reels\/([\w-]+)$/.exec(path);
   if (reel) return <ReelPage key={reel[1]} id={reel[1]} me={me} />;
   if (path === "/") return <ReelsPage me={me} />;
+  if (path === "/review") return <ReviewPage me={me} refresh={refresh} />;
   if (path === "/settings") return <SettingsPage me={me} refresh={refresh} />;
   if (path === "/admin" && me.operator) return <AdminPage />;
   if (path === "/welcome") {
@@ -55,7 +57,7 @@ function Page({ path, me, refresh }: { path: string; me: ApiMe; refresh: () => P
 }
 
 function Header({ me, path }: { me: ApiMe; path: string }) {
-  const tab = (to: string, text: string, on: boolean) => <Link to={to} aria-current={on ? "page" : undefined}>{text}</Link>;
+  const tab = (to: string, text: ReactNode, on: boolean) => <Link to={to} aria-current={on ? "page" : undefined}>{text}</Link>;
   const change = useAction(async (id: string) => {
     await api("POST", "/switch", { id });
     location.assign("/app");
@@ -66,6 +68,7 @@ function Header({ me, path }: { me: ApiMe; path: string }) {
         <Link to="/" className="brand">makable <span>DM</span></Link>
         <nav aria-label="Main">
           {tab("/", "Reels", path === "/" || path.startsWith("/reels"))}
+          {tab("/review", <>Review{me.review > 0 && <> <span className="count">{me.review}<span className="visually-hidden"> waiting</span></span></>}</>, path === "/review")}
           {tab("/settings", "Settings", path === "/settings")}
           {me.operator && tab("/admin", "Admin", path === "/admin")}
         </nav>

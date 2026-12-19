@@ -1,7 +1,9 @@
 import { useState } from "react";
 import type { ActivityFilter, ApiActivity, ApiComment, ApiCta, ApiMe, ApiReelDetail } from "../../src/api-types";
 import { api, useAction, useApi, useChanges, useDraft } from "./api";
+import { LABELS } from "./labels";
 import { Link } from "./router";
+import { TryCard } from "./try-it";
 import { date, dateTime, Field, isBusy, LoadState, Outcome, SaveBar, StatusChip, Switch, Thumb } from "./ui";
 
 /** Sends a change of this Reel; the page then shows the new state. */
@@ -35,6 +37,7 @@ export function ReelPage({ id, me }: { id: string; me: ApiMe }) {
           <Outcome action={toggle} done="" />
           <Processing detail={data} change={change} />
           <CtaCard detail={data} change={change} me={me} />
+          <TryCard detail={data} />
           <UnderstoodCard detail={data} change={change} />
           <RepliesCard detail={data} change={change} />
           <ActivityCard id={id} />
@@ -101,21 +104,23 @@ function Upload({ detail, change }: Part) {
 
 // ---------- call to action ----------
 
-const NEW_CTA: ApiCta = { source: "manual", offer: "", intent: "", example_phrases: [], dm_message: "", dm_link: "", enabled: false };
+const NEW_CTA: ApiCta = { source: "manual", offer: "", intent: "", example_phrases: [], strict_keywords: [], dm_message: "", dm_link: "", enabled: false };
 
 /** Until the creator has saved one, writing a message turns the DM on; they can still switch it off. */
 const neverSaved = (cta: ApiCta | null) => !cta || cta.source === "detected";
 
-type CtaForm = ApiCta & { phrases: string };
+type CtaForm = ApiCta & { phrases: string; exact: string };
+
+const commaList = (s: string) => s.split(/[,\n]/).map((p) => p.trim()).filter(Boolean);
 
 function CtaCard({ detail, change, me }: Part & { me: ApiMe }) {
   const saved = detail.cta ?? NEW_CTA;
-  const form = useDraft<CtaForm>({ ...saved, phrases: saved.example_phrases.join(", ") });
+  const form = useDraft<CtaForm>({ ...saved, phrases: saved.example_phrases.join(", "), exact: saved.strict_keywords.join(", ") });
   const v = form.value;
   const save = useAction(async () => {
     const { offer, intent, dm_message, dm_link, enabled } = v;
-    const example_phrases = v.phrases.split(/[,\n]/).map((p) => p.trim()).filter(Boolean);
-    await change("PUT", `/reels/${detail.reel.id}/cta`, { offer, intent, dm_message, dm_link, enabled, example_phrases });
+    const lists = { example_phrases: commaList(v.phrases), strict_keywords: commaList(v.exact) };
+    await change("PUT", `/reels/${detail.reel.id}/cta`, { offer, intent, dm_message, dm_link, enabled, ...lists });
     form.saved(v);
   });
   const message = (dm_message: string) => {
@@ -132,6 +137,9 @@ function CtaCard({ detail, change, me }: Part & { me: ApiMe }) {
           <Field label="Who should get it">{(p) => <input {...p} value={v.intent} maxLength={300} placeholder="People asking to get the course" onChange={(e) => form.edit({ intent: e.target.value })} />}</Field>
           <Field label="Example comments" hint="Separate with commas. These are examples, not keywords: “can you share it?” counts too.">
             {(p) => <input {...p} value={v.phrases} placeholder="COURSE, send link" onChange={(e) => form.edit({ phrases: e.target.value })} />}
+          </Field>
+          <Field label="Exact keywords (optional)" hint="A comment that is only this word always gets the DM, without the AI deciding. Capitals, emoji and punctuation don't matter.">
+            {(p) => <input {...p} value={v.exact} placeholder="COURSE" onChange={(e) => form.edit({ exact: e.target.value })} />}
           </Field>
           <Field label="Your message" hint="Sent exactly as you write it. One DM per person for this Reel.">
             {(p) => <textarea {...p} rows={3} value={v.dm_message} maxLength={1000} placeholder="Hey! Here's the course I promised 🙌" onChange={(e) => message(e.target.value)} />}
@@ -288,11 +296,10 @@ function LimitSelect({ ids, limit, pick }: { ids: { id: string }; limit: number 
 // ---------- activity ----------
 
 const TABS: Array<[ActivityFilter, string]> = [["all", "All"], ["dm", "Got a DM"], ["replied", "Got a reply"], ["skipped", "No answer"]];
-const LABELS: Record<string, string> = { wants_link: "Wants the offer", question: "Question", spam: "Spam", review: "Not sure", other: "Other" };
 
 function outcomes(c: ApiComment): string[] {
   const dm: Partial<Record<ApiComment["dm_status"], string>> = {
-    sent: "DM sent", dry_run: "DM (test only, not sent)", pending: "Waiting", sending: "Sending", review: "Not sure, so no DM",
+    sent: "DM sent", dry_run: "DM (test only, not sent)", pending: "Waiting", sending: "Sending", review: "Waiting on your Review page",
     duplicate_user: "Already got the DM", failed: "DM failed", expired: "Too old to DM",
   };
   const reply: Partial<Record<ApiComment["reply_status"], string>> = {

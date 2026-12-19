@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import synthetic from "../fixtures/eval-comments.json";
+import offers from "../fixtures/eval-offers.json";
 import real from "../fixtures/eval-real.json";
 
 // scripts/eval.mjs scores these against the live Decisions API. Here we only
@@ -7,6 +8,7 @@ import real from "../fixtures/eval-real.json";
 const sets = {
   "eval-comments.json": [{ id: "-", keywords: [], comments: synthetic.comments }],
   "eval-real.json": real.reels,
+  "eval-offers.json": offers.reels,
 };
 
 describe.each(Object.entries(sets))("%s", (_name, reels) => {

@@ -123,7 +123,7 @@ npm run db:migrate:remote                    # applies 0002_dead_letters.sql
 
 ## Public replies only, for now
 
-`DMS_ENABLED` is `"false"` in [wrangler.jsonc](wrangler.jsonc): nobody is DM'd. Every comment is still classified, and a link request (sure or unsure) gets a public reply like any other comment, so "Part 2 kab?" gets "working on it, coming soon". Set it to `"true"` to turn link DMs back on for Reels that have a `dm_template`.
+`DMS_ENABLED` is `"false"` in [wrangler.jsonc](wrangler.jsonc): nobody is DM'd. Every comment is still classified, and a link request (sure or unsure) gets a public reply like any other comment, so "Part 2 kab?" gets "working on it, coming soon". Set it to `"true"` to turn link DMs on, for every account's Reels that have a `dm_template` ([what to check first](docs/VPS_RUNBOOK.md#closed-alpha-turning-dms-on)).
 
 ## Liking comments (off)
 
@@ -147,7 +147,7 @@ Instagram sends no webhook for a new post. The first comment on a Reel we don't 
 
 1. Any Reel from the last 6.5 days that isn't in `reels` yet is added with **public replies on, no DMs** (no link is known yet) and the caption as its script. You get an alert. To DM a link on it, set it: `POST /admin/reels {"media_id": "...", "keywords": [...], "dm_template": "..."}`.
 2. Its analysis goes on the `analyze-reel` queue ([src/analyze.ts](src/analyze.ts)). Gemini (`GEMINI_VIDEO_MODEL`) watches the video and answers with JSON ([src/analysis.ts](src/analysis.ts)): voiceover, on-screen text, summary, story, lesson, topics, language, and the **call to action** it found. The script for public replies is built from it.
-3. A "comment X and I'll DM it" call to action is saved in `ctas` as a draft: off, without a DM text. Nothing sends from `ctas` yet (phase 5 of the product plan).
+3. A "comment X and I'll DM it" call to action is saved in `ctas` as a draft: off, without a DM text, and not used to judge comments until the creator saves it.
 
 | `analysis_status` | |
 |---|---|
@@ -278,12 +278,16 @@ A React app in [web/](web/), served under `/app` by [src/app-shell.ts](src/app-s
 |---|---|
 | Welcome | first visit of a connected creator: language, first-person forms, tone, example replies |
 | Reels | thumbnail, processing state, automation on/off, comments / DMs / replies |
-| A Reel | the call to action we found and the DM it sends (with a preview), what the AI understood, the script, public replies, activity |
+| A Reel | the call to action we found and the DM it sends (with a preview), "Try it", what the AI understood, the script, public replies, activity |
+| Review | comments we weren't sure about, with the time left to DM: Send DM or Skip |
 | Settings | voice, hourly DM limit (it can only lower `DM_PER_HOUR`), pause, disconnect and delete |
 | Admin | only for the account in `IG_USER_ID`: accounts, counts, pause an account, stop all sending, replay dead letters |
 
 - **Whose data:** `reels.ig_user_id` is the owner; `NULL` is the server's own account. Every `/api/reels/:id` route starts from `ownedReel()`, and `test/dashboard.test.ts` runs every route against another account's data. A new route in `ROUTES` is covered by that test automatically.
-- **Saving a call to action** writes `ctas` and the Reel's `dm_template` (message + link), which is what the consumer sends, and only while `DMS_ENABLED` is on.
+- **Saving a call to action** writes `ctas` and the Reel's `dm_template` (message + link), which is what the consumer sends, and only while `DMS_ENABLED` is on. The saved offer and "who should get it" become the question the Decisions API is asked; without them it gets the general one.
+- **Exact keywords** (`ctas.strict_keywords`, empty by default): a comment that is one of them and nothing else gets the DM without the AI (`label_source = 'keyword'`). Any other word in it, and the AI decides.
+- **Try it** ([src/try-it.ts](src/try-it.ts)) runs the real classifier and reply writer on a comment the creator types. Nothing is sent, posted or stored. 50 a day per account.
+- **Review** holds comments at 0.50–0.80, and those the AI couldn't judge, until the 6.5-day DM window closes; then they become `expired`. An approved one goes through the normal DM path.
 - **Pausing in the dashboard** holds DMs as `pending` rows (the reconciler requeues them after resume) and skips public replies. The kill switch (KV `paused`) is separate. If the server's own account is disconnected while paused, it stays paused until it is connected again and resumed, or until `POST /admin/resume`.
 - A creator can start at most 30 analyses a day.
 

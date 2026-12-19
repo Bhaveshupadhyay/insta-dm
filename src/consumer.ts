@@ -1,12 +1,13 @@
 import { alertFor, isOwnReel, loadAccount, pauseOnTokenError, stopped, type Account } from "./accounts";
 import { notify } from "./alerts";
-import { initialClassification, parseKeywords, type Classification } from "./classify";
+import { initialClassification, parseKeywords, reelContext, type Classification } from "./classify";
 import {
   addRecipient,
   claimComment,
   getReel,
   markSent,
   removeRecipient,
+  savedCta,
   setDmStatus,
   setLabel,
 } from "./db";
@@ -17,7 +18,7 @@ import { log } from "./log";
 import { maybeQueueLike } from "./likes";
 import { maybeQueueReply, replyKind } from "./replies";
 import { backoffDelay, budgetRetryDelay, dmBudgetLeft, noteUsage, rateLimitDelay } from "./ratelimit";
-import { dmsEnabled, isDryRun, likesEnabled, type CommentMessage, type Env, type ReelRow } from "./types";
+import { dmsEnabled, isDryRun, likesEnabled, type CommentMessage, type CtaRow, type Env, type ReelRow } from "./types";
 
 /** Private replies are allowed for 7 days; stop at 6.5 for a safety margin. */
 export const EXPIRE_AFTER_MS = 6.5 * 24 * 60 * 60 * 1000;
@@ -60,6 +61,8 @@ export function decisionsRetryDelay(error: string, random: () => number = Math.r
 interface Prepared {
   msg: Message<CommentMessage>;
   reel: ReelRow;
+  /** What the creator offers on this Reel; null when they haven't saved it. */
+  cta: CtaRow | null;
   attempts: number;
   cls: Classification;
   now: number;
@@ -72,8 +75,9 @@ interface Prepared {
  * comments-in consumer, in three passes so a batch costs at most one
  * Decisions API call per Reel:
  *   1. per message: claim → Reel enabled? → not expired?
- *   2. every comment with text → Decisions API (grouped per Reel); no
- *      keyword match ever decides a DM
+ *   2. every comment with text → Decisions API (grouped per Reel), asked
+ *      about the creator's offer. Only a keyword the creator marked as exact,
+ *      commented on its own, decides a DM without it
  *   3. per message: label → (wants_link) not paused? → one DM per user per
  *      Reel → hourly budget → private reply (or dry run) → queue a delayed
  *      public reply once the DM outcome is final
@@ -185,12 +189,13 @@ async function prepare(msg: Message<CommentMessage>, env: Env): Promise<Prepared
       msg.ack();
       return null;
     }
+    const cta = await savedCta(env.DB, c.media_id);
     const cls: Classification = claim.approved
       ? { label: "wants_link", confidence: 1, source: "manual", unclear: false }
       : claim.decided
-        ? { label: "wants_link", confidence: claim.decided.confidence, source: "decisions", unclear: false }
-        : initialClassification(c.text);
-    return { msg, reel, attempts: claim.attempts, cls, now };
+        ? { label: "wants_link", confidence: claim.decided.confidence, source: claim.decided.source, unclear: false }
+        : initialClassification(c.text, parseKeywords(cta?.strict_keywords));
+    return { msg, reel, cta, attempts: claim.attempts, cls, now };
   } catch (err) {
     await releaseAfterError(env, msg, claim.attempts, err, false);
     return null;
@@ -199,7 +204,7 @@ async function prepare(msg: Message<CommentMessage>, env: Env): Promise<Prepared
 
 /**
  * Pass 2. Ask the Decisions API about every comment that has text, one call
- * per Reel. Nobody gets a DM the API didn't approve:
+ * per Reel. None of these gets a DM the API didn't approve:
  * - temporary failure (429, 5xx, timeout): the comments are retried later,
  *   up to DECISIONS_MAX_ATTEMPTS, then go to `review`
  * - other failures (400, safety block) and no GEMINI_API_KEY: `review`
@@ -223,7 +228,7 @@ async function classifyUnclear(ready: Prepared[], env: Env) {
   for (const [mediaId, group] of byReel) {
     const outcome = await decide(
       env.GEMINI_API_KEY,
-      { title: group[0].reel.title, requestPhrases: parseKeywords(group[0].reel.keywords), askLike: likesEnabled(env) && isOwnReel(env, group[0].reel) },
+      { ...reelContext(group[0].reel, group[0].cta), askLike: likesEnabled(env) && isOwnReel(env, group[0].reel) },
       group.map((p) => ({ id: p.msg.body.comment_id, text: p.msg.body.text ?? "" })),
     );
     if (!outcome.ok) {
